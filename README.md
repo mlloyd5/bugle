@@ -293,14 +293,17 @@ which the guest script sets), in `share/artifacts/screenshots`, listed at the
 end of the run: the status item while another Bugle process records, the open
 menu with that process's disabled entry, the toast *Stop Recording* shows then,
 the recording timer and level meter in the status item a second or two apart,
-the open menu with the meter, and the idle menu after the stop. Each is the
+the open menu with the meter, the idle menu after the stop, and the save of a
+recording that stopped by itself: *Saving…* in the status item, the open menu
+while it saves and once *Record Video* waits for it, and the menu bar and menu
+once it is saved. Each is the
 whole guest display, `-bar` (the rightmost 400 points of the menu bar, the
 same strip of the display in every shot, so the timer's width can be compared)
 and, while a menu or toast is
 up, `-crop` around it. The status item's position is printed with each shot.
 They are taken in the app with ScreenCaptureKit while the menu stays open; the
 toast, which keeps itself out of screen captures, is let in while shots are on.
-They add about three seconds to a run. A shot that fails is a warning, not a
+They add about five seconds to a run. A shot that fails is a warning, not a
 failed run. The guest's display is 1024×768 at 1×, and its appearance is light:
 switching a running guest to dark mode needs System Events (an Automation
 grant the guest agent lacks) or a new login, so dark mode is not shown. On
