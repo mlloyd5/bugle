@@ -22,7 +22,7 @@ use image::{Delay, Frame, RgbaImage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 pub mod marker;
@@ -51,6 +51,11 @@ pub struct RecorderState {
     /// of the slot (set with `inner` locked), so a start meanwhile
     /// answers "busy" at once instead of waiting for the save.
     saving: AtomicBool,
+    /// Held (written) by [`Engine::hold_recording_save`], so a smoke test
+    /// can look at the app while [`Engine::record_reap`] is saving; the reap
+    /// takes it (read) once the file is written, before `saving` clears.
+    /// Nobody else writes it, so normally that read never waits.
+    save_hold: RwLock<()>,
     /// Cancels the watchdog of the recording state last published
     /// (`marker`).
     marker_watch: Mutex<Option<Arc<AtomicBool>>>,
@@ -585,6 +590,7 @@ impl Engine {
         let mut reaped = self.recorder_state.reaped.lock().unwrap_or_else(|e| e.into_inner());
         drop(g);
         let r = self.finish(finished);
+        drop(self.recorder_state.save_hold.read().unwrap_or_else(|e| e.into_inner()));
         let copy = match &r {
             Ok(m) => Ok(m.clone()),
             Err(e) => Err(anyhow!("{e:#}")),
@@ -600,6 +606,16 @@ impl Engine {
     /// status reads idle meanwhile, and a [`Engine::record_start`] is busy).
     pub fn recording_saving(&self) -> bool {
         self.recorder_state.saving.load(Ordering::SeqCst)
+    }
+
+    /// For the app's `--smoke-test` only: while the returned guard lives, an
+    /// [`Engine::record_reap`] that has written its file stays saving
+    /// ([`Engine::recording_saving`] reads true, a waiting Record waits), so
+    /// the *Saving…* state can be read and pictured instead of lasting
+    /// milliseconds. Drop it to let the reap finish.
+    #[doc(hidden)]
+    pub fn hold_recording_save(&self) -> RwLockWriteGuard<'_, ()> {
+        self.recorder_state.save_hold.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Block until no [`Engine::record_reap`] is saving a recording. For a
@@ -1592,6 +1608,37 @@ mod tests {
         assert!(reaper.join().unwrap().unwrap().is_ok());
         assert!(!engine.recording_saving());
         assert!(engine.idle_recorder().unwrap().is_none());
+        assert_eq!(engine.record_stop().unwrap().path, out);
+    }
+
+    /// The smoke test's hold keeps a reap saving after its file is written,
+    /// and the reap finishes as usual once the hold is dropped.
+    #[test]
+    fn a_held_reap_stays_saving_until_released() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine, _) = watched_engine(tmp.path());
+        let out = tmp.path().join("held.gif");
+        let out2 = out.clone();
+        let (backend, _) = gif(Arc::new(AtomicBool::new(true)), move || {
+            let img = RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]));
+            GifEncoder::new(std::fs::File::create(&out2)?).encode_frames(std::iter::once(Frame::new(img)))?;
+            Ok(1)
+        });
+        engine.install(engine.idle_recorder().unwrap(), active(backend, out.clone(), Some(1.0)));
+        wait_until(|| engine.record_status().state == RecordingState::Finishing);
+        let hold = engine.hold_recording_save();
+        let reaper = {
+            let engine = engine.clone();
+            std::thread::spawn(move || engine.record_reap())
+        };
+        wait_until(|| out.exists());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(engine.recording_saving(), "written but held");
+        assert!(!reaper.is_finished());
+        assert_eq!(engine.record_status().state, RecordingState::Idle);
+        drop(hold);
+        assert!(reaper.join().unwrap().unwrap().is_ok());
+        assert!(!engine.recording_saving());
         assert_eq!(engine.record_stop().unwrap().path, out);
     }
 
