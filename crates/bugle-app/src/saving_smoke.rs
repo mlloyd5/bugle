@@ -11,16 +11,18 @@
 //! Record entries enabled; then *Record Video* is chosen, which waits for
 //! the save, and the entry must read that the new recording starts once it
 //! is saved, with the three Record entries disabled. Once the hold is
-//! released the waiting Record opens its selection, which the step cancels,
-//! and the status item and menu must be back to idle: no title in the
-//! button's own font, *Stop Recording* disabled, Record enabled. With
+//! released the waiting Record opens its selection (a pick session with the
+//! window picker on, which the step cancels; a plain selection without,
+//! which the smoke test's main loop cancels), and the status item and menu
+//! must be back to idle: no title in the button's own font, *Stop
+//! Recording* disabled, Record enabled. With
 //! screenshots on ([`smoke_shots`]), a picture of each state.
 //!
 //! The recording (the stream recorder, which stops at `max_seconds` to the
 //! frame) covers a small corner of the main display, without audio or the
-//! pointer, goes to the temporary folder and is deleted (file and history entry)
-//! afterwards unless `BUGLE_SMOKE_KEEP` is set. The step is skipped when
-//! `[sync]` would copy or upload a video, and where the stream recorder is
+//! pointer, goes to the temporary folder and is deleted (file, its
+//! pointer-event track and history entry) afterwards unless
+//! `BUGLE_SMOKE_KEEP` is set. The step is skipped when `[sync]` would copy or upload a video, and where the stream recorder is
 //! unavailable or not used.
 
 use crate::recording_view::{Saving, SAVING_TITLE, STOP_LABEL};
@@ -168,7 +170,7 @@ fn check(state: &str, sample: &serde_json::Value, want: &Want, failures: &mut Ve
 pub fn smoke(engine: &Engine, proxy: &Proxy) -> Result<(), String> {
     let out = recording_path();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(engine, proxy, &out)));
-    cleanup(engine, &out);
+    cleanup(engine, proxy, &out);
     match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(failures)) => {
@@ -181,7 +183,18 @@ pub fn smoke(engine: &Engine, proxy: &Proxy) -> Result<(), String> {
     }
 }
 
-fn cleanup(engine: &Engine, out: &Path) {
+fn cleanup(engine: &Engine, proxy: &Proxy, out: &Path) {
+    // A Record the step left waiting (it failed or panicked midway) opens
+    // its selection once the save is over: close it, so it does not stay
+    // up until the app quits.
+    let overlay = || bugle_platform::window_pick_active() || bugle_platform::select_rect_active();
+    let record_pending = shown().0 == 2;
+    if overlay() || (record_pending && wait_for(SHOW_TIMEOUT, overlay).is_some()) {
+        proxy.send(AppEvent::Ui(UiRequest::PickControl(picker::Control::Cancel)));
+        if wait_for(SHOW_TIMEOUT, || !overlay()).is_none() {
+            say("a selection the step left open did not close");
+        }
+    }
     // A reap still running (the step failed midway) finishes once the hold
     // is gone (dropped with `run`); let it, so its history entry is there.
     engine.wait_for_recording_save();
@@ -190,14 +203,27 @@ fn cleanup(engine: &Engine, out: &Path) {
             say(format!("stopping the recording left running failed: {e:#}"));
         }
     }
+    // The app's reaper may have taken the slot between the wait and the
+    // check above: let it finish writing before the sweep.
+    engine.wait_for_recording_save();
     if std::env::var_os("BUGLE_SMOKE_KEEP").is_some() {
         say(format!("kept {}", out.display()));
         return;
     }
+    // With its pointer-event track (`hide_cursor` records one).
     for m in engine.history.all().unwrap_or_default().into_iter().filter(|m| m.path == out) {
-        let _ = engine.history.delete(&m.id, false);
+        let _ = engine.history.delete(&m.id, true);
     }
     let _ = std::fs::remove_file(out);
+    for l in meter_smoke::leftovers_of(out) {
+        let _ = std::fs::remove_file(out.with_file_name(l));
+    }
+    let left = meter_smoke::leftovers_of(out);
+    if out.exists() || !left.is_empty() {
+        say(format!("could not remove {} or what was written next to it: {left:?}", out.display()));
+    } else {
+        say(format!("removed {} and the files written next to it", out.display()));
+    }
 }
 
 fn run(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<(), Vec<String>> {
@@ -300,27 +326,41 @@ fn run(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<(), Vec<String>> {
         failures.push("the save ended while the step held it".into());
     }
 
-    // Saved: the waiting Record opens its selection, which is cancelled.
+    // Saved: the waiting Record goes on to its selection. With the window
+    // picker that is a pick session, which stays open until the step
+    // cancels it; without, a plain selection, which the smoke test's main
+    // loop cancels on its next turn (too soon to be caught by a poll), so
+    // there the sign is that the Record ended without starting a recording.
     drop(hold);
+    let picker_on = engine.config.screenshots.window_picker;
     let overlay = || bugle_platform::window_pick_active() || bugle_platform::select_rect_active();
     let saved = wait_for(SHOW_TIMEOUT, || !engine.recording_saving());
-    let opened = wait_for(SHOW_TIMEOUT, overlay);
-    say(format!(
-        "hold released: saved after {saved:?} (want some), the waiting Record opened its selection after {opened:?} (want some)"
-    ));
     if saved.is_none() {
         failures.push("the save did not finish once released".into());
     }
-    if opened.is_none() {
-        failures.push("the waiting Record did not open its selection once the save finished".into());
-    }
-    proxy.send(AppEvent::Ui(UiRequest::PickControl(picker::Control::Cancel)));
-    if wait_for(SHOW_TIMEOUT, || !overlay()).is_none() {
-        failures.push("the selection did not close when cancelled".into());
+    if picker_on {
+        let opened = wait_for(SHOW_TIMEOUT, overlay);
+        say(format!(
+            "hold released: saved after {saved:?} (want some), the waiting Record opened its pick session after {opened:?} (want some)"
+        ));
+        if opened.is_none() {
+            failures.push("the waiting Record did not open its pick session once the save finished".into());
+        }
+        proxy.send(AppEvent::Ui(UiRequest::PickControl(picker::Control::Cancel)));
+        if wait_for(SHOW_TIMEOUT, || !overlay()).is_none() {
+            failures.push("the pick session did not close when cancelled".into());
+        }
+    } else {
+        say(format!(
+            "hold released: saved after {saved:?} (want some); window picker off, so the waiting Record's selection is cancelled by the smoke test's main loop"
+        ));
     }
     match wait_for(SHOW_TIMEOUT, || shown() == (0, true)) {
         Some(after) => say(format!("cleared: the app showed no save and Record enabled after {:.2}s", after.as_secs_f64())),
         None => failures.push(format!("after the save and the cancelled Record the app still shows {:?}", shown())),
+    }
+    if engine.record_status().state != RecordingState::Idle {
+        failures.push("the cancelled Record started a recording".into());
     }
     if smoke_shots::enabled() {
         std::thread::sleep(Duration::from_millis(400));

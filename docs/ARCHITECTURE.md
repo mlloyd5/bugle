@@ -465,7 +465,7 @@ its run-loop observers and its event-proxy source are all registered in
 menu tracks in, and a click on the status item opens the menu from
 NSApplication's event dispatch, outside the event-loop handler, so the
 handler keeps running during tracking. `--smoke-test` measures something
-consistent with it on a real recording (`meter_smoke.rs`, run last): about
+consistent with it on a real recording (`meter_smoke.rs`, run next to last): about
 2 s of a 320×200 corner of the main display with system audio, a quiet
 `afplay` sound for the meter to show, and the record status polled for
 levels in -100..0 dBFS. Once the app shows the recording, the status menu is

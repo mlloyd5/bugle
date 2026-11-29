@@ -435,7 +435,7 @@ fn range(name: &str, ls: &[TrackLevel], failures: &mut Vec<String>) -> Option<f6
 }
 
 /// Names in `path`'s folder that start with its file name and a dot.
-fn leftovers_of(path: &Path) -> Vec<String> {
+pub(crate) fn leftovers_of(path: &Path) -> Vec<String> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| format!("{}.", n.to_string_lossy()))) else { return Vec::new() };
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(&name)).collect()

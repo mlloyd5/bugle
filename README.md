@@ -97,7 +97,7 @@ cargo xtask dmg                    # also dist/Bugle-<version>.dmg (= bundle --d
 cargo xtask bundle --universal     # arm64 + x86_64 in one bundle
 cargo xtask bundle --smoke-vm      # then smoke-test that bundle in a throwaway macOS VM (see Testing in a VM)
 cargo xtask verify --smoke-vm      # re-check a bundle, then smoke-test it in a VM
-cargo xtask verify --smoke-test    # the same smoke test on this Mac (takes over the screen ~30 s)
+cargo xtask verify --smoke-test    # the same smoke test on this Mac (takes over the screen ~40 s)
 cargo xtask smoke-vm               # build and smoke-test in a VM (see Testing in a VM)
 ```
 
@@ -229,9 +229,9 @@ credentials are missing or incomplete; any failing step fails the run.
 
 ### Testing in a VM
 
-The smoke test takes over the Mac it runs on for about 30 s: overlays, editor
+The smoke test takes over the Mac it runs on for about 40 s: overlays, editor
 windows, in-process mouse and key events, a 2 s recording with system audio and
-a sound. `cargo xtask smoke-vm` runs it in a macOS virtual machine instead,
+a sound, and a short one that stops by itself. `cargo xtask smoke-vm` runs it in a macOS virtual machine instead,
 with [Tart](https://tart.run) (Apple's Virtualization.framework; Apple silicon
 only), so nothing appears on your screen, clipboard or speakers.
 
