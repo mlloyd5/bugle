@@ -17,8 +17,9 @@ static char *fixture_error(NSString *fmt, ...) {
 }
 
 // Wait for `in` to take more data, then make sure the writer is still
-// writing: appending to a writer that has failed or stopped raises an
-// Objective-C exception, which must not cross into Rust.
+// writing, so a writer that failed is reported with its own error. (On
+// macOS 26 an append to a failed or cancelled writer returns NO rather than
+// raising; this reports the failure before that point.)
 static BOOL ready_to_append(AVAssetWriter *writer, AVAssetWriterInput *in, NSString **failure) {
     // A deadline rather than a count: with many encoders busy at once (test
     // binaries run side by side) the input can stay full for seconds.
@@ -44,16 +45,26 @@ static char *write_tones(const char *out_path, int32_t tracks, double seconds, d
 
 char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double seconds, double amplitude, int32_t overlap,
                                 double delay, int32_t video) {
-    // The writer can still fail between a status check and the next call
-    // (its encoders run on their own queues), and AVFoundation answers some
-    // calls on a writer that is no longer writing by raising. An Objective-C
-    // exception must not unwind into Rust, where it aborts the whole test
-    // binary: report it as this fixture's error instead. (ARC here is not
-    // exception-safe, so a raise leaks this call's objects; fine for a test.)
-    @try {
-        return write_tones(out_path, tracks, seconds, amplitude, overlap, delay, video);
-    } @catch (NSException *e) {
-        return fixture_error(@"writing the tone fixture raised %@: %@", e.name, e.reason);
+    // AVAssetWriter raises NSInternalInconsistencyException when some calls
+    // (startSessionAtSourceTime:, finishWritingWithCompletionHandler:) meet a
+    // writer whose status is unknown, cancelled or completed. On macOS 26 a
+    // failed writer does not raise, and the fixture checks the status before
+    // those calls, so no raise is expected here; older systems are untested.
+    // As a backstop, an Objective-C exception must not unwind into Rust,
+    // where it aborts the whole test binary: report it as this fixture's
+    // error. The outer pool also pops the one inside write_tones, which a
+    // raise skips. ARC here is not exception-safe, so a raise leaks that
+    // call's objects and leaves its writer uncancelled; fine for a test.
+    @autoreleasepool {
+        @try {
+            return write_tones(out_path, tracks, seconds, amplitude, overlap, delay, video);
+        } @catch (NSException *e) {
+            remove(out_path);
+            return fixture_error(@"writing the tone fixture raised %@: %@", e.name, e.reason);
+        } @catch (...) {
+            remove(out_path);
+            return fixture_error(@"writing the tone fixture raised an exception");
+        }
     }
 }
 
@@ -130,9 +141,14 @@ static char *write_tones(const char *out_path, int32_t tracks, double seconds, d
             CFRelease(fmt);
             return fixture_error(@"could not start writing: %@", writer.error.localizedDescription);
         }
+        // Report a writer that already failed with its own error. (Starting a
+        // session raises only for an unknown, cancelled or completed writer;
+        // a failed one does not raise on macOS 26.)
         if (writer.status != AVAssetWriterStatusWriting) {
+            NSString *why = writer.error.localizedDescription
+                                ?: [NSString stringWithFormat:@"the writer stopped (status %ld)", (long)writer.status];
             CFRelease(fmt);
-            return fixture_error(@"the writer stopped as it started: %@", writer.error.localizedDescription);
+            return fixture_error(@"the writer stopped as it started: %@", why);
         }
         [writer startSessionAtSourceTime:kCMTimeZero];
         enum { chunk = 1024 };
@@ -202,8 +218,10 @@ static char *write_tones(const char *out_path, int32_t tracks, double seconds, d
             [writer cancelWriting];
             return fixture_error(@"writing the tone fixture failed: %@", why);
         }
-        // The writer may have failed after the last append; finishing a writer
-        // that is not writing raises, so report its error instead.
+        // The writer may have failed after the last append: report its error
+        // now rather than as a failed finish. (Finishing raises only for an
+        // unknown, cancelled or completed writer; a failed one does not raise
+        // on macOS 26.)
         if (writer.status != AVAssetWriterStatusWriting) {
             NSString *why = writer.error.localizedDescription
                                 ?: [NSString stringWithFormat:@"the writer stopped (status %ld)", (long)writer.status];
