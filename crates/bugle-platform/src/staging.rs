@@ -34,9 +34,40 @@
 //! the floor is [`REMOTE_STALE_AFTER`] instead. A lock call that fails any
 //! other way (`ENOLCK`, ...) keeps the folder, as does any other error.
 //! Sweeping never fails: what it could not do is logged at debug level.
+//!
+//! # Edit leftovers
+//!
+//! The video editor (`bugle_engine::edit`) works in plain temporary files
+//! next to its output, named by `tempfile` as [`EDIT_PREFIX`], six ASCII
+//! letters or digits, then `.gif`, `.mp4` or `.mov`, or `.video.` and one
+//! of those (the silent render before its audio is muxed). They are files,
+//! never folders, and are removed or renamed when the edit ends, unless the
+//! process is killed; [`sweep_edits`] removes such leftovers.
+//!
+//! A file cannot carry the lock itself (writers replace it by renaming a
+//! new file over it), so the lock is on the folder: every edit holds a
+//! shared `flock` on the output's folder ([`lock_for_edit`]) from before it
+//! creates its first temporary file until it has removed or renamed its
+//! last. A sweep takes the exclusive lock on that folder without waiting,
+//! and holds it while it removes anything, so while any edit on this Mac
+//! works in the folder nothing there is removed, and no edit can start
+//! creating files halfway through a sweep. A file is removed only when:
+//!
+//! - its name is exactly the pattern above and it sits directly in the
+//!   folder being swept;
+//! - it is a regular file with one link (a folder, a symlink or a hard link
+//!   with that name is not ours), looked at and removed relative to the
+//!   locked folder's descriptor (`fstatat`/`unlinkat`, never following a
+//!   symlink), and it is still the same file (device and inode) just before
+//!   it is removed;
+//! - the folder's exclusive lock was taken (or the volume has no locks);
+//! - it was not modified for [`EDIT_STALE_AFTER`] on a local volume with
+//!   working locks (which also covers an edit by an older build that does
+//!   not lock), or [`REMOTE_STALE_AFTER`] on a volume that is not local or
+//!   has no locks, where another Mac's edit cannot be seen.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -108,8 +139,9 @@ pub fn sweep(dir: &Path) -> usize {
     sweep_with(dir, &FLOORS)
 }
 
-/// [`sweep`] the folder `output` would be staged in, unless this process
-/// swept it in the last few minutes. Called before every staged write.
+/// [`sweep`] and [`sweep_edits`] the folder `output` would be staged in,
+/// unless this process swept it in the last few minutes. Called before
+/// every staged write and every edit.
 pub fn sweep_beside(output: &Path) {
     let dir = match output.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -118,7 +150,7 @@ pub fn sweep_beside(output: &Path) {
     sweep_throttled(dir);
 }
 
-/// [`sweep`] each of `dirs` on a thread of its own (for a long-lived
+/// [`sweep`] and [`sweep_edits`] each of `dirs` on a thread of its own (for a long-lived
 /// process at start-up), so start-up never waits on a slow volume.
 pub fn sweep_in_background(dirs: Vec<PathBuf>) {
     let spawned = std::thread::Builder::new().name("bugle-staging-sweep".into()).spawn(move || {
@@ -143,6 +175,7 @@ fn sweep_throttled(dir: &Path) {
         last.insert(dir.to_path_buf(), now);
     }
     sweep(dir);
+    sweep_edits(dir);
 }
 
 pub(crate) fn sweep_with(dir: &Path, floors: &Floors) -> usize {
@@ -256,6 +289,187 @@ fn untouched_for(folder: &File, path: &Path, idle: Duration) -> std::io::Result<
         }
     }
     Ok(older_than(newest, idle))
+}
+
+/// Start of an edit's temporary file name (see "Edit leftovers" above);
+/// `tempfile` adds six letters or digits, then the edit adds its suffix.
+pub const EDIT_PREFIX: &str = ".bugle-edit-";
+
+/// The containers an edit writes; its suffix is `.` or `.video.` and one.
+const EDIT_EXTENSIONS: [&str; 3] = ["gif", "mp4", "mov"];
+
+/// How long an edit's temporary file in a local folder whose lock was taken
+/// must have been untouched before it is removed. An edit holds the folder's
+/// lock, so this only matters for an edit by a build that does not; such a
+/// build leaves its silent render untouched while the audio is muxed in.
+pub const EDIT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// How long [`lock_for_edit`] waits for a sweep holding the folder.
+const EDIT_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// The age floors an edit sweep applies (tests lower them).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EditFloors {
+    pub stale_after: Duration,
+    pub remote_stale_after: Duration,
+}
+
+const EDIT_FLOORS: EditFloors = EditFloors { stale_after: EDIT_STALE_AFTER, remote_stale_after: REMOTE_STALE_AFTER };
+
+#[cfg(test)]
+impl EditFloors {
+    pub(crate) const ZERO: EditFloors = EditFloors { stale_after: Duration::ZERO, remote_stale_after: Duration::ZERO };
+}
+
+/// How long an edit's file must be untouched, given the folder's lock and
+/// its volume: as [`idle_floor`], only a lock taken on a local volume says
+/// no edit anywhere holds the folder.
+fn edit_idle_floor(lock: Lock, local: bool, floors: &EditFloors) -> Duration {
+    match (lock, local) {
+        (Lock::Taken, true) => floors.stale_after,
+        _ => floors.remote_stale_after,
+    }
+}
+
+/// Whether `name` is an edit's temporary file name, exactly.
+pub fn is_edit_temp_name(name: &OsStr) -> bool {
+    let Some(rest) = name.as_bytes().strip_prefix(EDIT_PREFIX.as_bytes()) else {
+        return false;
+    };
+    if rest.len() < RANDOM_LEN || !rest[..RANDOM_LEN].iter().all(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    let tail = &rest[RANDOM_LEN..];
+    let ext = tail.strip_prefix(b".video.").or_else(|| tail.strip_prefix(b"."));
+    ext.is_some_and(|e| EDIT_EXTENSIONS.iter().any(|x| x.as_bytes() == e))
+}
+
+/// A shared lock on a folder an edit works in (see "Edit leftovers" above),
+/// held until dropped. Dropped after the edit's temporary files are gone.
+#[must_use = "the folder is only protected while the lock is held"]
+#[derive(Debug)]
+pub struct EditLock {
+    _folder: File,
+}
+
+/// Take the shared edit lock on `dir`, waiting briefly for a sweep that
+/// holds it. `None` (logged) when it cannot be had: the edit goes ahead,
+/// protected by the idle floor alone.
+pub fn lock_for_edit(dir: &Path) -> Option<EditLock> {
+    let folder = match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::debug!("editing in {} without a lock: {e}", dir.display());
+            return None;
+        }
+    };
+    let deadline = Instant::now() + EDIT_LOCK_WAIT;
+    loop {
+        match folder.try_lock_shared() {
+            Ok(()) => return Some(EditLock { _folder: folder }),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                tracing::debug!("editing in {} without a lock: {e}", dir.display());
+                return None;
+            }
+        }
+    }
+}
+
+/// Remove the stale edit leftovers directly in `dir` (see "Edit leftovers"
+/// above). Returns how many were removed.
+pub fn sweep_edits(dir: &Path) -> usize {
+    sweep_edits_with(dir, &EDIT_FLOORS)
+}
+
+pub(crate) fn sweep_edits_with(dir: &Path, floors: &EditFloors) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let names: Vec<OsString> = entries.flatten().map(|e| e.file_name()).filter(|n| is_edit_temp_name(n)).collect();
+    if names.is_empty() {
+        return 0;
+    }
+    let folder = match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::debug!("not sweeping edit leftovers in {}: {e}", dir.display());
+            return 0;
+        }
+    };
+    let local = match on_local_volume(&folder) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::debug!("not sweeping edit leftovers in {}: {e}", dir.display());
+            return 0;
+        }
+    };
+    // Held (`folder` is open) until every removal is done.
+    let lock = match folder.try_lock() {
+        Ok(()) => Lock::Taken,
+        Err(TryLockError::WouldBlock) => {
+            tracing::debug!("not sweeping edit leftovers in {}: an edit is running there", dir.display());
+            return 0;
+        }
+        Err(TryLockError::Error(e)) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) => Lock::Unsupported,
+        // ENOLCK and the like: liveness unknown, so all kept.
+        Err(TryLockError::Error(e)) => {
+            tracing::debug!("not sweeping edit leftovers in {}: {e}", dir.display());
+            return 0;
+        }
+    };
+    let idle = edit_idle_floor(lock, local, floors);
+    let mut removed = 0;
+    for name in &names {
+        let path = dir.join(name);
+        match remove_edit_temp_if_stale(&folder, name, idle) {
+            Ok(true) => {
+                tracing::info!("removed the leftover edit file {}", path.display());
+                removed += 1;
+            }
+            Ok(false) => {}
+            Err(e) => tracing::debug!("keeping the edit file {}: {e}", path.display()),
+        }
+    }
+    removed
+}
+
+/// `fstatat(folder, name, AT_SYMLINK_NOFOLLOW)`.
+fn stat_at(folder: &File, name: &CString) -> std::io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstatat(folder.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { st.assume_init() })
+}
+
+/// Remove the file `name` in the locked `folder` if it is an edit's
+/// leftover untouched for `idle`. `Ok(false)` when it is recent, not a
+/// regular file with one link, or no longer the file first looked at.
+fn remove_edit_temp_if_stale(folder: &File, name: &OsStr, idle: Duration) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let c = CString::new(name.as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let seen = stat_at(folder, &c)?;
+    // A folder, a symlink or anything else with the name is not ours; nor
+    // is a file with another name elsewhere (a hard link).
+    if (seen.st_mode as u32) & (libc::S_IFMT as u32) != libc::S_IFREG as u32 || seen.st_nlink != 1 {
+        return Ok(false);
+    }
+    // A time before 1970 counts as old, one in the future as recent.
+    let modified = u64::try_from(seen.st_mtime).map_or(SystemTime::UNIX_EPOCH, |s| SystemTime::UNIX_EPOCH + Duration::new(s, seen.st_mtime_nsec.clamp(0, 999_999_999) as u32));
+    if !older_than(modified, idle) {
+        return Ok(false);
+    }
+    // Removal is by name in the locked folder: still the same file?
+    let now = stat_at(folder, &c)?;
+    if now.st_dev != seen.st_dev || now.st_ino != seen.st_ino || (now.st_mode as u32) & (libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        return Ok(false);
+    }
+    if unsafe { libc::unlinkat(folder.as_raw_fd(), c.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -439,5 +653,256 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(sweep_with(&tmp.path().join("missing"), AT_ONCE), 0);
         sweep_beside(&tmp.path().join("missing").join("out.mp4"));
+    }
+
+    // Edit leftovers.
+
+    const EDITS_AT_ONCE: &EditFloors = &EditFloors::ZERO;
+
+    fn edit_file(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, b"partial").unwrap();
+        p
+    }
+
+    #[test]
+    fn edit_names() {
+        for n in [".bugle-edit-aZ09xY.mp4", ".bugle-edit-aZ09xY.mov", ".bugle-edit-aZ09xY.gif", ".bugle-edit-aZ09xY.video.mp4", ".bugle-edit-aZ09xY.video.mov"] {
+            assert!(is_edit_temp_name(OsStr::new(n)), "{n}");
+        }
+        for n in [
+            ".bugle-edit-aZ09x.mp4",
+            ".bugle-edit-aZ09xYz.mp4",
+            ".bugle-edit-aZ-9xY.mp4",
+            ".bugle-edit-aZ09xY",
+            ".bugle-edit-aZ09xY.",
+            ".bugle-edit-aZ09xY.png",
+            ".bugle-edit-aZ09xY.MP4",
+            ".bugle-edit-aZ09xY.mp4.part",
+            ".bugle-edit-aZ09xY.video.gif.mp4",
+            ".bugle-edit-aZ09xY.audio.mp4",
+            ".bugle-edit-aZ09xYmp4",
+            "bugle-edit-aZ09xY.mp4",
+            ".Bugle-edit-aZ09xY.mp4",
+            ".bugle-export.aZ09xY",
+            ".bugle-edit-",
+        ] {
+            assert!(!is_edit_temp_name(OsStr::new(n)), "{n}");
+        }
+        // The two patterns never overlap.
+        assert!(!is_staging_name(OsStr::new(".bugle-edit-aZ09xY.mp4")));
+        assert!(!is_edit_temp_name(OsStr::new(".bugle-export.aZ09xY")));
+    }
+
+    #[test]
+    fn edit_names_match_what_tempfile_makes() {
+        let tmp = tempfile::tempdir().unwrap();
+        for suffix in [".mp4", ".mov", ".gif", ".video.mp4", ".video.mov"] {
+            let t = tempfile::Builder::new().prefix(EDIT_PREFIX).suffix(suffix).tempfile_in(tmp.path()).unwrap();
+            let name = t.path().file_name().unwrap();
+            assert!(is_edit_temp_name(name), "{}", name.to_string_lossy());
+        }
+    }
+
+    #[test]
+    fn stale_edit_files_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = edit_file(tmp.path(), ".bugle-edit-AbC123.mp4");
+        let b = edit_file(tmp.path(), ".bugle-edit-AbC123.video.mov");
+        let c = edit_file(tmp.path(), ".bugle-edit-Zz9900.gif");
+        assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 3);
+        for p in [a, b, c] {
+            assert!(!p.exists(), "{}", p.display());
+        }
+    }
+
+    #[test]
+    fn recent_edit_files_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = edit_file(tmp.path(), ".bugle-edit-AbC123.mp4");
+        assert_eq!(sweep_edits(tmp.path()), 0);
+        assert!(p.exists());
+        // Just short of the floor: still kept.
+        backdate(&p, EDIT_STALE_AFTER.as_secs() - 60);
+        assert_eq!(sweep_edits(tmp.path()), 0);
+        assert!(p.exists());
+        // Real floors, idle for longer than the floor: removed.
+        backdate(&p, EDIT_STALE_AFTER.as_secs() + 60);
+        assert_eq!(sweep_edits(tmp.path()), 1);
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn edit_files_in_a_folder_being_edited_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = edit_file(tmp.path(), ".bugle-edit-AbC123.video.mp4");
+        // What an edit does: a shared lock on the folder, which a sweep's
+        // exclusive one conflicts with even within one process.
+        let edit = lock_for_edit(tmp.path()).unwrap();
+        // A second edit in the same folder can lock it too.
+        let other = lock_for_edit(tmp.path()).unwrap();
+        assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 0);
+        drop(edit);
+        assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 0);
+        assert!(p.exists());
+        // Both edits over (as by the process exiting): now it goes.
+        drop(other);
+        assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 1);
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn an_edit_waits_for_a_sweep_then_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A sweep's exclusive lock, released shortly.
+        let sweeping = File::open(tmp.path()).unwrap();
+        sweeping.try_lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(sweeping);
+        });
+        let started = Instant::now();
+        let lock = lock_for_edit(tmp.path());
+        release.join().unwrap();
+        assert!(lock.is_some());
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn an_edit_goes_ahead_unlocked_when_a_sweep_holds_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sweeping = File::open(tmp.path()).unwrap();
+        sweeping.try_lock().unwrap();
+        assert!(lock_for_edit(tmp.path()).is_none());
+        assert!(lock_for_edit(&tmp.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn edit_look_alikes_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut kept = Vec::new();
+        for name in [".bugle-edit-AbC12.mp4", ".bugle-edit-AbC1234.mp4", ".bugle-edit-AbC123.png", ".bugle-edit-AbC123", "bugle-edit-AbC123.mp4", "clip.mp4", ".bugle-export.AbC123"] {
+            kept.push(edit_file(tmp.path(), name));
+        }
+        // The right name on a folder is not a file of ours.
+        let folder = tmp.path().join(".bugle-edit-Dir001.mp4");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("mine.txt"), b"user").unwrap();
+        kept.push(folder.join("mine.txt"));
+        // Nor is one with another link to it (a hard link the user made).
+        let linked = edit_file(tmp.path(), ".bugle-edit-Hard01.mp4");
+        std::fs::hard_link(&linked, tmp.path().join("keep.mp4")).unwrap();
+        kept.push(linked);
+        // Nor is a file of that name one level down.
+        let deeper = tmp.path().join("photos");
+        std::fs::create_dir(&deeper).unwrap();
+        kept.push(edit_file(&deeper, ".bugle-edit-Deep01.mp4"));
+        assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 0);
+        for p in &kept {
+            assert!(p.exists(), "{}", p.display());
+        }
+    }
+
+    #[test]
+    fn edit_symlinks_are_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let swept = tmp.path().join("save");
+        std::fs::create_dir(&swept).unwrap();
+        let user = tmp.path().join("movie.mp4");
+        std::fs::write(&user, b"user").unwrap();
+        let user_dir = tmp.path().join("user");
+        std::fs::create_dir(&user_dir).unwrap();
+        std::fs::write(user_dir.join("keep.txt"), b"user").unwrap();
+        // Symlinks named like edit files, to a file and to a folder.
+        let to_file = swept.join(".bugle-edit-Link01.mp4");
+        std::os::unix::fs::symlink(&user, &to_file).unwrap();
+        let to_dir = swept.join(".bugle-edit-Link02.mov");
+        std::os::unix::fs::symlink(&user_dir, &to_dir).unwrap();
+        let real = edit_file(&swept, ".bugle-edit-Real01.gif");
+        assert_eq!(sweep_edits_with(&swept, EDITS_AT_ONCE), 1);
+        assert!(!real.exists());
+        for l in [&to_file, &to_dir] {
+            assert!(std::fs::symlink_metadata(l).unwrap().file_type().is_symlink(), "the link itself is kept");
+        }
+        assert!(user.exists() && user_dir.join("keep.txt").exists(), "nothing behind a link is removed");
+    }
+
+    #[test]
+    fn the_edit_sweep_leaves_staging_folders_and_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = staging(tmp.path(), "AbC123");
+        let file = edit_file(tmp.path(), ".bugle-edit-AbC123.mp4");
+        assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 1);
+        assert!(folder.join("clip.mp4").exists());
+        assert!(!file.exists());
+        let file = edit_file(tmp.path(), ".bugle-edit-AbC123.mp4");
+        assert_eq!(sweep_with(tmp.path(), AT_ONCE), 1);
+        assert!(!folder.exists());
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_staging_writer_does_not_block_the_edit_sweep() {
+        // The shim locks its own staging folder, not the folder it is in:
+        // an export running beside an edit leftover does not keep it.
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = staging(tmp.path(), "AbC123");
+        let held = File::open(&folder).unwrap();
+        held.try_lock().unwrap();
+        let file = edit_file(tmp.path(), ".bugle-edit-AbC123.mov");
+        assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 1);
+        assert!(!file.exists());
+        assert!(folder.exists());
+    }
+
+    #[test]
+    fn edit_idle_floors() {
+        let f = EDIT_FLOORS;
+        assert_eq!(edit_idle_floor(Lock::Taken, true, &f), EDIT_STALE_AFTER);
+        assert_eq!(edit_idle_floor(Lock::Taken, false, &f), REMOTE_STALE_AFTER, "a share: another Mac's lock is invisible");
+        assert_eq!(edit_idle_floor(Lock::Unsupported, true, &f), REMOTE_STALE_AFTER);
+        assert_eq!(edit_idle_floor(Lock::Unsupported, false, &f), REMOTE_STALE_AFTER);
+        assert!(STALE_AFTER <= EDIT_STALE_AFTER && EDIT_STALE_AFTER < REMOTE_STALE_AFTER);
+    }
+
+    #[test]
+    fn the_removal_goes_by_the_locked_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let save = tmp.path().join("save");
+        std::fs::create_dir(&save).unwrap();
+        let name = OsStr::new(".bugle-edit-AbC123.mp4");
+        edit_file(&save, ".bugle-edit-AbC123.mp4");
+        let folder = File::open(&save).unwrap();
+        // The folder's path is moved and a symlink to user files put in its
+        // place: the removal still acts in the folder that was opened.
+        let user = tmp.path().join("user");
+        std::fs::create_dir(&user).unwrap();
+        let user_file = edit_file(&user, ".bugle-edit-AbC123.mp4");
+        let moved = tmp.path().join("moved");
+        std::fs::rename(&save, &moved).unwrap();
+        std::os::unix::fs::symlink(&user, &save).unwrap();
+        assert!(remove_edit_temp_if_stale(&folder, name, Duration::ZERO).unwrap());
+        assert!(!moved.join(name).exists());
+        assert!(user_file.exists());
+        // A folder with the name is kept.
+        std::fs::create_dir(moved.join(name)).unwrap();
+        assert!(!remove_edit_temp_if_stale(&folder, name, Duration::ZERO).unwrap());
+        assert!(moved.join(name).is_dir());
+    }
+
+    #[test]
+    fn edit_sweeping_a_missing_or_empty_folder_does_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(sweep_edits_with(&tmp.path().join("missing"), EDITS_AT_ONCE), 0);
+        assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 0);
+    }
+
+    #[test]
+    fn sweep_beside_also_sweeps_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = edit_file(tmp.path(), ".bugle-edit-AbC123.mp4");
+        backdate(&p, 2 * 24 * 60 * 60);
+        sweep_beside(&tmp.path().join("out.mp4"));
+        assert!(!p.exists());
     }
 }

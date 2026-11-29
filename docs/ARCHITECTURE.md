@@ -115,6 +115,30 @@ minutes per process), and `bugle-app`, `bugle serve` and `bugle mcp` sweep
 the save folder on a background thread at start. Sweeping never fails a
 caller.
 
+Edit leftovers: the video editor (`edit.rs`) works in plain temporary files
+beside its output, `.bugle-edit-XXXXXX.<ext>` and, for a render with effects,
+`.bugle-edit-XXXXXX.video.<ext>` (`tempfile`: six ASCII letters or digits;
+`<ext>` is `gif`, `mp4` or `mov`), removed or renamed when the edit ends. A
+killed edit leaves them behind, and `staging::sweep_edits` removes them. The
+writers replace these files by renaming over them, so the lock is on the
+folder: every edit holds a shared `flock` on its output's folder
+(`staging::lock_for_edit`, waiting up to 2 s for a sweep) from before it
+creates its first temporary file until the last is gone. A sweep takes the
+folder's exclusive lock without waiting and keeps it while it removes
+anything, so nothing is removed while an edit on this Mac works there, and
+no edit starts halfway through a sweep. It removes only names matching the
+pattern exactly, directly in the swept folder, that are regular files with
+a single link (never a folder, a symlink or a hard-linked file), looked at
+and removed relative to the locked folder's descriptor
+(`fstatat`/`unlinkat`, no symlink followed) and still the same device and
+inode just before removal, and untouched for 1 hour on a local volume where
+the lock was taken (which also covers an edit by a build that does not
+lock), or 24 hours on a volume that is not local or has no flock support.
+The two patterns never overlap: the export sweep ignores edit files and the
+edit sweep ignores staging folders. Edit leftovers are swept wherever export
+staging folders are (every staged write, the start-up sweep of the save
+folder) and before every edit, in its output's folder.
+
 Window shadows: ScreenCaptureKit clips single-window screenshots to the window
 bounds, so the shadow path uses `CGWindowListCreateImage` (deprecated but
 functional on macOS 26).
