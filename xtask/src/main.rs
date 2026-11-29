@@ -1017,21 +1017,25 @@ fn smoke_config(dir: &Path) -> Result<String> {
     Ok(s)
 }
 
-/// A fresh directory for one smoke run, removed on drop unless
-/// `BUGLE_SMOKE_KEEP` is set (the app then keeps its recording too).
-struct SmokeDir(PathBuf);
+/// A fresh directory for one smoke run, removed on drop unless `keep`
+/// (`BUGLE_SMOKE_KEEP`, which [`smoke`] reads once; the app then keeps its
+/// recording too).
+struct SmokeDir {
+    path: PathBuf,
+    keep: bool,
+}
 
 impl SmokeDir {
-    fn create() -> Result<Self> {
+    fn create(keep: bool) -> Result<Self> {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("bugle-xtask-smoke-{}-{nanos}-{n}", std::process::id()));
         // Exclusive: fails if the directory already exists.
         std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let me = Self(dir);
+        let me = Self { path: dir, keep };
         for sub in ["captures", "tmp"] {
-            let d = me.0.join(sub);
+            let d = me.path.join(sub);
             std::fs::create_dir(&d).with_context(|| format!("creating {}", d.display()))?;
         }
         Ok(me)
@@ -1040,10 +1044,10 @@ impl SmokeDir {
 
 impl Drop for SmokeDir {
     fn drop(&mut self) {
-        if std::env::var_os("BUGLE_SMOKE_KEEP").is_some() {
-            outln!("smoke test files kept in {}", self.0.display());
+        if self.keep {
+            outln!("smoke test files kept in {}", self.path.display());
         } else {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.path);
         }
     }
 }
@@ -1089,13 +1093,18 @@ fn smoke_wait_error(e: anyhow::Error, limit: Duration) -> anyhow::Error {
 /// saves and exports (into the throwaway `save_dir`), `BUGLE_SMOKE_KEEP`
 /// keeps the files, `BUGLE_SMOKE_SCREENSHOTS` names a folder for pictures.
 fn smoke(app: &Path, limit: Duration) -> Result<()> {
+    smoke_run(app, limit, std::env::var_os("BUGLE_SMOKE_KEEP").is_some())
+}
+
+/// [`smoke`], keeping the temp directory if `keep`.
+fn smoke_run(app: &Path, limit: Duration, keep: bool) -> Result<()> {
     let exe = app.join("Contents").join("MacOS").join(APP_EXECUTABLE);
-    let dir = SmokeDir::create()?;
-    let config = dir.0.join("config.toml");
-    std::fs::write(&config, smoke_config(&dir.0)?).with_context(|| format!("writing {}", config.display()))?;
+    let dir = SmokeDir::create(keep)?;
+    let config = dir.path.join("config.toml");
+    std::fs::write(&config, smoke_config(&dir.path)?).with_context(|| format!("writing {}", config.display()))?;
     interrupt::check()?;
     outln!("$ {} --smoke-test --config {}  (limit {}s)", exe.display(), config.display(), limit.as_secs());
-    let mut cmd = smoke_command(&exe, &config, &dir.0.join("tmp"));
+    let mut cmd = smoke_command(&exe, &config, &dir.path.join("tmp"));
     let mut child = interrupt::isolate(&mut cmd).spawn().context("launching the bundled app")?;
     let t0 = Instant::now();
     let status = interrupt::wait(&mut child, Wait::within(limit)).map_err(|e| {
@@ -1448,8 +1457,8 @@ mod tests {
     /// (removed on drop) that also receives the script's report.
     fn fake_bundle(script: &str) -> SmokeDir {
         use std::os::unix::fs::PermissionsExt;
-        let root = SmokeDir::create().unwrap();
-        let macos = root.0.join("Bugle.app/Contents/MacOS");
+        let root = SmokeDir::create(false).unwrap();
+        let macos = root.path.join("Bugle.app/Contents/MacOS");
         std::fs::create_dir_all(&macos).unwrap();
         let exe = macos.join(APP_EXECUTABLE);
         std::fs::write(&exe, format!("#!/bin/sh\nreport=\"$(dirname \"$0\")/../../../report\"\n{script}\n")).unwrap();
@@ -1461,17 +1470,14 @@ mod tests {
     /// config file and TMPDIR it sees, and the temp directory gone after.
     #[test]
     fn smoke_runs_the_app_in_a_temp_dir_and_removes_it() {
-        if std::env::var_os("BUGLE_SMOKE_KEEP").is_some() {
-            return;
-        }
         let root = fake_bundle(
             r#"printf '%s\n' "$@" > "$report"
 echo "TMPDIR=$TMPDIR" >> "$report"
 echo "BUGLE_CONFIG=${BUGLE_CONFIG-unset}" >> "$report"
 test -f "$3" && test -d "$TMPDIR" && grep -q '^\[sync\]' "$3""#,
         );
-        smoke(&root.0.join("Bugle.app"), Duration::from_secs(30)).unwrap();
-        let report = std::fs::read_to_string(root.0.join("report")).unwrap();
+        smoke_run(&root.path.join("Bugle.app"), Duration::from_secs(30), false).unwrap();
+        let report = std::fs::read_to_string(root.path.join("report")).unwrap();
         let lines: Vec<&str> = report.lines().collect();
         assert_eq!(&lines[..2], ["--smoke-test", "--config"], "{report}");
         let config = Path::new(lines[2]);
@@ -1486,22 +1492,19 @@ test -f "$3" && test -d "$TMPDIR" && grep -q '^\[sync\]' "$3""#,
     /// an error that says it timed out. The temp directory goes either way.
     #[test]
     fn smoke_failures_and_timeouts() {
-        if std::env::var_os("BUGLE_SMOKE_KEEP").is_some() {
-            return;
-        }
         let root = fake_bundle(r#"echo "$3" > "$report"; exit 3"#);
-        let e = smoke(&root.0.join("Bugle.app"), Duration::from_secs(30)).unwrap_err().to_string();
+        let e = smoke_run(&root.path.join("Bugle.app"), Duration::from_secs(30), false).unwrap_err().to_string();
         assert!(e.contains("smoke test exited with") && !e.contains("timed out"), "{e}");
-        let config = std::fs::read_to_string(root.0.join("report")).unwrap();
+        let config = std::fs::read_to_string(root.path.join("report")).unwrap();
         assert!(!Path::new(config.trim()).parent().unwrap().exists());
 
         // A limit with room for a loaded machine to start the script.
         let root = fake_bundle(r#"echo "$3" > "$report.tmp"; mv "$report.tmp" "$report"; exec sleep 60"#);
         let t0 = Instant::now();
-        let e = smoke(&root.0.join("Bugle.app"), Duration::from_secs(3)).unwrap_err().to_string();
+        let e = smoke_run(&root.path.join("Bugle.app"), Duration::from_secs(3), false).unwrap_err().to_string();
         assert!(e.starts_with("smoke test timed out: the app did not finish within 3s"), "{e}");
         assert!(t0.elapsed() < Duration::from_secs(20), "SIGTERM ends sleep at once");
-        let config = std::fs::read_to_string(root.0.join("report")).unwrap();
+        let config = std::fs::read_to_string(root.path.join("report")).unwrap();
         assert!(!Path::new(config.trim()).parent().unwrap().exists());
     }
 
@@ -1515,24 +1518,47 @@ test -f "$3" && test -d "$TMPDIR" && grep -q '^\[sync\]' "$3""#,
         const PROBE: &str = "BUGLE_XTASK_SMOKE_INTERRUPT_PROBE";
         if let Some(app) = std::env::var_os(PROBE) {
             interrupt::install();
-            let e = smoke(Path::new(&app), Duration::from_secs(60)).unwrap_err();
+            let e = smoke_run(Path::new(&app), Duration::from_secs(60), false).unwrap_err();
             assert_eq!(interrupt::exit_code(&e), Some(130), "{e:#}");
-            return;
-        }
-        if std::env::var_os("BUGLE_SMOKE_KEEP").is_some() {
             return;
         }
         // The stand-in records its config path and pid, then hangs; it
         // ignores nothing, so only xtask's stop can end it.
         let root = fake_bundle(r#"echo "$3 $$" > "$report.tmp"; mv "$report.tmp" "$report"; exec sleep 30"#);
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::smoke_interrupt_stops_the_app_and_cleans_up", "--nocapture"])
-            .env(PROBE, root.0.join("Bugle.app"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let report = root.0.join("report");
+        use std::os::unix::process::CommandExt;
+        // Whatever fails below, nothing outlives the test: the probe gets
+        // its own group, and the guard kills it and the stand-in's group.
+        struct Reaper {
+            child: Option<std::process::Child>,
+            app: Option<libc::pid_t>,
+        }
+        impl Drop for Reaper {
+            fn drop(&mut self) {
+                // SAFETY: plain kill(2) on groups this test started (the
+                // probe's own, and the stand-in's, which `isolate` made).
+                if let Some(c) = &mut self.child {
+                    unsafe { libc::kill(-(c.id() as libc::pid_t), libc::SIGKILL) };
+                    let _ = c.wait();
+                }
+                if let Some(pid) = self.app {
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                }
+            }
+        }
+        let mut reaper = Reaper {
+            child: Some(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "tests::smoke_interrupt_stops_the_app_and_cleans_up", "--nocapture"])
+                    .env(PROBE, root.path.join("Bugle.app"))
+                    .process_group(0)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            ),
+            app: None,
+        };
+        let report = root.path.join("report");
         let t0 = Instant::now();
         while !report.exists() {
             assert!(t0.elapsed() < Duration::from_secs(20), "the stand-in never started");
@@ -1541,16 +1567,13 @@ test -f "$3" && test -d "$TMPDIR" && grep -q '^\[sync\]' "$3""#,
         let line = std::fs::read_to_string(&report).unwrap();
         let (config, pid) = line.trim().rsplit_once(' ').unwrap();
         let app_pid: libc::pid_t = pid.parse().unwrap();
+        reaper.app = Some(app_pid);
+        let child = reaper.child.take().unwrap();
         // SAFETY: plain kill(2) on the child we spawned.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-        let mut out = String::new();
-        let mut err = String::new();
-        use std::io::Read;
-        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
-        let status = child.wait().unwrap();
-        let text = out + &err;
-        assert!(status.success() && text.contains("1 passed"), "{text}");
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
         assert!(!Path::new(config).parent().unwrap().exists(), "{config}'s directory was left behind");
         // SAFETY: signal 0 only checks for existence.
         let gone = (0..100).any(|_| {
@@ -1558,5 +1581,6 @@ test -f "$3" && test -d "$TMPDIR" && grep -q '^\[sync\]' "$3""#,
             (unsafe { libc::kill(app_pid, 0) }) != 0
         });
         assert!(gone, "the app {app_pid} survived");
+        reaper.app = None;
     }
 }
