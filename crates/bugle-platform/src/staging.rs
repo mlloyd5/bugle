@@ -39,8 +39,10 @@
 //!
 //! The video editor (`bugle_engine::edit`) works in plain temporary files
 //! next to its output, named by `tempfile` as [`EDIT_PREFIX`], six ASCII
-//! letters or digits, then `.gif`, `.mp4` or `.mov`, or `.video.` and one
-//! of those (the silent render before its audio is muxed). They are files,
+//! letters or digits, then `.gif`, `.mp4` or `.mov`, or `.video.mp4` or
+//! `.video.mov` (the silent render before its audio is muxed). Neither
+//! exists while its writer works (writers stage in a `.bugle-export.`
+//! folder and rename the finished file over the name). They are files,
 //! never folders, and are removed or renamed when the edit ends, unless the
 //! process is killed; [`sweep_edits`] removes such leftovers.
 //!
@@ -50,21 +52,28 @@
 //! creates its first temporary file until it has removed or renamed its
 //! last. A sweep takes the exclusive lock on that folder without waiting,
 //! and holds it while it removes anything, so while any edit on this Mac
-//! works in the folder nothing there is removed, and no edit can start
-//! creating files halfway through a sweep. A file is removed only when:
+//! that got the lock works in the folder nothing there is removed, and no
+//! edit can start creating files halfway through a sweep. An edit that
+//! cannot get the lock within 2 s (a sweep that holds on, or another
+//! program's exclusive lock on the folder) goes ahead without it, protected
+//! by the idle floor alone; another program's shared lock on the folder
+//! keeps sweeps from removing anything there. A file is removed only when:
 //!
 //! - its name is exactly the pattern above and it sits directly in the
 //!   folder being swept;
 //! - it is a regular file with one link (a folder, a symlink or a hard link
 //!   with that name is not ours), looked at and removed relative to the
 //!   locked folder's descriptor (`fstatat`/`unlinkat`, never following a
-//!   symlink), and it is still the same file (device and inode) just before
-//!   it is removed;
+//!   symlink), and it is still the same file (device and inode), still
+//!   with one link and still stale just before it is removed;
 //! - the folder's exclusive lock was taken (or the volume has no locks);
 //! - it was not modified for [`EDIT_STALE_AFTER`] on a local volume with
 //!   working locks (which also covers an edit by an older build that does
 //!   not lock), or [`REMOTE_STALE_AFTER`] on a volume that is not local or
-//!   has no locks, where another Mac's edit cannot be seen.
+//!   has no locks, where another Mac's edit cannot be seen. "Local" is the
+//!   volume, not where the folder is mirrored: a folder a sync service
+//!   mirrors to other Macs is local, and an edit on another Mac is seen
+//!   there only through the files' times (as for the export sweep).
 
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
@@ -150,8 +159,9 @@ pub fn sweep_beside(output: &Path) {
     sweep_throttled(dir);
 }
 
-/// [`sweep`] and [`sweep_edits`] each of `dirs` on a thread of its own (for a long-lived
-/// process at start-up), so start-up never waits on a slow volume.
+/// [`sweep`] and [`sweep_edits`] each of `dirs` on a thread of its own (for
+/// a long-lived process at start-up), so start-up never waits on a slow
+/// volume.
 pub fn sweep_in_background(dirs: Vec<PathBuf>) {
     let spawned = std::thread::Builder::new().name("bugle-staging-sweep".into()).spawn(move || {
         for d in &dirs {
@@ -295,13 +305,21 @@ fn untouched_for(folder: &File, path: &Path, idle: Duration) -> std::io::Result<
 /// `tempfile` adds six letters or digits, then the edit adds its suffix.
 pub const EDIT_PREFIX: &str = ".bugle-edit-";
 
-/// The containers an edit writes; its suffix is `.` or `.video.` and one.
+/// The containers an edit writes; its suffix is `.` and one of them.
 const EDIT_EXTENSIONS: [&str; 3] = ["gif", "mp4", "mov"];
+
+/// The containers of an edit's silent render (suffix `.video.` and one):
+/// it is only made for a video target.
+const EDIT_VIDEO_EXTENSIONS: [&str; 2] = ["mp4", "mov"];
 
 /// How long an edit's temporary file in a local folder whose lock was taken
 /// must have been untouched before it is removed. An edit holds the folder's
-/// lock, so this only matters for an edit by a build that does not; such a
-/// build leaves its silent render untouched while the audio is muxed in.
+/// lock, so this only protects an edit that runs without it (an older build,
+/// or one that could not get the lock). Such an edit's files exist only
+/// while being written or briefly after, except the finished silent render,
+/// which the audio mux reads untouched: the edit refreshes its time when the
+/// mux starts, so only a mux running longer than this could lose it (and
+/// that edit then fails; nothing else is lost).
 pub const EDIT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How long [`lock_for_edit`] waits for a sweep holding the folder.
@@ -340,8 +358,11 @@ pub fn is_edit_temp_name(name: &OsStr) -> bool {
         return false;
     }
     let tail = &rest[RANDOM_LEN..];
-    let ext = tail.strip_prefix(b".video.").or_else(|| tail.strip_prefix(b"."));
-    ext.is_some_and(|e| EDIT_EXTENSIONS.iter().any(|x| x.as_bytes() == e))
+    let (ext, allowed) = match tail.strip_prefix(b".video.") {
+        Some(e) => (Some(e), &EDIT_VIDEO_EXTENSIONS[..]),
+        None => (tail.strip_prefix(b"."), &EDIT_EXTENSIONS[..]),
+    };
+    ext.is_some_and(|e| allowed.iter().any(|x| x.as_bytes() == e))
 }
 
 /// A shared lock on a folder an edit works in (see "Edit leftovers" above),
@@ -444,6 +465,18 @@ fn stat_at(folder: &File, name: &CString) -> std::io::Result<libc::stat> {
     Ok(unsafe { st.assume_init() })
 }
 
+/// Whether `st` is a regular file with one link, unmodified for `idle`. A
+/// folder, a symlink or anything else is not an edit's file; nor is a file
+/// with another name elsewhere (a hard link). A time before 1970 counts as
+/// old, one in the future as recent.
+fn stale_single_file(st: &libc::stat, idle: Duration) -> bool {
+    if (st.st_mode as u32) & (libc::S_IFMT as u32) != libc::S_IFREG as u32 || st.st_nlink != 1 {
+        return false;
+    }
+    let modified = u64::try_from(st.st_mtime).map_or(SystemTime::UNIX_EPOCH, |s| SystemTime::UNIX_EPOCH + Duration::new(s, st.st_mtime_nsec.clamp(0, 999_999_999) as u32));
+    older_than(modified, idle)
+}
+
 /// Remove the file `name` in the locked `folder` if it is an edit's
 /// leftover untouched for `idle`. `Ok(false)` when it is recent, not a
 /// regular file with one link, or no longer the file first looked at.
@@ -451,19 +484,13 @@ fn remove_edit_temp_if_stale(folder: &File, name: &OsStr, idle: Duration) -> std
     use std::os::fd::AsRawFd;
     let c = CString::new(name.as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let seen = stat_at(folder, &c)?;
-    // A folder, a symlink or anything else with the name is not ours; nor
-    // is a file with another name elsewhere (a hard link).
-    if (seen.st_mode as u32) & (libc::S_IFMT as u32) != libc::S_IFREG as u32 || seen.st_nlink != 1 {
+    if !stale_single_file(&seen, idle) {
         return Ok(false);
     }
-    // A time before 1970 counts as old, one in the future as recent.
-    let modified = u64::try_from(seen.st_mtime).map_or(SystemTime::UNIX_EPOCH, |s| SystemTime::UNIX_EPOCH + Duration::new(s, seen.st_mtime_nsec.clamp(0, 999_999_999) as u32));
-    if !older_than(modified, idle) {
-        return Ok(false);
-    }
-    // Removal is by name in the locked folder: still the same file?
+    // Removal is by name in the locked folder: still the same file, and
+    // still a stale file with one link?
     let now = stat_at(folder, &c)?;
-    if now.st_dev != seen.st_dev || now.st_ino != seen.st_ino || (now.st_mode as u32) & (libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+    if now.st_dev != seen.st_dev || now.st_ino != seen.st_ino || !stale_single_file(&now, idle) {
         return Ok(false);
     }
     if unsafe { libc::unlinkat(folder.as_raw_fd(), c.as_ptr(), 0) } != 0 {
@@ -680,6 +707,9 @@ mod tests {
             ".bugle-edit-aZ09xY.MP4",
             ".bugle-edit-aZ09xY.mp4.part",
             ".bugle-edit-aZ09xY.video.gif.mp4",
+            ".bugle-edit-aZ09xY.video.gif",
+            ".bugle-edit-aZ09xY.video.",
+            ".bugle-edit-aZ09xY.video",
             ".bugle-edit-aZ09xY.audio.mp4",
             ".bugle-edit-aZ09xYmp4",
             "bugle-edit-aZ09xY.mp4",

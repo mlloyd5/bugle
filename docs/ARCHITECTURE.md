@@ -116,28 +116,42 @@ the save folder on a background thread at start. Sweeping never fails a
 caller.
 
 Edit leftovers: the video editor (`edit.rs`) works in plain temporary files
-beside its output, `.bugle-edit-XXXXXX.<ext>` and, for a render with effects,
-`.bugle-edit-XXXXXX.video.<ext>` (`tempfile`: six ASCII letters or digits;
-`<ext>` is `gif`, `mp4` or `mov`), removed or renamed when the edit ends. A
-killed edit leaves them behind, and `staging::sweep_edits` removes them. The
-writers replace these files by renaming over them, so the lock is on the
-folder: every edit holds a shared `flock` on its output's folder
-(`staging::lock_for_edit`, waiting up to 2 s for a sweep) from before it
-creates its first temporary file until the last is gone. A sweep takes the
-folder's exclusive lock without waiting and keeps it while it removes
-anything, so nothing is removed while an edit on this Mac works there, and
-no edit starts halfway through a sweep. It removes only names matching the
-pattern exactly, directly in the swept folder, that are regular files with
-a single link (never a folder, a symlink or a hard-linked file), looked at
-and removed relative to the locked folder's descriptor
-(`fstatat`/`unlinkat`, no symlink followed) and still the same device and
-inode just before removal, and untouched for 1 hour on a local volume where
-the lock was taken (which also covers an edit by a build that does not
+beside its output, `.bugle-edit-XXXXXX.<ext>` (`<ext>` is `gif`, `mp4` or
+`mov`) and, for a render with effects, `.bugle-edit-XXXXXX.video.<ext>`
+(`mp4` or `mov` only) (`tempfile`: six ASCII letters or digits). The edit
+reserves each name and removes the empty file at once; the writer stages its
+file and renames it onto the name when done, so neither exists while it is
+being written. They are removed or renamed when the edit ends. A killed edit
+leaves them behind, and `staging::sweep_edits` removes them. The writers
+replace these files by renaming over them, so the lock is on the folder:
+every edit holds a shared `flock` on its output's folder
+(`staging::lock_for_edit`) from before it creates its first temporary file
+until the last is gone. A sweep takes the folder's exclusive lock without
+waiting and keeps it while it removes anything, so nothing is removed while
+an edit on this Mac that holds the lock works there, and no edit starts
+halfway through a sweep. An edit waits up to 2 s for the lock and then goes
+ahead without it, protected by the idle floor alone. The lock is on the
+user's folder itself (the save folder, `~/Desktop`, ...) for the length of
+the edit: another program's exclusive `flock` on that folder makes edits
+wait 2 s and run unlocked, and another program's shared one keeps sweeps
+from removing anything there. A sweep removes only names matching the
+pattern exactly, directly in the swept folder, that are regular files with a
+single link (never a folder, a symlink or a hard-linked file), looked at and
+removed relative to the locked folder's descriptor (`fstatat`/`unlinkat`, no
+symlink followed), still the same device and inode, still single-link and
+still stale just before removal, and untouched for 1 hour on a local volume
+where the lock was taken (which also covers an edit by a build that does not
 lock), or 24 hours on a volume that is not local or has no flock support.
-The two patterns never overlap: the export sweep ignores edit files and the
-edit sweep ignores staging folders. Edit leftovers are swept wherever export
-staging folders are (every staged write, the start-up sweep of the save
-folder) and before every edit, in its output's folder.
+"Local" is the volume, not whether the folder is mirrored: a folder that a
+sync service mirrors to other Macs is a local volume, so an edit on another
+Mac is protected there only by the 1 hour floor (as for the export sweep).
+An unlocked edit's files are only untouched for long while the audio mux
+reads the finished silent render; the edit refreshes its time when the mux
+starts, so only a mux running over an hour could lose it, and that edit then
+fails. The two patterns never overlap: the export sweep ignores edit files
+and the edit sweep ignores staging folders. Edit leftovers are swept wherever
+export staging folders are (every staged write, the start-up sweep of the
+save folder) and before every edit, in its output's folder.
 
 Window shadows: ScreenCaptureKit clips single-window screenshots to the window
 bounds, so the shadow path uses `CGWindowListCreateImage` (deprecated but

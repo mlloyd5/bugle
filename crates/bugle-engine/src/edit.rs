@@ -1217,8 +1217,18 @@ impl Engine {
                     .tempfile_in(dir)
                     .context("creating a temporary file")?
                     .into_temp_path();
+                // As for `tmp`: the name only. The writer stages its file and
+                // renames it here when done, so no empty placeholder sits
+                // untouched (and sweepable) for the whole render.
+                std::fs::remove_file(&silent).context("preparing the video file")?;
                 let hevc = req.preset == ExportPreset::Hevc;
                 render_effects(&src.path, &silent, &segs, fps, (w, h), mp4, hevc, fx.as_ref().expect("checked"))?;
+                // The mux reads the render without touching it: start its
+                // idle time now, for a sweep by anything that does not see
+                // this edit's lock (see `staging::EDIT_STALE_AFTER`).
+                if let Err(e) = std::fs::File::open(&silent).and_then(|f| f.set_modified(std::time::SystemTime::now())) {
+                    tracing::debug!("could not refresh the time of {}: {e}", silent.display());
+                }
                 if !bugle_platform::mux_audio_ranges(&silent, &src.path, &segs, &tmp, mp4, Some(export_timeout(total)))? {
                     std::fs::rename(&silent, &tmp).context("moving the rendered video")?;
                 }
@@ -1295,7 +1305,9 @@ impl Engine {
                 (w, h, d, segs)
             }
         };
-        tmp.persist(&out).with_context(|| format!("moving the export to {}", out.display()))?;
+        // On failure the error owns the temporary path: dropped here (the file
+        // removed) rather than carried out, past the edit lock, in the error.
+        tmp.persist(&out).map_err(|e| e.error).with_context(|| format!("moving the export to {}", out.display()))?;
 
         let mut m = MediaItem::new(if target == Target::Gif { MediaKind::Gif } else { MediaKind::Video }, &out);
         m.width = Some(w);
