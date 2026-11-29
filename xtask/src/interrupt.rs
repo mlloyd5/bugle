@@ -1,5 +1,6 @@
 //! SIGINT, SIGTERM, SIGHUP and SIGQUIT for the commands that own a Tart VM
-//! (`smoke-vm`, and `bundle` / `verify` with `--smoke-vm`).
+//! (`smoke-vm`, and `bundle` / `verify` with `--smoke-vm`) or run the app's
+//! smoke test on this Mac (`bundle` / `verify` with `--smoke-test`).
 //!
 //! Without this, Ctrl-C kills xtask at once and its guards never run, so the
 //! VM clone, its `tart run` and any `tart exec` outlive it. [`install`]

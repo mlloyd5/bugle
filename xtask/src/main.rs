@@ -80,8 +80,11 @@ enum Cmd {
     Verify {
         /// The bundle to check (default dist/Bugle.app).
         app: Option<PathBuf>,
-        /// Also launch the bundled app with `--smoke-test` and a throwaway
-        /// config (killed after 180 s, or BUGLE_SMOKE_TIMEOUT seconds).
+        /// Also launch the bundled app with `--smoke-test` on this Mac (it
+        /// takes over the screen for about 30 s), with a throwaway config in
+        /// a temp dir (saves, history and TMPDIR there; no sync, clipboard or
+        /// hotkeys), removed afterwards. Stopped after 180 s, or
+        /// BUGLE_SMOKE_TIMEOUT seconds. See --smoke-vm.
         #[arg(long)]
         smoke_test: bool,
         /// Also run the smoke test in a throwaway Tart VM (as `smoke-vm
@@ -148,7 +151,8 @@ struct BundleArgs {
     #[arg(long)]
     notarize: bool,
     /// Launch the bundled app with `--smoke-test` after verifying, on this
-    /// Mac (it takes over the screen for about 30 s; see --smoke-vm).
+    /// Mac (it takes over the screen for about 30 s; see --smoke-vm), with
+    /// the same throwaway config and time limit as `verify --smoke-test`.
     #[arg(long)]
     smoke_test: bool,
     /// Run the finished bundle's smoke test in a throwaway Tart VM instead
@@ -180,7 +184,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
         Cmd::Verify { app, smoke_test, smoke_vm } => {
             let ws = Workspace::load()?;
             let app = app.unwrap_or_else(|| default_dist().join(format!("{APP_NAME}.app")));
-            let smoke_limit = smoke_test.then(smoke_timeout_from_env).transpose()?;
+            let smoke_limit = smoke_test.then(host_smoke_preflight).transpose()?;
             let vm_smoke = smoke_vm.then(|| smoke_vm::VmSmoke::preflight(&smoke_vm::image_from_env(), &ws)).transpose()?;
             verify(&app, &ws, None)?;
             if let Some(limit) = smoke_limit {
@@ -315,8 +319,9 @@ fn bundle(args: &BundleArgs) -> Result<()> {
     let ws = Workspace::load()?;
     let bundle_id = args.bundle_id.clone().unwrap_or_else(|| ws.bundle_id.clone());
     validate_bundle_id(&bundle_id)?;
-    // Before anything is built, so a bad BUGLE_SMOKE_TIMEOUT fails early.
-    let smoke_limit = args.smoke_test.then(smoke_timeout_from_env).transpose()?;
+    // Before anything is built, so a bad BUGLE_SMOKE_TIMEOUT fails early
+    // (this also turns Ctrl-C into an orderly stop for the rest of the run).
+    let smoke_limit = args.smoke_test.then(host_smoke_preflight).transpose()?;
     // Likewise a missing `tart` or golden image (this also turns Ctrl-C into
     // an orderly stop for the rest of the run).
     let vm_smoke = args.smoke_vm.then(|| smoke_vm::VmSmoke::preflight(&smoke_vm::image_from_env(), &ws)).transpose()?;
@@ -921,10 +926,15 @@ fn rosetta_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// How long [`smoke`] waits for the app before killing it, unless
-/// `BUGLE_SMOKE_TIMEOUT` (whole seconds) says otherwise. A run from a
-/// release bundle took about 32 s, most of it the editors and the 2 s
-/// recording.
+/// How long the app's `--smoke-test` may take before it is stopped, on this
+/// Mac ([`smoke`]) and in the VM (where `smoke_vm.rs` adds a minute for the
+/// copies), unless `BUGLE_SMOKE_TIMEOUT` (whole seconds) says otherwise.
+/// A run from a release bundle took about 32 s on an M-series host and about
+/// 50 s in the VM, most of it the editors, the level meter and the 2 s
+/// recording (with its encode and waveform). 180 s is over three times the
+/// slower of those, enough for a debug bundle, a busy machine or a first
+/// launch that waits on a permission check, while a hung run still fails
+/// within a few minutes.
 const SMOKE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(180);
 
 /// The smoke-test time limit from `BUGLE_SMOKE_TIMEOUT` as
@@ -950,6 +960,15 @@ fn smoke_timeout(var: Result<String, std::env::VarError>) -> Result<Duration> {
 /// value fails early.
 fn smoke_timeout_from_env() -> Result<Duration> {
     smoke_timeout(std::env::var("BUGLE_SMOKE_TIMEOUT"))
+}
+
+/// Before anything is built for a host `--smoke-test`: reads the time limit
+/// (a bad value fails early) and installs the signal handling, so Ctrl-C
+/// stops the app and still removes its temp directory ([`SmokeDir`]).
+fn host_smoke_preflight() -> Result<Duration> {
+    let limit = smoke_timeout_from_env()?;
+    interrupt::install();
+    Ok(limit)
 }
 
 /// A TOML basic string holding `s`.
@@ -1005,7 +1024,9 @@ struct SmokeDir(PathBuf);
 impl SmokeDir {
     fn create() -> Result<Self> {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let dir = std::env::temp_dir().join(format!("bugle-xtask-smoke-{}-{nanos}", std::process::id()));
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bugle-xtask-smoke-{}-{nanos}-{n}", std::process::id()));
         // Exclusive: fails if the directory already exists.
         std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let me = Self(dir);
@@ -1027,54 +1048,67 @@ impl Drop for SmokeDir {
     }
 }
 
+/// The `bugle-app --smoke-test` command for one host run: the throwaway
+/// `config` (with `BUGLE_CONFIG` removed, so nothing names the user's) and
+/// `tmp` as `TMPDIR`, where the app puts its own scratch files (the pin's
+/// PNG, the other-process recording, the editors' test images). Everything
+/// else in the environment passes through, the app's `BUGLE_SMOKE_*` opt-ins
+/// included.
+fn smoke_command(exe: &Path, config: &Path, tmp: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--smoke-test").arg("--config").arg(config).env_remove("BUGLE_CONFIG").env("TMPDIR", tmp);
+    cmd
+}
+
+/// The error for a failed wait on the host smoke test: a time-out says so
+/// plainly; anything else (a signal, a failed `waitpid`) keeps its cause.
+fn smoke_wait_error(e: anyhow::Error, limit: Duration) -> anyhow::Error {
+    if e.downcast_ref::<interrupt::TimedOut>().is_some() {
+        anyhow!(
+            "smoke test timed out: the app did not finish within {}s and was stopped \
+             (BUGLE_SMOKE_TIMEOUT=<seconds> sets the limit)",
+            limit.as_secs()
+        )
+    } else {
+        e.context("waiting for the smoke test")
+    }
+}
+
 /// Launches the bundled app with `--smoke-test` (overlay, toast, pin, the
 /// panels and editors, a 2 s recording; then it quits by itself) and fails
 /// if it errors or does not finish within `limit`. The app gets a throwaway
-/// config ([`smoke_config`]) and its own `TMPDIR`, both in a temp directory
-/// removed afterwards, so the run never touches the user's config or data.
+/// config ([`smoke_config`]) and its own `TMPDIR` ([`smoke_command`]), both
+/// in a temp directory removed afterwards, so the run never touches the
+/// user's config or data. With the signal handling installed
+/// ([`host_smoke_preflight`]) the app runs in its own process group: a
+/// time-out or Ctrl-C stops it and everything it started (SIGTERM, then
+/// SIGKILL), and the directory is removed on the way out either way.
 /// The app's own opt-ins pass through from the environment on purpose:
 /// `BUGLE_SMOKE_CLIPBOARD=1` pastes through the real clipboard,
 /// `BUGLE_SMOKE_MICROPHONE=1` records the microphone, `BUGLE_SMOKE_SAVE`
 /// saves and exports (into the throwaway `save_dir`), `BUGLE_SMOKE_KEEP`
-/// keeps the files.
+/// keeps the files, `BUGLE_SMOKE_SCREENSHOTS` names a folder for pictures.
 fn smoke(app: &Path, limit: Duration) -> Result<()> {
     let exe = app.join("Contents").join("MacOS").join(APP_EXECUTABLE);
     let dir = SmokeDir::create()?;
     let config = dir.0.join("config.toml");
     std::fs::write(&config, smoke_config(&dir.0)?).with_context(|| format!("writing {}", config.display()))?;
+    interrupt::check()?;
     outln!("$ {} --smoke-test --config {}  (limit {}s)", exe.display(), config.display(), limit.as_secs());
-    let mut child = Command::new(&exe)
-        .arg("--smoke-test")
-        .arg("--config")
-        .arg(&config)
-        .env_remove("BUGLE_CONFIG")
-        .env("TMPDIR", dir.0.join("tmp"))
-        .spawn()
-        .context("launching the bundled app")?;
+    let mut cmd = smoke_command(&exe, &config, &dir.0.join("tmp"));
+    let mut child = interrupt::isolate(&mut cmd).spawn().context("launching the bundled app")?;
     let t0 = Instant::now();
-    loop {
-        let status = match child.try_wait() {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e).context("waiting for the smoke test");
-            }
-        };
-        if let Some(status) = status {
-            if !status.success() {
-                bail!("smoke test exited with {status}");
-            }
-            outln!("smoke test passed in {:.1}s", t0.elapsed().as_secs_f32());
-            return Ok(());
-        }
-        if t0.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("smoke test did not finish within {}s (BUGLE_SMOKE_TIMEOUT sets the limit)", limit.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    let status = interrupt::wait(&mut child, Wait::within(limit)).map_err(|e| {
+        // `wait` has stopped the app on a time-out or signal; not on an
+        // I/O error.
+        interrupt::stop(&mut child);
+        smoke_wait_error(e, limit)
+    })?;
+    if !status.success() {
+        bail!("smoke test exited with {status}");
     }
+    outln!("smoke test passed in {:.1}s", t0.elapsed().as_secs_f32());
+    Ok(())
 }
 
 fn make_zip(app: &Path, zip: &Path) -> Result<()> {
@@ -1381,5 +1415,148 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let bad = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bugle-\xff"));
         assert!(smoke_config(bad).unwrap_err().to_string().contains("not UTF-8"));
+    }
+
+    #[test]
+    fn smoke_command_uses_the_throwaway_config() {
+        use std::ffi::OsStr;
+        let cmd = smoke_command(Path::new("/A/Bugle.app/Contents/MacOS/bugle-app"), Path::new("/t/config.toml"), Path::new("/t/tmp"));
+        assert_eq!(cmd.get_program(), "/A/Bugle.app/Contents/MacOS/bugle-app");
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, ["--smoke-test", "--config", "/t/config.toml"]);
+        let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        // BUGLE_CONFIG is removed (`--config` already wins over it; this
+        // keeps a stray one out of the app entirely), TMPDIR is the run's own.
+        assert_eq!(envs.get(OsStr::new("BUGLE_CONFIG")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("TMPDIR")), Some(&Some(OsStr::new("/t/tmp"))));
+        assert_eq!(envs.len(), 2, "everything else passes through: {envs:?}");
+    }
+
+    #[test]
+    fn smoke_wait_errors_name_the_cause() {
+        let limit = Duration::from_secs(180);
+        let e = smoke_wait_error(interrupt::TimedOut(limit).into(), limit).to_string();
+        assert!(e.starts_with("smoke test timed out"), "{e}");
+        assert!(e.contains("180s") && e.contains("BUGLE_SMOKE_TIMEOUT"), "{e}");
+        // A signal keeps its type, so `main` still exits with 128 + it.
+        let e = smoke_wait_error(interrupt::Interrupted(libc::SIGINT).into(), limit);
+        assert_eq!(interrupt::exit_code(&e), Some(130));
+        assert!(!format!("{e:#}").contains("timed out"), "{e:#}");
+    }
+
+    /// A fake bundle whose `bugle-app` is `script`, in a fresh directory
+    /// (removed on drop) that also receives the script's report.
+    fn fake_bundle(script: &str) -> SmokeDir {
+        use std::os::unix::fs::PermissionsExt;
+        let root = SmokeDir::create().unwrap();
+        let macos = root.0.join("Bugle.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join(APP_EXECUTABLE);
+        std::fs::write(&exe, format!("#!/bin/sh\nreport=\"$(dirname \"$0\")/../../../report\"\n{script}\n")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        root
+    }
+
+    /// `smoke` end to end with a stand-in for the app: the arguments, the
+    /// config file and TMPDIR it sees, and the temp directory gone after.
+    #[test]
+    fn smoke_runs_the_app_in_a_temp_dir_and_removes_it() {
+        if std::env::var_os("BUGLE_SMOKE_KEEP").is_some() {
+            return;
+        }
+        let root = fake_bundle(
+            r#"printf '%s\n' "$@" > "$report"
+echo "TMPDIR=$TMPDIR" >> "$report"
+echo "BUGLE_CONFIG=${BUGLE_CONFIG-unset}" >> "$report"
+test -f "$3" && test -d "$TMPDIR" && grep -q '^\[sync\]' "$3""#,
+        );
+        smoke(&root.0.join("Bugle.app"), Duration::from_secs(30)).unwrap();
+        let report = std::fs::read_to_string(root.0.join("report")).unwrap();
+        let lines: Vec<&str> = report.lines().collect();
+        assert_eq!(&lines[..2], ["--smoke-test", "--config"], "{report}");
+        let config = Path::new(lines[2]);
+        let dir = config.parent().unwrap();
+        assert!(dir.file_name().unwrap().to_str().unwrap().starts_with("bugle-xtask-smoke-"), "{report}");
+        assert_eq!(lines[3], format!("TMPDIR={}", dir.join("tmp").display()));
+        assert_eq!(lines[4], "BUGLE_CONFIG=unset");
+        assert!(!dir.exists(), "{} was left behind", dir.display());
+    }
+
+    /// A failing app fails the run; a hung one is stopped at the limit with
+    /// an error that says it timed out. The temp directory goes either way.
+    #[test]
+    fn smoke_failures_and_timeouts() {
+        if std::env::var_os("BUGLE_SMOKE_KEEP").is_some() {
+            return;
+        }
+        let root = fake_bundle(r#"echo "$3" > "$report"; exit 3"#);
+        let e = smoke(&root.0.join("Bugle.app"), Duration::from_secs(30)).unwrap_err().to_string();
+        assert!(e.contains("smoke test exited with") && !e.contains("timed out"), "{e}");
+        let config = std::fs::read_to_string(root.0.join("report")).unwrap();
+        assert!(!Path::new(config.trim()).parent().unwrap().exists());
+
+        // A limit with room for a loaded machine to start the script.
+        let root = fake_bundle(r#"echo "$3" > "$report.tmp"; mv "$report.tmp" "$report"; exec sleep 60"#);
+        let t0 = Instant::now();
+        let e = smoke(&root.0.join("Bugle.app"), Duration::from_secs(3)).unwrap_err().to_string();
+        assert!(e.starts_with("smoke test timed out: the app did not finish within 3s"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(20), "SIGTERM ends sleep at once");
+        let config = std::fs::read_to_string(root.0.join("report")).unwrap();
+        assert!(!Path::new(config.trim()).parent().unwrap().exists());
+    }
+
+    /// Ctrl-C during the run (with the handler installed, as
+    /// `host_smoke_preflight` does) stops the app, which has its own process
+    /// group and so never sees the signal itself, and still removes the temp
+    /// directory. Run in a child process so the test binary's own signal
+    /// dispositions are untouched.
+    #[test]
+    fn smoke_interrupt_stops_the_app_and_cleans_up() {
+        const PROBE: &str = "BUGLE_XTASK_SMOKE_INTERRUPT_PROBE";
+        if let Some(app) = std::env::var_os(PROBE) {
+            interrupt::install();
+            let e = smoke(Path::new(&app), Duration::from_secs(60)).unwrap_err();
+            assert_eq!(interrupt::exit_code(&e), Some(130), "{e:#}");
+            return;
+        }
+        if std::env::var_os("BUGLE_SMOKE_KEEP").is_some() {
+            return;
+        }
+        // The stand-in records its config path and pid, then hangs; it
+        // ignores nothing, so only xtask's stop can end it.
+        let root = fake_bundle(r#"echo "$3 $$" > "$report.tmp"; mv "$report.tmp" "$report"; exec sleep 30"#);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::smoke_interrupt_stops_the_app_and_cleans_up", "--nocapture"])
+            .env(PROBE, root.0.join("Bugle.app"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let report = root.0.join("report");
+        let t0 = Instant::now();
+        while !report.exists() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "the stand-in never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let line = std::fs::read_to_string(&report).unwrap();
+        let (config, pid) = line.trim().rsplit_once(' ').unwrap();
+        let app_pid: libc::pid_t = pid.parse().unwrap();
+        // SAFETY: plain kill(2) on the child we spawned.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        let mut out = String::new();
+        let mut err = String::new();
+        use std::io::Read;
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        let status = child.wait().unwrap();
+        let text = out + &err;
+        assert!(status.success() && text.contains("1 passed"), "{text}");
+        assert!(!Path::new(config).parent().unwrap().exists(), "{config}'s directory was left behind");
+        // SAFETY: signal 0 only checks for existence.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            (unsafe { libc::kill(app_pid, 0) }) != 0
+        });
+        assert!(gone, "the app {app_pid} survived");
     }
 }
