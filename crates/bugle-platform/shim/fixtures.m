@@ -39,8 +39,26 @@ static BOOL ready_to_append(AVAssetWriter *writer, AVAssetWriterInput *in, NSStr
     return YES;
 }
 
+static char *write_tones(const char *out_path, int32_t tracks, double seconds, double amplitude, int32_t overlap,
+                         double delay, int32_t video);
+
 char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double seconds, double amplitude, int32_t overlap,
                                 double delay, int32_t video) {
+    // The writer can still fail between a status check and the next call
+    // (its encoders run on their own queues), and AVFoundation answers some
+    // calls on a writer that is no longer writing by raising. An Objective-C
+    // exception must not unwind into Rust, where it aborts the whole test
+    // binary: report it as this fixture's error instead. (ARC here is not
+    // exception-safe, so a raise leaks this call's objects; fine for a test.)
+    @try {
+        return write_tones(out_path, tracks, seconds, amplitude, overlap, delay, video);
+    } @catch (NSException *e) {
+        return fixture_error(@"writing the tone fixture raised %@: %@", e.name, e.reason);
+    }
+}
+
+static char *write_tones(const char *out_path, int32_t tracks, double seconds, double amplitude, int32_t overlap,
+                         double delay, int32_t video) {
     @autoreleasepool {
         if (tracks < 1 || tracks > 8 || !(seconds > 0 && seconds <= 60) || !(delay >= 0 && delay < seconds)) {
             return fixture_error(@"bad tone fixture parameters");
@@ -112,6 +130,10 @@ char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double sec
             CFRelease(fmt);
             return fixture_error(@"could not start writing: %@", writer.error.localizedDescription);
         }
+        if (writer.status != AVAssetWriterStatusWriting) {
+            CFRelease(fmt);
+            return fixture_error(@"the writer stopped as it started: %@", writer.error.localizedDescription);
+        }
         [writer startSessionAtSourceTime:kCMTimeZero];
         enum { chunk = 1024 };
         const int64_t total = (int64_t)(seconds * 48000);
@@ -177,6 +199,14 @@ char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double sec
         CFRelease(fmt);
         if (!ok) {
             NSString *why = failure ?: writer.error.localizedDescription ?: @"append failed";
+            [writer cancelWriting];
+            return fixture_error(@"writing the tone fixture failed: %@", why);
+        }
+        // The writer may have failed after the last append; finishing a writer
+        // that is not writing raises, so report its error instead.
+        if (writer.status != AVAssetWriterStatusWriting) {
+            NSString *why = writer.error.localizedDescription
+                                ?: [NSString stringWithFormat:@"the writer stopped (status %ld)", (long)writer.status];
             [writer cancelWriting];
             return fixture_error(@"writing the tone fixture failed: %@", why);
         }
