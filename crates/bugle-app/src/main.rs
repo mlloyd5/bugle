@@ -124,6 +124,9 @@ enum AppEvent {
     /// The engine started or stopped a recording, from whichever thread
     /// (the app's own Agent API included): redraw the recording state now.
     RecordingChanged,
+    /// The reap thread finalised a recording that stopped by itself and
+    /// the user should hear about it ([`App::on_reaped`]).
+    Reaped(Result<Notice, String>),
     QuickAccess(quick_access::QuickEvent),
     Editor(editor_window::EditorMsg),
     VideoEditor(video_editor_window::VideoEditorMsg),
@@ -803,20 +806,54 @@ impl App {
             }
         }
         let (engine, reaping) = (self.engine.clone(), Reaping(self.reaping.clone(), Some(self.proxy.clone())));
+        let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new().name("bugle-reap".into()).spawn(move || {
             let _reaping = reaping;
-            match engine.record_reap() {
-                Some(Ok(m)) => match &m.failure {
-                    Some(why) => tracing::warn!("recording stopped early ({why}), saved what was captured to {}", m.path.display()),
-                    None => tracing::info!("recording stopped by itself, saved to {}", m.path.display()),
-                },
-                Some(Err(e)) => tracing::warn!("finalising a recording that stopped by itself: {e:#}"),
-                None => {}
+            let told = match engine.record_reap() {
+                Some(Ok(m)) => {
+                    match &m.failure {
+                        Some(why) => tracing::warn!("recording stopped early ({why}), saved what was captured to {}", m.path.display()),
+                        None => tracing::info!("recording stopped by itself, saved to {}", m.path.display()),
+                    }
+                    match recording_view::reaped(Ok(&m)) {
+                        recording_view::Reaped::StoppedEarly { title, subtitle } => {
+                            Some(Ok(Notice { title, subtitle, thumb: notice_thumb(&m), open: Some(m.path.clone()) }))
+                        }
+                        recording_view::Reaped::Failed(msg) => Some(Err(msg)),
+                        recording_view::Reaped::Quiet => None,
+                    }
+                }
+                Some(Err(e)) => {
+                    let e = format!("{e:#}");
+                    match recording_view::reaped(Err(&e)) {
+                        recording_view::Reaped::Failed(msg) => Some(Err(msg)),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            // Before `_reaping` goes, so the toast comes with the redraw.
+            if let Some(r) = told {
+                proxy.send(AppEvent::Reaped(r));
             }
         });
         if let Err(e) = spawned {
             tracing::warn!("could not start the thread finalising a recording: {e}");
             self.reaping.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// A recording that stopped by itself was finalised and the user should
+    /// know ([`recording_view::reaped`]): its capture stopped early (a toast
+    /// that opens what was kept, shown a little longer than a plain save's),
+    /// or nothing could be saved (an error toast, which logs it too).
+    fn on_reaped(&mut self, r: Result<Notice, String>) {
+        match r {
+            Ok(n) => {
+                bugle_platform::toast_show(n.thumb.as_deref(), &n.title, &n.subtitle, n.open.as_deref(), 5.0);
+                notifications::post(&n.title, &n.subtitle, n.open.as_deref(), n.thumb.as_deref());
+            }
+            Err(msg) => self.toast_error(&msg),
         }
     }
 
@@ -1142,6 +1179,7 @@ fn main() -> Result<()> {
                 AppEvent::Done(action, result) => app.on_done(action, result),
                 AppEvent::ApiStopped(err) => app.on_api_stopped(err),
                 AppEvent::RecordingChanged => app.on_recording_changed(),
+                AppEvent::Reaped(r) => app.on_reaped(r),
                 AppEvent::QuickAccess(e) => app.on_quick(e),
                 AppEvent::Editor(m) => app.on_editor(m),
                 AppEvent::VideoEditor(m) => app.on_video_editor(m),

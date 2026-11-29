@@ -517,6 +517,10 @@ While Bugle is still saving a recording that stopped at its `max_seconds`, the s
 *Saving…* and the disabled Stop entry reads *Saving the previous recording…*; a Record picked then
 starts once the save is done, and until then the entry reads *Saving the previous recording; the new
 one starts once it is saved* and the Record entries are disabled.
+A recording whose capture stopped early (a display or window went away, permission was revoked,
+or it was stopped from the system's screen-sharing control) is saved with what was captured and
+shows a *Recording stopped early* toast with the reason (click to open the file); if nothing could
+be saved, an error toast says *Recording failed* and why.
 Other actions
 report through a small toast in the top-right corner (thumbnail and file name;
 click to open).
