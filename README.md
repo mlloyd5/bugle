@@ -525,8 +525,8 @@ length or memory cap, the system recorder exiting) though nobody has called `rec
 when the recording process crashes or is killed.
 While Bugle is still saving a recording that stopped at its `max_seconds`, the status item shows
 *Saving…* and the disabled Stop entry reads *Saving the previous recording…*; a Record picked then
-starts once the save is done, and until then the entry reads *Saving the previous recording; the new
-one starts once it is saved* and the Record entries are disabled.
+starts once the save is done, and until then the entry reads *Saving, then the new recording…* and
+the Record entries are disabled.
 A recording whose capture stopped early (a display or window went away, permission was revoked,
 or it was stopped from the system's screen-sharing control) is saved with what was captured and
 shows *Recording stopped early* with the reason (click to open the file), also when Stop was
