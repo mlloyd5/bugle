@@ -774,14 +774,20 @@ mounted). The script copies the bundle off the share, runs it, tees the log
 into the share and `ditto`s the run directory back; the host enforces the time
 limit and a `Vm` guard stops and deletes the clone on every exit path.
 
-Signals (`interrupt.rs`): commands that own a VM install SIGINT, SIGTERM,
-SIGHUP and SIGQUIT handlers that only record the signal (a signal inherited as
-ignored stays ignored, so `nohup` works). Every child process `bundle`,
-`verify` and `smoke-vm` start goes through `interrupt::{status, output}` or
-`isolate`, which then put it in its own process group with a null stdin (a
-background group reading the terminal would stop on SIGTTIN), so a terminal's
-Ctrl-C reaches xtask alone; the one exception is the host `--smoke-test`
-launch, which never runs with the handlers installed. Every wait polls
+Signals (`interrupt.rs`): commands that own a VM or run the host smoke test
+install SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers that only record the
+signal (a signal inherited as ignored stays ignored, so `nohup` works). Every
+child process `bundle`, `verify` and `smoke-vm` start goes through
+`interrupt::{status, output}` or `isolate`, which then put it in its own
+process group with a null stdin (a background group reading the terminal
+would stop on SIGTTIN), so a terminal's Ctrl-C reaches xtask alone.
+`--smoke-test` (on `bundle` and `verify`) installs the handlers too: the app
+runs in its own group with a throwaway `--config` and `TMPDIR` in a temp
+directory (`smoke_config`, `smoke_command`), and its wait is interruptible
+and limited to `BUGLE_SMOKE_TIMEOUT` (180 s by default,
+`SMOKE_TIMEOUT_DEFAULT`). A time-out or Ctrl-C stops the app's whole group
+(an app that exits by itself is not swept), and the directory is removed
+however the run ends (`SmokeDir`). Every wait polls
 (`Wait`): interruptible waits (the build, codesign, notarytool, the boot
 probes, the test's `tart exec`, the sleeps between probes) notice the signal,
 SIGTERM (then SIGKILL after 5 s) the child's whole group and return
