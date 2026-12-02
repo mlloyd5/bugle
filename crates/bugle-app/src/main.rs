@@ -522,8 +522,14 @@ fn build_menu(config: &Config, keys: &HashMap<&'static str, String>) -> Result<M
     };
     take("sync_latest")?.set_enabled(config.sync.has_destination());
     items.stop.set_enabled(false);
-    items.api.set_text(format!("Start Agent API ({})", config.api.bind));
+    items.api.set_text(start_api_label(&config.api.bind));
     Ok(items)
+}
+
+/// The *Start Agent API* entry's label while the API is off, with the
+/// address it would listen on (`[api] bind`).
+pub(crate) fn start_api_label(bind: &str) -> String {
+    format!("Start Agent API ({bind})")
 }
 
 // ---------------------------------------------------------------------------
@@ -933,7 +939,7 @@ impl App {
     fn toggle_api(&mut self) {
         if let Some(api) = self.api.take() {
             api.stop();
-            self.items.api.set_text(format!("Start Agent API ({})", self.engine.config.api.bind));
+            self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
             return;
         }
         match start_api(self.engine.clone(), self.proxy.clone()) {
@@ -954,7 +960,7 @@ impl App {
 
     fn on_api_stopped(&mut self, err: Option<String>) {
         self.api = None;
-        self.items.api.set_text(format!("Start Agent API ({})", self.engine.config.api.bind));
+        self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
         if let Some(e) = err {
             self.toast_error(&format!("Agent API stopped: {e}"));
         }

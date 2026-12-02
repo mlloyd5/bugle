@@ -601,9 +601,10 @@ saved* (`RecordingView::saving_note`) only when a Record already waits, and
 is not queued (one Record at a time waits); during a plain save it is
 accepted and becomes the waiting Record. A Stop hotkey toasts *Saving the
 previous recording…* during a plain save, the longer sentence while a Record
-waits. `recording_view::command` makes these choices, from the view. The reap thread sends a `RecordingChanged` once
-`record_reap` returns (the engine's own announcements come while it still
-saves), so the state clears as soon as the file is written or failed.
+waits. `recording_view::command` makes these choices, from the view. The
+reap thread sends a `RecordingChanged` once `record_reap` returns (the
+engine's own announcements come while it still saves), so the state clears
+as soon as the file is written or failed.
 `recording_view::reaped` decides what the user hears about it, and about a
 recording stopped from the menu: a *Recording stopped early* notice (the
 reason and the file name; clicking opens the file) when `MediaItem::failure`

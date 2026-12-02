@@ -10,13 +10,13 @@
 //! open menu a disabled *Saving the previous recording…* entry with the
 //! Record entries enabled; then *Record Video* is chosen, which waits for
 //! the save, and the entry must read *Saving, then the new recording…*,
-//! with the three Record entries disabled. Once the hold is
-//! released the waiting Record opens its selection (a pick session with the
-//! window picker on, which the step cancels; a plain selection without,
-//! which the smoke test's main loop cancels), and the status item and menu
-//! must be back to idle: no title in the button's own font, *Stop
-//! Recording* disabled, Record enabled. With
-//! screenshots on ([`smoke_shots`]), a picture of each state.
+//! with the three Record entries disabled. Once the hold is released the
+//! waiting Record opens its selection (a pick session with the window
+//! picker on, which the step cancels; a plain selection without, which the
+//! smoke test's main loop cancels), and the status item and menu must be
+//! back to idle: no title in the button's own font, *Stop Recording*
+//! disabled, Record enabled. With screenshots on ([`smoke_shots`]), a
+//! picture of each state.
 //!
 //! The recording (the stream recorder, which stops at `max_seconds` to the
 //! frame) covers a small corner of the main display, without audio or the
@@ -296,12 +296,12 @@ fn run(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<(), Vec<String>> {
         std::thread::sleep(Duration::from_millis(400));
         smoke_shots::shoot("saving-title");
     }
-    let note = |s: Saving| crate::recording_view::RecordingView { title: None, own: false, other: None, saving: s }.saving_label().unwrap_or_default();
+    let label = |s: Saving| crate::recording_view::RecordingView { title: None, own: false, other: None, saving: s }.saving_label().unwrap_or_default();
     match read_open_menu(proxy, "saving-menu", "saving") {
         Ok(s) => check(
             "while saving",
             &s,
-            &Want { title: SAVING_TITLE, stop: note(Saving::Previous), stop_enabled: false, record_enabled: true, monospaced: true },
+            &Want { title: SAVING_TITLE, stop: label(Saving::Previous), stop_enabled: false, record_enabled: true, monospaced: true },
             &mut failures,
         ),
         Err(e) => failures.push(format!("while saving: {e:#}")),
@@ -317,7 +317,7 @@ fn run(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<(), Vec<String>> {
         Ok(s) => check(
             "Record waiting",
             &s,
-            &Want { title: SAVING_TITLE, stop: note(Saving::RecordWaits), stop_enabled: false, record_enabled: false, monospaced: true },
+            &Want { title: SAVING_TITLE, stop: label(Saving::RecordWaits), stop_enabled: false, record_enabled: false, monospaced: true },
             &mut failures,
         ),
         Err(e) => failures.push(format!("Record waiting: {e:#}")),

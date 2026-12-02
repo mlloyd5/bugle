@@ -98,8 +98,8 @@ impl RecordingView {
     /// while a Record waits.
     pub fn saving_note(&self) -> Option<&'static str> {
         match self.saving {
+            Saving::No | Saving::Previous => self.saving_label(),
             Saving::RecordWaits => Some("Saving the previous recording; the new one starts once it is saved"),
-            _ => self.saving_label(),
         }
     }
 }
@@ -332,11 +332,14 @@ mod tests {
 
     #[test]
     fn saving_labels_keep_the_menu_narrow() {
-        // No wider than the widest entry the menu shows otherwise.
-        let widest = other_process_label(u32::MAX).chars().count();
+        // The everyday menu's width is set by its widest entry, the default
+        // *Start Agent API (127.0.0.1:4848)*; a saving label no longer than
+        // it does not widen the menu. Characters stand in for rendered width
+        // (the entries share one font, and these labels have no wide glyphs).
+        let widest = crate::start_api_label(&bugle_core::config::ApiConfig::default().bind).chars().count();
         for saving in [Saving::Previous, Saving::RecordWaits] {
             let label = shown(saving).stop_item().0;
-            assert!(label.chars().count() <= widest, "{label:?} is wider than {widest} characters");
+            assert!(label.chars().count() <= widest, "{label:?} is longer than the {widest} characters of the widest entry");
         }
     }
 
