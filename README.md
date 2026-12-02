@@ -122,16 +122,23 @@ tested before it is notarized, made into a disk image or zip, or replaces
 in `dist/` changes (the staging directory is left, as after any failed step,
 and removed by the next run).
 `--smoke-test` instead runs `bugle-app --smoke-test` on this Mac,
-from the bundle with a throwaway config in a temp directory: saves, history and
-`TMPDIR` go there, sync is off and no global hotkey is registered, so your own
-config, captures and sync destination are never read or touched; the directory
-is removed afterwards (kept with `BUGLE_SMOKE_KEEP=1`). The app's opt-ins
-pass through from your environment: `BUGLE_SMOKE_CLIPBOARD=1` pastes through
-the real clipboard, `BUGLE_SMOKE_MICROPHONE=1` records the microphone and
-`BUGLE_SMOKE_SAVE=1` saves and exports (into the throwaway folder). From the
-release bundle the run took about 32 s; it is killed after 180 s
-(`BUGLE_SMOKE_TIMEOUT=<seconds>` changes that, and a bad value fails before
-anything is built).
+from the bundle with a throwaway `--config` in a temp directory: saves, history
+(and with it the live-recording state) and `TMPDIR` go there, sync, clipboard
+copy, the shutter sound and system notifications are off and no global hotkey
+is registered, and `BUGLE_CONFIG` is removed from its environment, so your own
+config, captures, history and sync destination are never read or touched and
+a running Bugle keeps its hotkeys. The directory is removed afterwards, also
+when the run fails, times out or is stopped with Ctrl-C (kept with
+`BUGLE_SMOKE_KEEP=1`). The app's opt-ins pass through from your environment:
+`BUGLE_SMOKE_CLIPBOARD=1` pastes through the real clipboard,
+`BUGLE_SMOKE_MICROPHONE=1` records the microphone, `BUGLE_SMOKE_SAVE=1` saves
+and exports (into the throwaway folder) and `BUGLE_SMOKE_SCREENSHOTS=<folder>`
+saves pictures of the menu-bar UI. From the release bundle the run took about
+32 s (about 50 s in the VM); after 180 s the app and anything it started are
+stopped and the run fails with a "timed out" error
+(`BUGLE_SMOKE_TIMEOUT=<seconds>` changes the limit, and a bad value fails
+before anything is built). The time-out, Ctrl-C and clean-up paths are
+covered by unit tests that launch a stand-in for the app.
 
 By default the binaries are built for the host architecture only (arm64 on
 Apple silicon, x86_64 on Intel), and the bundle does not launch on the other
