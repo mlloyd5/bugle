@@ -594,9 +594,10 @@ pub fn toast_show(png: Option<&[u8]>, title: &str, subtitle: &str, open_path: Op
     }
 }
 
-/// Whether toasts shown from now on appear in screen captures. They do not
-/// by default (`NSWindowSharingNone`); `bugle-app --smoke-test` lets them
-/// while it takes screenshots of its UI for review. Any thread.
+/// Whether toasts and quick-access panels shown from now on appear in screen
+/// captures. They do not by default (`NSWindowSharingNone`); `bugle-app
+/// --smoke-test` lets them while it takes screenshots of its UI for review.
+/// Any thread.
 pub fn toast_set_capturable(on: bool) {
     unsafe { ffi::bugle_toast_set_capturable(on as i32) }
 }
@@ -1384,6 +1385,19 @@ impl SckRecorder {
     #[doc(hidden)]
     pub fn fixture_stopped_at(&self) -> Option<f64> {
         Some(unsafe { ffi::bugle_fixture_sck_stopped_at(self.handle) }).filter(|t| t.is_finite())
+    }
+
+    /// For `bugle-app --smoke-test` only: make capture fail now with
+    /// `message`, as when ScreenCaptureKit stops the stream with an error
+    /// (the display or window gone). The stream is stopped and the recorder
+    /// told, off this thread; it then stops by itself, keeps what it captured
+    /// and gives `the capture stream stopped: <message>` as its
+    /// [`SckStopProbe::failure`]. A recording already stopping ignores it.
+    #[doc(hidden)]
+    pub fn fail_stream(&self, message: &str) {
+        if let Ok(m) = cstr(message) {
+            unsafe { ffi::bugle_sck_record_fail_stream(self.handle, m.as_ptr()) }
+        }
     }
 
     /// Stop capturing and finalise the file.

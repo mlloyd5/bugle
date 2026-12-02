@@ -1103,10 +1103,10 @@ static void toast_dismiss(void) {
     }];
 }
 
-// Toasts stay out of screen captures (NSWindowSharingNone) unless this is
-// set: `bugle-app --smoke-test` sets it while it takes screenshots of the UI
-// for review.
-static _Atomic int32_t g_toast_capturable = 0;
+// Toasts and quick-access panels (panel.m) stay out of screen captures
+// (NSWindowSharingNone) unless this is set: `bugle-app --smoke-test` sets it
+// while it takes screenshots of the UI for review.
+_Atomic int32_t g_toast_capturable = 0;
 
 void bugle_toast_set_capturable(int32_t on) {
     g_toast_capturable = on ? 1 : 0;
@@ -1882,6 +1882,10 @@ double bugle_media_duration(const char *path) {
     }
 }
 
+static AVAssetTrack *first_video_track(AVAsset *asset) {
+    return [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+}
+
 bugle_image_t bugle_video_frame(const char *path, double seconds) {
     @autoreleasepool {
         clear_error();
@@ -1891,8 +1895,18 @@ bugle_image_t bugle_video_frame(const char *path, double seconds) {
         gen.appliesPreferredTrackTransform = YES;
         gen.requestedTimeToleranceBefore = CMTimeMake(1, 10);
         gen.requestedTimeToleranceAfter = CMTimeMake(1, 10);
+        CMTime at = CMTimeMakeWithSeconds(seconds, 600);
+        // A time before the video track's first sample (it can start a few
+        // hundredths of a second in, after an empty edit, as stream
+        // recordings do) can fail with "Cannot Open" even within the
+        // tolerance: ask for the first one instead.
+        for (AVAssetTrackSegment *seg in first_video_track(asset).segments) {
+            if (seg.isEmpty) continue;
+            if (CMTimeCompare(at, seg.timeMapping.target.start) < 0) at = seg.timeMapping.target.start;
+            break;
+        }
         NSError *err = nil;
-        CGImageRef img = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(seconds, 600) actualTime:NULL error:&err];
+        CGImageRef img = [gen copyCGImageAtTime:at actualTime:NULL error:&err];
         if (!img) { set_error(@"frame extraction failed for %@: %@", url.path, err.localizedDescription); return (bugle_image_t){0}; }
         bugle_image_t out = cg_to_rgba(img);
         CGImageRelease(img);
@@ -1903,10 +1917,6 @@ bugle_image_t bugle_video_frame(const char *path, double seconds) {
 // ---------------------------------------------------------------------------
 // Editing: trimmed / re-encoded export, frame reader, frame writer
 // ---------------------------------------------------------------------------
-
-static AVAssetTrack *first_video_track(AVAsset *asset) {
-    return [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-}
 
 static AVURLAsset *precise_asset(const char *path) {
     return [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]]
@@ -3234,6 +3244,32 @@ char *bugle_sck_record_warnings(void *handle) {
         [rec.lock unlock];
         return s ? strdup(s.UTF8String) : NULL;
     }
+}
+
+// For `bugle-app --smoke-test` only: make capture fail now, as when
+// ScreenCaptureKit stops a stream with an error (the display or window gone):
+// the stream is stopped, then the delegate is told it stopped with `message`.
+// Off the calling thread, which may hold the engine's recorder lock; a
+// recording stopped meanwhile ignores the late delegate call, as it would a
+// real one.
+void bugle_sck_record_fail_stream(void *handle, const char *message) {
+    if (!handle) return;
+    BugleSckRecorder *rec = (__bridge BugleSckRecorder *)handle;
+    NSString *m = [NSString stringWithUTF8String:message ? message : ""] ?: @"";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            [rec.lock lock];
+            BOOL running = rec.stream && rec.captureRequested && !rec.stopping && !rec.streamStopped;
+            [rec.lock unlock];
+            if (running) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [rec.stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(sem); }];
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+            }
+            NSError *e = [NSError errorWithDomain:@"BugleSmokeTest" code:-1 userInfo:@{NSLocalizedDescriptionKey: m}];
+            [rec stream:rec.stream didStopWithError:e];
+        }
+    });
 }
 
 void *bugle_sck_record_probe(void *handle) {

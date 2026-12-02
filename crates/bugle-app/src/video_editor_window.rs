@@ -365,7 +365,7 @@ impl App {
                     bugle_platform::video_editor_close();
                 }
                 tracing::info!("video editor: exported {}", n.subtitle);
-                if !self.quick_show_notice(&n) {
+                if self.quick_show_notice(&n).is_none() {
                     self.toast(&n);
                 }
                 self.refresh_recent();

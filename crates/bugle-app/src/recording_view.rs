@@ -195,6 +195,11 @@ pub enum Reaped {
     StoppedEarly { title: String, subtitle: String },
 }
 
+/// The title of the usual notice for a saved recording of `seconds`.
+pub fn saved_title(seconds: f64) -> String {
+    format!("Recording saved ({seconds:.0}s)")
+}
+
 /// The title of the notice for a recording whose capture stopped early.
 pub const STOPPED_EARLY_TITLE: &str = "Recording stopped early";
 

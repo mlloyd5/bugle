@@ -23,6 +23,9 @@ typedef void (*bugle_panel_free_t)(void *ctx);
 // Choice codes passed to the callback besides button indices (>= 0).
 enum { BUGLE_PANEL_CLOSE = -1, BUGLE_PANEL_THUMBNAIL = -2 };
 
+// Set by bugle_toast_set_capturable (shim.m).
+extern _Atomic int32_t g_toast_capturable;
+
 static const CGFloat kPanelHeight = 104;
 // Distance from the screen edges, and between stacked panels.
 static const CGFloat kPanelMargin = 16, kPanelGap = 8;
@@ -263,9 +266,10 @@ int32_t bugle_panel_show(uint64_t ident, const uint8_t *png, size_t len, const c
                                    NSWindowCollectionBehaviorIgnoresCycle;
         panel.hidesOnDeactivate = NO;
         panel.becomesKeyOnlyIfNeeded = YES;
-        // Keep it out of screen captures where the window server honours this;
-        // the app also hides the panels before every capture it starts.
-        panel.sharingType = NSWindowSharingNone;
+        // Keep it out of screen captures where the window server honours this
+        // (unless the smoke test takes screenshots); the app also hides the
+        // panels before every capture it starts.
+        panel.sharingType = g_toast_capturable ? NSWindowSharingReadOnly : NSWindowSharingNone;
         panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
 
         NSVisualEffectView *root = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
@@ -306,6 +310,8 @@ int32_t bugle_panel_show(uint64_t ident, const uint8_t *png, size_t len, const c
         s.textColor = [NSColor colorWithWhite:1 alpha:0.75];
         s.lineBreakMode = NSLineBreakByTruncatingMiddle;
         s.frame = NSMakeRect(tx, height - pad - 36, textW + 20, 16);
+        // The whole line on hover, when it is cut short.
+        s.toolTip = s.stringValue;
         [root addSubview:s];
 
         CGFloat bx = tx;

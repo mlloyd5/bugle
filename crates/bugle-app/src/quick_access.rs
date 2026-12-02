@@ -252,6 +252,7 @@ impl QuickAccess {
         self.shown.len()
     }
 
+
     /// Map a click to the action and its target and end that panel; the
     /// others stay. Clicks on a panel that has ended are ignored.
     pub fn on_choice(&mut self, generation: u64, choice: PanelChoice) -> Option<(PanelAction, Target)> {

@@ -276,6 +276,9 @@ int32_t bugle_sck_record_stop(void *handle);
 // recording); release each one with bugle_sck_probe_release. `failure`
 // (malloc'd, NULL when none) is why it stopped, when that was a failure.
 void *bugle_sck_record_probe(void *handle);
+// `bugle-app --smoke-test` only: capture fails now with `message`, as when
+// the stream stops with an error (asynchronously).
+void bugle_sck_record_fail_stream(void *handle, const char *message);
 int32_t bugle_sck_probe_stopped(void *probe);
 char *bugle_sck_probe_failure(void *probe);
 void bugle_sck_probe_release(void *probe);

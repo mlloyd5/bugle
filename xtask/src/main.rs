@@ -81,7 +81,7 @@ enum Cmd {
         /// The bundle to check (default dist/Bugle.app).
         app: Option<PathBuf>,
         /// Also launch the bundled app with `--smoke-test` on this Mac (it
-        /// takes over the screen for about 40 s), with a throwaway config in
+        /// takes over the screen while it runs), with a throwaway config in
         /// a temp dir (saves, history and TMPDIR there; no sync, clipboard or
         /// hotkeys), removed afterwards. Stopped after 180 s, or
         /// BUGLE_SMOKE_TIMEOUT seconds. See --smoke-vm.
@@ -151,7 +151,7 @@ struct BundleArgs {
     #[arg(long)]
     notarize: bool,
     /// Launch the bundled app with `--smoke-test` after verifying, on this
-    /// Mac (it takes over the screen for about 40 s; see --smoke-vm), with
+    /// Mac (it takes over the screen while it runs; see --smoke-vm), with
     /// the same throwaway config and time limit as `verify --smoke-test`.
     #[arg(long)]
     smoke_test: bool,
@@ -929,12 +929,13 @@ fn rosetta_available() -> bool {
 /// How long the app's `--smoke-test` may take before it is stopped, on this
 /// Mac ([`smoke`]) and in the VM (where `smoke_vm.rs` adds a minute for the
 /// copies), unless `BUGLE_SMOKE_TIMEOUT` (whole seconds) says otherwise.
-/// A run from a release bundle took about 40 s on an M-series host and about
-/// 65 s in the VM, most of it the editors, the level meter's 2 s recording
-/// (with its encode and waveform) and the short recording of the saving
-/// step. 180 s is nearly three times the slower of those, enough for a debug
-/// bundle, a busy machine or a first launch that waits on a permission
-/// check, while a hung run still fails within a few minutes.
+/// A run from a release bundle took about 40 s on an M-series host before
+/// the reap-notice step was added (not timed there since) and about 75 s in
+/// the VM with it, most of it the editors, the level meter's 2 s recording
+/// (with its encode and waveform) and the short recordings of the saving and
+/// reap-notice steps. 180 s is well over twice the slower of those, enough
+/// for a debug bundle, a busy machine or a first launch that waits on a
+/// permission check, while a hung run still fails within a few minutes.
 const SMOKE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(180);
 
 /// The smoke-test time limit from `BUGLE_SMOKE_TIMEOUT` as
@@ -1079,8 +1080,8 @@ fn smoke_wait_error(e: anyhow::Error, limit: Duration) -> anyhow::Error {
 }
 
 /// Launches the bundled app with `--smoke-test` (overlay, toast, pin, the
-/// panels and editors, a 2 s recording and a short one that stops by
-/// itself; then it quits by itself) and fails
+/// panels and editors, a 2 s recording and short ones that stop by
+/// themselves; then it quits by itself) and fails
 /// if it errors or does not finish within `limit`. The app gets a throwaway
 /// config ([`smoke_config`]) and its own `TMPDIR` ([`smoke_command`]), both
 /// in a temp directory removed afterwards, so the run never touches the
