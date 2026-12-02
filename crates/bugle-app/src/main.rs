@@ -125,6 +125,9 @@ enum AppEvent {
     /// The engine started or stopped a recording, from whichever thread
     /// (the app's own Agent API included): redraw the recording state now.
     RecordingChanged,
+    /// The worker started this recording for a Record action (sent before
+    /// its `Done`): the app's own ([`App::own_recording`]).
+    RecordStarted(recording_view::OwnRecording),
     /// The reap thread finalised a recording that stopped by itself and
     /// the user should hear about it ([`App::on_reaped`]).
     Reaped(Result<Notice, String>),
@@ -284,6 +287,9 @@ fn run_action(engine: &Engine, action: Action, proxy: &Proxy) -> Result<Option<N
                 Err(e) if is_cancelled(&e) => return Ok(None),
                 Err(e) => return Err(e),
             };
+            if let Some(own) = recording_view::OwnRecording::of(&status) {
+                proxy.send(AppEvent::RecordStarted(own));
+            }
             Ok(Some(Notice {
                 title: format!("Recording {}", if format == RecordingFormat::Gif { "GIF" } else { "video" }),
                 subtitle: status.output.as_deref().map(|p| file_name(std::path::Path::new(p))).unwrap_or_default(),
@@ -570,10 +576,12 @@ struct App {
     /// The recording this app's worker last started (from the menu or a
     /// hotkey) while the engine still holds it: a reap of that one gets the
     /// usual *Recording saved* notice, while an Agent API caller's stays
-    /// quiet. Cleared when the app stops or reaps it, and on every status
-    /// read once the engine no longer holds it (an Agent API `record_stop`
-    /// took it, or a `record_start` finalised it and started another), see
-    /// [`recording_view::still_own`].
+    /// quiet. Set by [`AppEvent::RecordStarted`] with what the worker's
+    /// start returned; cleared when the app stops or reaps it, and, once the
+    /// engine no longer holds it (an Agent API `record_stop` took it, or a
+    /// `record_start` finalised it and started another), by the next
+    /// [`App::update_recording_ui`] (each recording change and tick) or
+    /// [`App::reap_auto_stopped`]; see [`recording_view::still_own`].
     own_recording: Option<recording_view::OwnRecording>,
     quick: quick_access::QuickAccess,
     /// Numbers editor windows, so a late save or preview reaches only its own.
@@ -730,16 +738,9 @@ impl App {
 
     fn on_done(&mut self, action: Action, result: Result<Option<Notice>, String>) {
         self.busy = false;
-        match (action, &result) {
-            // Started (a cancelled pick answers `None`). The reaper only
-            // starts from this thread, so the recording is still in the
-            // engine, running or stopped by itself, unless an API
-            // `record_stop` took it.
-            (Action::RecordVideo | Action::RecordGif | Action::RecordWindow, Ok(Some(_))) => {
-                self.own_recording = recording_view::OwnRecording::of(&self.engine.record_status());
-            }
-            (Action::StopRecording, _) => self.own_recording = None,
-            _ => {}
+        // A Record that started came with `RecordStarted` before this.
+        if action == Action::StopRecording {
+            self.own_recording = None;
         }
         // Started, failed or cancelled: no Record waits any more.
         self.record_running = false;
@@ -824,7 +825,8 @@ impl App {
     /// gets the media record (with its `failure`, if capture stopped early).
     fn reap_auto_stopped(&mut self) {
         use std::sync::atomic::Ordering;
-        if self.engine.record_status().state != RecordingState::Finishing || self.reaping.swap(true, Ordering::SeqCst) {
+        let st = self.engine.record_status();
+        if st.state != RecordingState::Finishing || self.reaping.swap(true, Ordering::SeqCst) {
             return;
         }
         /// Clears `reaping` however the reap thread ends (a panic too), and
@@ -841,7 +843,10 @@ impl App {
             }
         }
         let (engine, reaping) = (self.engine.clone(), Reaping(self.reaping.clone(), Some(self.proxy.clone())));
-        let (proxy, ours) = (self.proxy.clone(), self.own_recording.take());
+        // Whose it is, decided here: the saved file's path can differ from
+        // the recording's (a `[sync]` in move mode moves it).
+        let own = recording_view::still_own(self.own_recording.take(), &st);
+        let (proxy, ours) = (self.proxy.clone(), own.is_some());
         let spawned = std::thread::Builder::new().name("bugle-reap".into()).spawn(move || {
             let reaped = engine.record_reap();
             // The save is over: *Saving…* clears now, before the notice's
@@ -853,7 +858,7 @@ impl App {
                         Some(why) => tracing::warn!("recording stopped early ({why}), saved what was captured to {}", m.path.display()),
                         None => tracing::info!("recording stopped by itself, saved to {}", m.path.display()),
                     }
-                    recording_notice(&engine, &m, ours.is_some_and(|o| o.output == m.path)).map(Ok)
+                    recording_notice(&engine, &m, ours).map(Ok)
                 }
                 Some(Err(e)) => Some(Err(recording_view::reap_failed(&format!("{e:#}")))),
                 None => None,
@@ -865,6 +870,8 @@ impl App {
         if let Err(e) = spawned {
             tracing::warn!("could not start the thread finalising a recording: {e}");
             self.reaping.store(false, Ordering::SeqCst);
+            // The next tick tries again, with it.
+            self.own_recording = own;
         }
     }
 
@@ -1205,6 +1212,7 @@ fn main() -> Result<()> {
                 AppEvent::Done(action, result) => app.on_done(action, result),
                 AppEvent::ApiStopped(err) => app.on_api_stopped(err),
                 AppEvent::RecordingChanged => app.on_recording_changed(),
+                AppEvent::RecordStarted(own) => app.own_recording = Some(own),
                 AppEvent::Reaped(r) => app.on_reaped(r),
                 AppEvent::QuickAccess(e) => app.on_quick(e),
                 AppEvent::Editor(m) => app.on_editor(m),

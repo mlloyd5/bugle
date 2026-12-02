@@ -539,6 +539,18 @@ mod tests {
         assert_eq!(OwnRecording::of(&recording(RecordingState::Finishing, "/tmp/a.mp4", t)), Some(own));
         assert_eq!(OwnRecording::of(&idle()), None);
         assert_eq!(OwnRecording::of(&RecordingStatus { state: RecordingState::Active, ..idle() }), None, "no file reported");
+        assert_eq!(OwnRecording::of(&recording(RecordingState::Idle, "/tmp/a.mp4", t)), None, "idle, whatever else it says");
+    }
+
+    #[test]
+    fn own_recording_moved_by_sync_is_still_saved() {
+        // Whose it is comes from the status before the reap; the saved
+        // item's path is not compared (a `[sync]` in move mode moves it).
+        let t = Utc::now();
+        let own = Some(OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t });
+        let ours = still_own(own, &recording(RecordingState::Finishing, "/tmp/a.mp4", t)).is_some();
+        let moved = bugle_core::MediaItem { path: PathBuf::from("/Volumes/Sync/a.mp4"), ..item(None) };
+        assert_eq!(reaped(&moved, ours), Reaped::Saved);
     }
 
     #[test]
@@ -563,6 +575,7 @@ mod tests {
         // to a different file or to the same one.
         let later = t + chrono::Duration::milliseconds(1500);
         assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/b.mp4", later)), None);
+        assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/b.mp4", t)), None, "same start, other file");
         assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/a.mp4", later)), None);
         assert_eq!(still_own(own(), &recording(RecordingState::Finishing, "/tmp/a.mp4", later)), None, "and that one stopped by itself");
     }
