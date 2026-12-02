@@ -97,7 +97,7 @@ cargo xtask dmg                    # also dist/Bugle-<version>.dmg (= bundle --d
 cargo xtask bundle --universal     # arm64 + x86_64 in one bundle
 cargo xtask bundle --smoke-vm      # then smoke-test that bundle in a throwaway macOS VM (see Testing in a VM)
 cargo xtask verify --smoke-vm      # re-check a bundle, then smoke-test it in a VM
-cargo xtask verify --smoke-test    # the same smoke test on this Mac (takes over the screen ~30 s)
+cargo xtask verify --smoke-test    # the same smoke test on this Mac (takes over the screen ~40 s)
 cargo xtask smoke-vm               # build and smoke-test in a VM (see Testing in a VM)
 ```
 
@@ -134,7 +134,7 @@ when the run fails, times out or is stopped with Ctrl-C (kept with
 `BUGLE_SMOKE_MICROPHONE=1` records the microphone, `BUGLE_SMOKE_SAVE=1` saves
 and exports (into the throwaway folder) and `BUGLE_SMOKE_SCREENSHOTS=<folder>`
 saves pictures of the menu-bar UI. From the release bundle the run took about
-32 s (about 50 s in the VM); after 180 s the app and anything it started are
+40 s (about 65 s in the VM); after 180 s the app and anything it started are
 stopped and the run fails with a "timed out" error
 (`BUGLE_SMOKE_TIMEOUT=<seconds>` changes the limit, and a bad value fails
 before anything is built). The time-out, Ctrl-C and clean-up paths are
@@ -236,9 +236,9 @@ credentials are missing or incomplete; any failing step fails the run.
 
 ### Testing in a VM
 
-The smoke test takes over the Mac it runs on for about 30 s: overlays, editor
+The smoke test takes over the Mac it runs on for about 40 s: overlays, editor
 windows, in-process mouse and key events, a 2 s recording with system audio and
-a sound. `cargo xtask smoke-vm` runs it in a macOS virtual machine instead,
+a sound, and a short one that stops by itself. `cargo xtask smoke-vm` runs it in a macOS virtual machine instead,
 with [Tart](https://tart.run) (Apple's Virtualization.framework; Apple silicon
 only), so nothing appears on your screen, clipboard or speakers.
 
@@ -300,14 +300,17 @@ which the guest script sets), in `share/artifacts/screenshots`, listed at the
 end of the run: the status item while another Bugle process records, the open
 menu with that process's disabled entry, the toast *Stop Recording* shows then,
 the recording timer and level meter in the status item a second or two apart,
-the open menu with the meter, and the idle menu after the stop. Each is the
+the open menu with the meter, the idle menu after the stop, and the save of a
+recording that stopped by itself: *Saving…* in the status item, the open menu
+while it saves and once *Record Video* waits for it, and the menu bar and menu
+once it is saved. Each is the
 whole guest display, `-bar` (the rightmost 400 points of the menu bar, the
 same strip of the display in every shot, so the timer's width can be compared)
 and, while a menu or toast is
 up, `-crop` around it. The status item's position is printed with each shot.
 They are taken in the app with ScreenCaptureKit while the menu stays open; the
 toast, which keeps itself out of screen captures, is let in while shots are on.
-They add about three seconds to a run. A shot that fails is a warning, not a
+They add about five seconds to a run. A shot that fails is a warning, not a
 failed run. The guest's display is 1024×768 at 1×, and its appearance is light:
 switching a running guest to dark mode needs System Events (an Automation
 grant the guest agent lacks) or a new login, so dark mode is not shown. On
@@ -354,8 +357,8 @@ longer than `BUGLE_SMOKE_TIMEOUT` plus a minute for the copies, if the VM is not
 ready within `BUGLE_SMOKE_VM_BOOT_TIMEOUT` (300 s), or if the recording step
 was skipped for lack of Screen Recording access. Nothing is downloaded on its
 own: a missing `tart` or image is an error naming the command to run. With the
-build cached, a run takes about 80–90 s on an M-series Mac: the VM is ready
-after 30–45 s and the smoke test takes about 50 s.
+build cached, a run takes about 95–110 s on an M-series Mac: the VM is ready
+after 30–45 s and the smoke test takes about 65 s.
 
 ## Permissions
 

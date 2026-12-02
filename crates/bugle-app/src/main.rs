@@ -20,6 +20,7 @@ mod quick_access;
 mod quick_panel;
 mod recent_probe;
 mod recording_view;
+mod saving_smoke;
 mod smoke_input;
 mod smoke_shots;
 mod video_editor;
@@ -59,7 +60,7 @@ struct Cli {
     verbose: bool,
     /// Show the overlay, a toast, a pin, the quick-access panel, the
     /// markup editor and the video editor, make a 2 s recording with the level meter (status
-    /// menu open), then exit. Exercises the in-app UI plumbing without needing a keyboard.
+    /// menu open) and one that stops by itself (its *Saving…* states), then exit. Exercises the in-app UI plumbing without needing a keyboard.
     #[arg(long, hide = true)]
     smoke_test: bool,
     /// Open the markup editor at launch for a media id, `latest` or an
@@ -787,6 +788,7 @@ impl App {
                 }
             }
             self.tray.set_title(shown.title.as_deref());
+            saving_smoke::note_shown(shown.saving, shown.record_enabled());
             self.recording_shown = Some(shown);
         }
         if let Err(e) = self.items.meter.update(&self.items.menu, st.audio_levels.as_ref()) {
@@ -1267,9 +1269,12 @@ fn smoke_test(engine: Arc<Engine>, proxy: Proxy) -> Instant {
             smoke_fail("input", "one or more checks failed, see the lines above");
         }
         smoke_other_recording(&engine, &proxy);
-        // Last: it records.
+        // Last: these record.
         if let Err(e) = meter_smoke::smoke(&engine, &proxy) {
             smoke_fail("level meter", e);
+        }
+        if let Err(e) = saving_smoke::smoke(&engine, &proxy) {
+            smoke_fail("saving", e);
         }
         std::thread::sleep(Duration::from_millis(1500));
         proxy.send(AppEvent::Quit);
@@ -1418,35 +1423,8 @@ fn smoke_other_recording_ui(proxy: &Proxy, pid: u32) -> Result<()> {
         std::thread::sleep(Duration::from_millis(400));
         smoke_shots::shoot("other-recording-timer");
     }
-    // Opened again once if something closed it before it was read, as the
-    // level-meter step does.
-    let mut json = String::new();
-    for attempt in 1..=2 {
-        let shot = smoke_shots::shoot_open_menu_soon("other-recording-menu");
-        let report = meter_smoke::ask_probe(proxy).recv_timeout(Duration::from_secs(6));
-        if let Some(s) = shot {
-            let _ = s.join();
-        }
-        json = match report {
-            Ok(Ok(json)) => json,
-            Ok(Err(e)) => anyhow::bail!("status menu probe: {e}"),
-            Err(_) => anyhow::bail!("no report from the status menu probe"),
-        };
-        match meter_smoke::closed_early(&json) {
-            Some(after) if attempt == 1 => eprintln!(
-                "smoke test: other process recording: the status menu was closed from outside after {after:.2}s, before it was read; opening it again"
-            ),
-            _ => break,
-        }
-    }
-    let v: serde_json::Value = serde_json::from_str(&json).context("status menu probe report")?;
-    if v["opened"] != serde_json::Value::Bool(true) {
-        anyhow::bail!("the status menu did not open");
-    }
-    let s = &v["sample"];
-    if s.is_null() {
-        anyhow::bail!("the status menu closed before it was read, twice");
-    }
+    let sample = saving_smoke::read_open_menu(proxy, "other-recording-menu", "other process recording")?;
+    let s = &sample;
     let want = recording_view::other_process_label(pid);
     let items = s["items"].as_array().cloned().unwrap_or_default();
     let at = items.iter().position(|i| i.as_str() == Some(want.as_str()));

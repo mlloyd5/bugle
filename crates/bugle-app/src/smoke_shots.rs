@@ -3,7 +3,7 @@
 //! (`cargo xtask smoke-vm` sets it in the guest and copies the folder back).
 //! The steps check the same states by reading them; these pictures show
 //! what they look like: the recording timer, the menu and the toast while
-//! another process records, the live level meter.
+//! another process records, the live level meter, the *Saving…* states.
 //!
 //! Each shot is the main display (`NN-<name>.png`), the rightmost
 //! [`BAR_WIDTH`] points of the menu bar (`NN-<name>-bar.png`, the same strip

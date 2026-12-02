@@ -503,7 +503,7 @@ its run-loop observers and its event-proxy source are all registered in
 menu tracks in, and a click on the status item opens the menu from
 NSApplication's event dispatch, outside the event-loop handler, so the
 handler keeps running during tracking. `--smoke-test` measures something
-consistent with it on a real recording (`meter_smoke.rs`, run last): about
+consistent with it on a real recording (`meter_smoke.rs`, run next to last): about
 2 s of a 320×200 corner of the main display with system audio, a quiet
 `afplay` sound for the meter to show, and the record status polled for
 levels in -100..0 dBFS. Once the app shows the recording, the status menu is
@@ -618,7 +618,18 @@ already says "recording failed"). The
 app's own recording wins over its save, and its save over another process's
 recording (the app never waits for those). (The
 busy answer covers the reap only: a start that finds an auto-stopped
-recording not yet reaped still finalises it itself first.)
+recording not yet reaped still finalises it itself first.) The smoke test's
+"saving" step (`saving_smoke.rs`, run after the level-meter step) records a
+320×200 corner without audio with a `max_seconds` of 1.5 s, lets the app reap
+it, and holds the save open once the file is written
+(`Engine::hold_recording_save`, a lock only the smoke test takes, which the
+reap reads before `saving` clears; uncontended otherwise): the status item
+must read *Saving…* with the Stop entry disabled and the Record entries
+enabled; after *Record Video* from the menu, the longer entry text with the
+Record entries disabled; once released, the waiting Record opens its
+selection (cancelled by the step), and the status item and menu go back to
+idle (no title in the button's own font, *Stop Recording* disabled, Record
+enabled). The recording is checked to be a readable movie and removed.
 When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a
