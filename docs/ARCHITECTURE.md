@@ -786,7 +786,8 @@ exit quotes its log for other images). The script then
 no code requirement so ad-hoc rebuilds still match, into the system and the
 user `TCC.db` (macOS 27: the user database is found through `tccd`'s open
 files), the same way the image build grants its guest agent; a `sqlite3`
-failure exits 6 and is reported with its error. Writing TCC.db
+failure exits 6 and is reported with its error. It then records the
+screen-capture approvals (`approve_capture_lines`, below). Writing TCC.db
 needs SIP off, which those images already are in the guest (their build runs
 `csrutil disable` from guest recovery); the host is never asked to change SIP.
 A run (`VmSmoke`; `bundle --smoke-vm` and `verify --smoke-vm` make one before
@@ -805,9 +806,25 @@ needed). `--no-audio` leaves the guest a null speaker, so system audio is
 still a device to record while nothing plays on the host and the host
 microphone is not attached. Readiness is `tart exec <vm> test -e
 "/Volumes/My Shared Files/run/run.sh"` (agent up, user logged in, shares
-mounted). The script copies the bundle off the share, runs it, tees the log
-into the share and `ditto`s the run directory back; the host enforces the time
-limit and a `Vm` guard stops and deletes the clone on every exit path.
+mounted). The script copies the bundle off the share, records the
+screen-capture approvals, runs the app, tees the log into the share and
+`ditto`s the run directory back; the host enforces the time limit and a `Vm`
+guard stops and deletes the clone on every exit path. The approvals
+(`approve_capture_lines`, in the run script and in `--prepare`): a process
+`tart exec` starts has the guest agent as its responsible process, so
+`replayd` attributes Bugle's captures to `tart-guest-agent` and, with no
+approval on record for it, shows its "bypass the system private window
+picker" alert over the screen the smoke test photographs. The step finds the
+script's parent executable with `lsof -d txt` (a warning unless it is
+`tart-guest-agent`), writes dict entries dated 2100 for it and Bugle's guest
+executable into `ScreenCaptureApprovals.plist` with PlistBuddy (merged from
+XML: PlistBuddy reads a date typed on its command line by the locale and
+ignores one it cannot parse), and restarts `replayd` with `launchctl
+kickstart -k` (it keeps the approvals in memory and writes them back, and a
+SIGTERM waits for its open transactions). It runs only on guests from macOS
+26, the format checked; failures print `warning:` lines and never stop the
+run. The run script tees the step's output to `approve.log` in the share, and
+the host repeats its warnings.
 
 Signals (`interrupt.rs`): commands that own a VM or run the host smoke test
 install SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers that only record the
