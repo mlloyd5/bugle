@@ -20,7 +20,9 @@
 //!   runs are cheap, clean and can overlap), boots it headless with two
 //!   shares (the bundle read-only, a run directory read-write), runs the
 //!   smoke test through the Tart guest agent (`tart exec`) with the
-//!   throwaway config from [`crate::smoke_config`], streams its output,
+//!   throwaway config from [`crate::smoke_config`] (after recording the
+//!   screen-capture approval macOS would otherwise ask for in a dialog over
+//!   the screenshots: [`approve_capture_lines`]), streams its output,
 //!   copies the guest's run directory back (with the app's screenshots of
 //!   its menu-bar UI, listed at the end: [`report_screenshots`]) and deletes
 //!   the VM. Clones never let Tart prune its image cache ([`clone_command`]).
@@ -337,7 +339,8 @@ fn missing_grant(log: &str) -> Option<&str> {
 
 /// The shell script run in the guest: copy the bundle `shared_name` out of
 /// the read-only share to `Bugle.app` in [`GUEST_DIR`] (the path the TCC
-/// grants name), run the smoke test
+/// grants name), keep macOS's screen-capture alert for the guest agent off
+/// the screen ([`approve_capture_lines`]), run the smoke test
 /// with the throwaway config, tee its output to the run share and copy the
 /// guest run directory (captures, history, kept temp files, the screenshots
 /// of the menu-bar UI in [`SCREENSHOTS`]) back.
@@ -358,6 +361,7 @@ rm -rf {dir} && mkdir -p {captures} {tmp} || exit 90
 ditto {shared_app} {app} || exit 91
 cp {shared_config} {config} || exit 92
 cd {run} || exit 93
+{approve}
 env -u BUGLE_CONFIG TMPDIR={tmp} BUGLE_SMOKE_SCREENSHOTS={screenshots} \
   BUGLE_SMOKE_KEEP=1 BUGLE_SMOKE_CLIPBOARD=1 BUGLE_SMOKE_SAVE=1 \
   {exe} --smoke-test --config {config} 2>&1 | tee {log}
@@ -374,6 +378,7 @@ exit "$status"
         shared_config = q(&format!("{shared_run}/config.toml")),
         config = q(&format!("{run}/config.toml")),
         exe = q(&format!("{app}/Contents/MacOS/{APP_EXECUTABLE}")),
+        approve = approve_capture_lines(&format!("{app}/Contents/MacOS/{APP_EXECUTABLE}")),
         log = q(&format!("{shared_run}/smoke.log")),
         artifacts = q(&format!("{shared_run}/artifacts")),
         run = q(&run),
@@ -718,9 +723,10 @@ fn prepare_failure(code: Option<i32>, from: &str, major: u32) -> String {
 
 /// The `--prepare` script: grant [`TCC_SERVICES`] to Bugle by bundle id and
 /// by the guest executable's path, in the system and the user TCC database
-/// (the way the Cirrus Labs images grant their guest agent), and mark the
-/// screen-capture approval as fresh for macOS 15's periodic re-confirmation
-/// (best effort). [`grant_plan`] has checked SIP and the macOS version.
+/// (the way the Cirrus Labs images grant their guest agent), and record the
+/// screen-capture approvals of the guest agent and Bugle
+/// ([`approve_capture_lines`]; each run records them again, for images
+/// prepared before). [`grant_plan`] has checked SIP and the macOS version.
 fn guest_prepare_script(bundle_id: &str, exe: &str, user_db: UserDb) -> String {
     let sql = tcc_sql(bundle_id, exe);
     let find_user_db = find_user_db(user_db);
@@ -734,11 +740,79 @@ for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$user_db"; do
   if ! err=$(sudo sqlite3 "$db" {sql} 2>&1); then echo "sqlite3 $db: $err" >&2; exit {EXIT_SQLITE}; fi
   echo "granted in $db"
 done
-approvals="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals"
-defaults write "$approvals" {exe} -date "2100-01-01 00:00:00 +0000" 2>/dev/null || true
+{approve}
 "#,
         sql = sh_quote(&sql),
+        approve = approve_capture_lines(exe),
+    )
+}
+
+/// The far-future date [`approve_capture_lines`] records (XML plist form).
+const APPROVED_UNTIL: &str = "2100-01-01T00:00:00Z";
+
+/// Guest script lines that keep macOS 15+ from asking again whether a
+/// screen recorder may "bypass the system private window picker": `replayd`
+/// alerts once a client's entry in its `ScreenCaptureApprovals.plist` (one
+/// dict per executable path) is missing or old. A process started by `tart
+/// exec` has the Tart guest agent as its responsible process, so the alert
+/// names the agent, not Bugle, and sits over the middle of the screen the
+/// smoke test photographs. The lines record [`APPROVED_UNTIL`] for the
+/// resolved executable of the script's parent (the agent) and for `exe`,
+/// then restart `replayd`, which reads the file only when it starts (launchd
+/// starts it again on the next capture). Best effort: a failure is printed,
+/// never fatal, since the alert only spoils the screenshots. A path with ':'
+/// (PlistBuddy's key separator) or '"' fails; [`GUEST_DIR`] has neither.
+fn approve_capture_lines(exe: &str) -> String {
+    format!(
+        r#"# Keep replayd's periodic screen-capture alert off the guest's screen.
+{function}
+if agent=$(realpath "$(ps -o comm= -p "$PPID")") && approve_screen_capture \
+    "$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist" "$agent" {exe}; then
+  killall replayd 2>/dev/null || true
+else
+  echo "warning: could not record the screen-capture approvals; macOS may show its alert in the screenshots" >&2
+fi"#,
+        function = approve_capture_function(),
         exe = sh_quote(exe),
+    )
+}
+
+/// `approve_screen_capture <plist> <executable>...`: replaces each
+/// executable's entry in `<plist>` (created if missing) with one approved
+/// until [`APPROVED_UNTIL`]; returns 1 on the first failure. The entry is
+/// merged from an XML plist, because PlistBuddy parses a date typed on its
+/// command line by the locale and ignores one it cannot read (exiting 0); the
+/// `Print` afterwards checks that the entry is there.
+fn approve_capture_function() -> String {
+    let date = |key: &str| format!("<key>{key}</key><date>{APPROVED_UNTIL}</date>");
+    let entry = [
+        date("kScreenCaptureApprovalLastAlerted"),
+        date("kScreenCaptureApprovalLastUsed"),
+        date("kScreenCapturePrivacyHintDate"),
+        "<key>kScreenCapturePrivacyHintPolicy</key><integer>2592000</integer>".into(),
+    ]
+    .join("");
+    format!(
+        r#"approve_screen_capture() {{
+  local plist=$1 entry client pb=/usr/libexec/PlistBuddy; shift
+  mkdir -p "$(dirname "$plist")" || return 1
+  [ -f "$plist" ] || plutil -create xml1 "$plist" || return 1
+  entry=$(mktemp) || return 1
+  printf '%s\n' {xml} > "$entry"
+  for client in "$@"; do
+    case $client in *[:\"]*) echo "cannot name $client in a PlistBuddy key" >&2; rm -f "$entry"; return 1;; esac
+    "$pb" -c "Delete \":$client\"" "$plist" >/dev/null 2>&1
+    if ! {{ "$pb" -c "Add \":$client\" dict" -c "Merge \"$entry\" \":$client\"" "$plist" >/dev/null &&
+      "$pb" -c "Print \":$client:kScreenCaptureApprovalLastAlerted\"" "$plist" >/dev/null; }}; then
+      rm -f "$entry"; return 1
+    fi
+    echo "screen capture approved until 2100 for $client"
+  done
+  rm -f "$entry"
+}}"#,
+        xml = sh_quote(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>{entry}</dict></plist>"#
+        )),
     )
 }
 
@@ -1498,6 +1572,61 @@ mod tests {
         assert!(home.contains(&format!("exit {EXIT_SQLITE}")) && home.contains(&format!("exit {EXIT_MISSING_DB}")));
         let tccd = guest_prepare_script("io.example.bugle", "/p", UserDb::Tccd);
         assert!(tccd.contains("-c tccd") && tccd.contains(&format!("exit {EXIT_NO_USER_DB}")), "{tccd}");
+    }
+
+    #[test]
+    fn scripts_approve_screen_capture() {
+        let exe = "'/Users/admin/bugle-smoke/Bugle.app/Contents/MacOS/bugle-app'";
+        let run = guest_run_script("Bugle.app");
+        // Approved for the guest agent (the script's parent) and Bugle, then
+        // replayd restarted, all before the app starts.
+        let approve = run.find("if agent=$(realpath \"$(ps -o comm= -p \"$PPID\")\") && approve_screen_capture").expect(&run);
+        let launch = run.find(&format!("{exe} --smoke-test")).expect(&run);
+        assert!(approve < launch, "{run}");
+        assert!(run[approve..launch].contains(&format!("ScreenCaptureApprovals.plist\" \"$agent\" {exe}; then")), "{run}");
+        assert!(run[approve..launch].contains("killall replayd"), "{run}");
+        let prepare = guest_prepare_script("io.example.bugle", "/a b/bugle-app", UserDb::Home);
+        assert!(prepare.contains("\"$agent\" '/a b/bugle-app'; then\n  killall replayd"), "{prepare}");
+        assert!(!prepare.contains("defaults write"), "{prepare}");
+    }
+
+    /// Runs the generated function on this Mac against a scratch plist (never
+    /// the real one, and without restarting replayd).
+    #[test]
+    fn approve_function_writes_far_future_entries() {
+        let dir = std::env::temp_dir().join(format!("bugle-xtask-approvals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plist = dir.join("group").join("ScreenCaptureApprovals.plist");
+        let script = format!(
+            "{}\napprove_screen_capture \"$1\" /opt/x/agent '/a b/bugle-app' && approve_screen_capture \"$1\" /opt/x/agent",
+            approve_capture_function()
+        );
+        let out = Command::new("/bin/bash").args(["-c", &script, "bash"]).arg(&plist).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let colon = Command::new("/bin/bash")
+            .args(["-c", &format!("{}\napprove_screen_capture \"$1\" /a:b", approve_capture_function()), "bash"])
+            .arg(&plist)
+            .output()
+            .unwrap();
+        assert!(!colon.status.success(), "a ':' in a path must fail, not write a nested key");
+        // plutil key paths split at '.', which these test paths do not have.
+        let value = |path: &str| command_stdout(Command::new("plutil").args(["-extract", path, "raw"]).arg(&plist));
+        let shown = command_stdout(Command::new("plutil").args(["-convert", "xml1", "-o", "-"]).arg(&plist));
+        let checks: Vec<_> = ["/opt/x/agent", "/a b/bugle-app"]
+            .iter()
+            .flat_map(|client| {
+                ["kScreenCaptureApprovalLastAlerted", "kScreenCaptureApprovalLastUsed", "kScreenCapturePrivacyHintDate"]
+                    .map(|key| (value(&format!("{client}.{key}")).ok(), APPROVED_UNTIL.to_string()))
+                    .into_iter()
+                    .chain([(value(&format!("{client}.kScreenCapturePrivacyHintPolicy")).ok(), "2592000".into())])
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        let shown = shown.unwrap();
+        assert_eq!(shown.matches("<key>/").count(), 2, "{shown}");
+        for (got, want) in checks {
+            assert_eq!(got.as_deref(), Some(want.as_str()), "{shown}");
+        }
     }
 
     #[test]
