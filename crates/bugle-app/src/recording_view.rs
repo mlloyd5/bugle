@@ -66,8 +66,8 @@ impl RecordingView {
     /// where it runs instead of offering a Stop that does nothing; a save
     /// in progress says so the same way.
     pub fn stop_item(&self) -> (String, bool) {
-        if let Some(note) = self.saving_note() {
-            return (note.to_string(), false);
+        if let Some(label) = self.saving_label() {
+            return (label.to_string(), false);
         }
         match (self.own, self.other) {
             (false, Some(pid)) => (other_process_label(pid), false),
@@ -82,12 +82,23 @@ impl RecordingView {
         !self.own && self.saving != Saving::RecordWaits
     }
 
-    /// What a save in progress means for the user, for the Stop entry and
-    /// for the toast a Record or Stop hotkey gets meanwhile.
-    pub fn saving_note(&self) -> Option<&'static str> {
+    /// The Stop entry's label while a save is in progress: short, so the
+    /// menu keeps its width ([`saving_note`](Self::saving_note) has the
+    /// toast's longer wording).
+    pub fn saving_label(&self) -> Option<&'static str> {
         match self.saving {
             Saving::No => None,
             Saving::Previous => Some("Saving the previous recording…"),
+            Saving::RecordWaits => Some("Saving, then the new recording…"),
+        }
+    }
+
+    /// What a save in progress means for the user, for the toast a Record or
+    /// Stop hotkey gets meanwhile: the Stop entry's label, spelt out in full
+    /// while a Record waits.
+    pub fn saving_note(&self) -> Option<&'static str> {
+        match self.saving {
+            Saving::No | Saving::Previous => self.saving_label(),
             Saving::RecordWaits => Some("Saving the previous recording; the new one starts once it is saved"),
         }
     }
@@ -198,6 +209,37 @@ pub fn reaped(m: &bugle_core::MediaItem, ours: bool) -> Reaped {
         None if ours => Reaped::Saved,
         None => Reaped::Quiet,
     }
+}
+
+/// The recording this app's worker started (from the menu or a hotkey), as
+/// the engine reported it: its file, and its start, which tells it apart
+/// from a later recording written to the same file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnRecording {
+    pub output: std::path::PathBuf,
+    pub started_at: DateTime<Utc>,
+}
+
+impl OwnRecording {
+    /// The recording the engine holds in `st` (running, or stopped by itself
+    /// and not finalised yet); `None` when idle.
+    pub fn of(st: &RecordingStatus) -> Option<OwnRecording> {
+        match (&st.state, &st.output, st.started_at) {
+            (RecordingState::Idle, _, _) => None,
+            (_, Some(output), Some(started_at)) => Some(OwnRecording { output: output.into(), started_at }),
+            _ => None,
+        }
+    }
+}
+
+/// `own` while the engine (status `st`) still holds that recording, running
+/// or stopped by itself and waiting for the app to finalise it; `None` once
+/// something else took it: an Agent API `record_stop`, or a `record_start`
+/// that finalised it and started another (even one to the same file). The
+/// app takes `own` itself when it finalises the recording, so a pending
+/// finalisation needs nothing here.
+pub fn still_own(own: Option<OwnRecording>, st: &RecordingStatus) -> Option<OwnRecording> {
+    own.filter(|o| OwnRecording::of(st).as_ref() == Some(o))
 }
 
 /// The error toast for a recording that stopped by itself and could not be
@@ -315,17 +357,32 @@ mod tests {
         assert_eq!(label, "Saving the previous recording…");
         // A Record meanwhile waits for the save; it may still be asked for.
         assert!(v.record_enabled());
+        // The toast says the same as the entry.
+        assert_eq!(v.saving_note(), v.saving_label());
+    }
+
+    #[test]
+    fn saving_labels_keep_the_menu_narrow() {
+        // The everyday menu's width is set by its widest entry, the default
+        // *Start Agent API (127.0.0.1:4848)*; a saving label no longer than
+        // it does not widen the menu. Characters stand in for rendered width
+        // (the entries share one font, and these labels have no wide glyphs).
+        let widest = crate::start_api_label(&bugle_core::config::ApiConfig::default().bind).chars().count();
+        for saving in [Saving::Previous, Saving::RecordWaits] {
+            let label = shown(saving).stop_item().0;
+            assert!(label.chars().count() <= widest, "{label:?} is longer than the {widest} characters of the widest entry");
+        }
     }
 
     #[test]
     fn record_waiting_for_the_save() {
         let v = view(&idle(), Saving::RecordWaits, &[], Utc::now());
         assert_eq!(v.title.as_deref(), Some(SAVING_TITLE));
-        assert_eq!(v.stop_item(), ("Saving the previous recording; the new one starts once it is saved".to_string(), false));
+        assert_eq!(v.stop_item(), ("Saving, then the new recording…".to_string(), false));
         // A second Record is not queued behind the first: the entries are
-        // off, and a hotkey gets this note in a toast instead.
+        // off, and a hotkey gets the longer note in a toast instead.
         assert!(!v.record_enabled());
-        assert_eq!(v.saving_note(), Some(v.stop_item().0.as_str()));
+        assert_eq!(v.saving_note(), Some("Saving the previous recording; the new one starts once it is saved"));
     }
 
     #[test]
@@ -494,5 +551,58 @@ mod tests {
             "Finalising the recording failed: The disk is full."
         );
         assert_eq!(reap_failed(" "), "Recording failed");
+    }
+
+    fn recording(state: RecordingState, output: &str, started_at: DateTime<Utc>) -> RecordingStatus {
+        RecordingStatus { state, output: Some(output.into()), started_at: Some(started_at), format: Some(RecordingFormat::Mp4), ..idle() }
+    }
+
+    #[test]
+    fn own_recording_of_the_status() {
+        let t = Utc::now();
+        let own = OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t };
+        assert_eq!(OwnRecording::of(&recording(RecordingState::Active, "/tmp/a.mp4", t)), Some(own.clone()));
+        assert_eq!(OwnRecording::of(&recording(RecordingState::Finishing, "/tmp/a.mp4", t)), Some(own));
+        assert_eq!(OwnRecording::of(&idle()), None);
+        assert_eq!(OwnRecording::of(&RecordingStatus { state: RecordingState::Active, ..idle() }), None, "no file reported");
+        assert_eq!(OwnRecording::of(&recording(RecordingState::Idle, "/tmp/a.mp4", t)), None, "idle, whatever else it says");
+    }
+
+    #[test]
+    fn own_recording_moved_by_sync_is_still_saved() {
+        // Whose it is comes from the status before the reap; the saved
+        // item's path is not compared (a `[sync]` in move mode moves it).
+        let t = Utc::now();
+        let own = Some(OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t });
+        let ours = still_own(own, &recording(RecordingState::Finishing, "/tmp/a.mp4", t)).is_some();
+        let moved = bugle_core::MediaItem { path: PathBuf::from("/Volumes/Sync/a.mp4"), ..item(None) };
+        assert_eq!(reaped(&moved, ours), Reaped::Saved);
+    }
+
+    #[test]
+    fn own_recording_kept_while_the_engine_holds_it() {
+        let t = Utc::now();
+        let own = OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t };
+        // Running.
+        assert_eq!(still_own(Some(own.clone()), &recording(RecordingState::Active, "/tmp/a.mp4", t)), Some(own.clone()));
+        // Stopped by itself, waiting to be finalised: its reap still gets
+        // the *Recording saved* notice.
+        assert_eq!(still_own(Some(own.clone()), &recording(RecordingState::Finishing, "/tmp/a.mp4", t)), Some(own));
+        assert_eq!(still_own(None, &recording(RecordingState::Active, "/tmp/a.mp4", t)), None, "not adopted");
+    }
+
+    #[test]
+    fn own_recording_dropped_once_something_else_took_it() {
+        let t = Utc::now();
+        let own = || Some(OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t });
+        // An Agent API `record_stop` took it.
+        assert_eq!(still_own(own(), &idle()), None);
+        // An Agent API `record_start` finalised it and started another,
+        // to a different file or to the same one.
+        let later = t + chrono::Duration::milliseconds(1500);
+        assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/b.mp4", later)), None);
+        assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/b.mp4", t)), None, "same start, other file");
+        assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/a.mp4", later)), None);
+        assert_eq!(still_own(own(), &recording(RecordingState::Finishing, "/tmp/a.mp4", later)), None, "and that one stopped by itself");
     }
 }
