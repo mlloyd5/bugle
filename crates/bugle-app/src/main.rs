@@ -124,6 +124,9 @@ enum AppEvent {
     /// The engine started or stopped a recording, from whichever thread
     /// (the app's own Agent API included): redraw the recording state now.
     RecordingChanged,
+    /// The reap thread finalised a recording that stopped by itself and
+    /// the user should hear about it ([`App::on_reaped`]).
+    Reaped(Result<Notice, String>),
     QuickAccess(quick_access::QuickEvent),
     Editor(editor_window::EditorMsg),
     VideoEditor(video_editor_window::VideoEditorMsg),
@@ -292,12 +295,9 @@ fn run_action(engine: &Engine, action: Action, proxy: &Proxy) -> Result<Option<N
             if engine.config.general.shutter_sound {
                 bugle_platform::play_sound("Tink");
             }
-            Ok(Some(Notice {
-                title: format!("Recording saved ({:.0}s)", media.duration_seconds.unwrap_or(0.0)),
-                subtitle: saved_subtitle(engine, &media),
-                thumb: notice_thumb(&media),
-                open: Some(media.path.clone()),
-            }))
+            // A capture that stopped early just before this Stop is told
+            // the same way as when the app reaps it.
+            Ok(recording_notice(engine, &media, true))
         }
         Action::OcrLatest => {
             let (media, r) = engine.ocr("latest", &OcrOptions::default())?;
@@ -342,6 +342,20 @@ fn run_action(engine: &Engine, action: Action, proxy: &Proxy) -> Result<Option<N
             }))
         }
     }
+}
+
+/// The notice for a saved recording ([`recording_view::reaped`]); `ours`:
+/// this app's worker started it. `None` for an Agent API caller's recording
+/// that stopped as asked.
+fn recording_notice(engine: &Engine, media: &bugle_core::MediaItem, ours: bool) -> Option<Notice> {
+    let (title, subtitle) = match recording_view::reaped(media, ours) {
+        recording_view::Reaped::Quiet => return None,
+        recording_view::Reaped::Saved => {
+            (format!("Recording saved ({:.0}s)", media.duration_seconds.unwrap_or(0.0)), saved_subtitle(engine, media))
+        }
+        recording_view::Reaped::StoppedEarly { title, subtitle } => (title, subtitle),
+    };
+    Some(Notice { title, subtitle, thumb: notice_thumb(media), open: Some(media.path.clone()) })
 }
 
 /// A small thumbnail of a recording (its first frame) or a GIF/image, for
@@ -552,6 +566,11 @@ struct App {
     /// A thread is finalising a recording that stopped by itself
     /// ([`App::reap_auto_stopped`]).
     reaping: Arc<std::sync::atomic::AtomicBool>,
+    /// The file of the recording this app's worker last started (from the
+    /// menu or a hotkey), until it is stopped or reaped: a reap of that one
+    /// gets the usual *Recording saved* notice, while an Agent API caller's
+    /// stays quiet.
+    own_recording: Option<PathBuf>,
     quick: quick_access::QuickAccess,
     /// Numbers editor windows, so a late save or preview reaches only its own.
     editor_generation: u64,
@@ -707,6 +726,18 @@ impl App {
 
     fn on_done(&mut self, action: Action, result: Result<Option<Notice>, String>) {
         self.busy = false;
+        match (action, &result) {
+            // Started (a cancelled pick answers `None`). The reaper only
+            // starts from this thread, so the recording is still in the
+            // engine, running or stopped by itself, unless an API
+            // `record_stop` took it.
+            (Action::RecordVideo | Action::RecordGif | Action::RecordWindow, Ok(Some(_))) => {
+                let st = self.engine.record_status();
+                self.own_recording = st.output.filter(|_| st.state != RecordingState::Idle).map(PathBuf::from);
+            }
+            (Action::StopRecording, _) => self.own_recording = None,
+            _ => {}
+        }
         // Started, failed or cancelled: no Record waits any more.
         self.record_running = false;
         match result {
@@ -782,9 +813,10 @@ impl App {
     /// engine until something finalises it: do that off the main thread (an
     /// MP4 export can take a while). The thread then sends
     /// `RecordingChanged` itself (the engine's own come while it still
-    /// saves), on a panic too, and a later `record_stop` from the API still
+    /// saves), on a panic too, then `Reaped` with what to tell the user
+    /// ([`recording_notice`]), and a later `record_stop` from the API still
     /// gets the media record (with its `failure`, if capture stopped early).
-    fn reap_auto_stopped(&self) {
+    fn reap_auto_stopped(&mut self) {
         use std::sync::atomic::Ordering;
         if self.engine.record_status().state != RecordingState::Finishing || self.reaping.swap(true, Ordering::SeqCst) {
             return;
@@ -803,20 +835,44 @@ impl App {
             }
         }
         let (engine, reaping) = (self.engine.clone(), Reaping(self.reaping.clone(), Some(self.proxy.clone())));
+        let (proxy, ours) = (self.proxy.clone(), self.own_recording.take());
         let spawned = std::thread::Builder::new().name("bugle-reap".into()).spawn(move || {
-            let _reaping = reaping;
-            match engine.record_reap() {
-                Some(Ok(m)) => match &m.failure {
-                    Some(why) => tracing::warn!("recording stopped early ({why}), saved what was captured to {}", m.path.display()),
-                    None => tracing::info!("recording stopped by itself, saved to {}", m.path.display()),
-                },
-                Some(Err(e)) => tracing::warn!("finalising a recording that stopped by itself: {e:#}"),
-                None => {}
+            let reaped = engine.record_reap();
+            // The save is over: *Saving…* clears now, before the notice's
+            // thumbnail is decoded.
+            drop(reaping);
+            let told = match reaped {
+                Some(Ok(m)) => {
+                    match &m.failure {
+                        Some(why) => tracing::warn!("recording stopped early ({why}), saved what was captured to {}", m.path.display()),
+                        None => tracing::info!("recording stopped by itself, saved to {}", m.path.display()),
+                    }
+                    recording_notice(&engine, &m, ours.as_deref() == Some(m.path.as_path())).map(Ok)
+                }
+                Some(Err(e)) => Some(Err(recording_view::reap_failed(&format!("{e:#}")))),
+                None => None,
+            };
+            if let Some(r) = told {
+                proxy.send(AppEvent::Reaped(r));
             }
         });
         if let Err(e) = spawned {
             tracing::warn!("could not start the thread finalising a recording: {e}");
             self.reaping.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// A recording that stopped by itself was finalised and the user should
+    /// know ([`recording_notice`]): shown as a stop from the menu is (the
+    /// quick-access panel, or else a toast), or, when it could not be
+    /// finalised, an error toast (which logs it too).
+    fn on_reaped(&mut self, r: Result<Notice, String>) {
+        match r {
+            Ok(n) if self.quick_show_notice(&n) => {
+                notifications::post(&n.title, &n.subtitle, n.open.as_deref(), n.thumb.as_deref())
+            }
+            Ok(n) => self.toast(&n),
+            Err(msg) => self.toast_error(&msg),
         }
     }
 
@@ -1090,6 +1146,7 @@ fn main() -> Result<()> {
         marker_dir: bugle_engine::record::marker::marker_dir(&engine.config),
         other_recordings: Vec::new(),
         reaping: Default::default(),
+        own_recording: None,
         quick: quick_access::QuickAccess::new(engine.config.quick_access.clone()),
         editor_generation: 0,
         video_editor_generation: 0,
@@ -1142,6 +1199,7 @@ fn main() -> Result<()> {
                 AppEvent::Done(action, result) => app.on_done(action, result),
                 AppEvent::ApiStopped(err) => app.on_api_stopped(err),
                 AppEvent::RecordingChanged => app.on_recording_changed(),
+                AppEvent::Reaped(r) => app.on_reaped(r),
                 AppEvent::QuickAccess(e) => app.on_quick(e),
                 AppEvent::Editor(m) => app.on_editor(m),
                 AppEvent::VideoEditor(m) => app.on_video_editor(m),

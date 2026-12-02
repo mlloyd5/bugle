@@ -549,7 +549,10 @@ sample or delegate queue, where it would block under the recorder's lock: the mi
 stops at once, a stream that stopped by itself is not stopped again, and a later stop finds
 capture already ended, so the last frame is padded only up to the failure. The engine's own status
 then turns `Finishing` with that reason in `RecordingStatus::failure`, the app reaps it as it does
-an auto-stop (logged as a warning), and `bugle record start` stops waiting and finalises it. After
+an auto-stop (logged as a warning, with a *Recording stopped early* notice that gives the reason and
+opens the file, also when a Stop from the menu took it first; a reap that could not finalise it toasts
+the error), and `bugle record
+start` stops waiting and finalises it. After
 a stream stop the file keeps what was captured and the media record carries the reason in
 `MediaItem::failure` (so a `record_stop` after the app's reap still sees it, and history keeps it);
 with nothing captured the error says "no frames were captured (<why>)". After a writer failure
@@ -599,7 +602,19 @@ the waiting Record. A Stop hotkey toasts the entry's text: *Saving the
 previous recording…* during a plain save, the longer one while a Record
 waits. `recording_view::command` makes these choices, from the view. The reap thread sends a `RecordingChanged` once
 `record_reap` returns (the engine's own announcements come while it still
-saves), so the state clears as soon as the file is written or failed. The
+saves), so the state clears as soon as the file is written or failed.
+`recording_view::reaped` decides what the user hears about it, and about a
+recording stopped from the menu: a *Recording stopped early* notice (the
+reason and the file name; clicking opens the file) when `MediaItem::failure`
+is set; otherwise the usual *Recording saved* notice for a recording the
+app's own worker started (the app remembers its output path from the
+Record action's `Done` until it is stopped or reaped: a menu GIF at its cap,
+or a system-recorder video that exited), and nothing for an Agent API
+caller's recording that stopped at its `max_seconds` (that caller collects
+it). Both go to the quick-access panel or a toast, as a Stop's notice does.
+A reap that could not finalise the recording gets an error toast
+(`recording_view::reap_failed`: *Recording failed: <why>*, unless the error
+already says "recording failed"). The
 app's own recording wins over its save, and its save over another process's
 recording (the app never waits for those). (The
 busy answer covers the reap only: a start that finds an auto-stopped

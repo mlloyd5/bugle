@@ -524,6 +524,13 @@ While Bugle is still saving a recording that stopped at its `max_seconds`, the s
 *Saving…* and the disabled Stop entry reads *Saving the previous recording…*; a Record picked then
 starts once the save is done, and until then the entry reads *Saving the previous recording; the new
 one starts once it is saved* and the Record entries are disabled.
+A recording whose capture stopped early (a display or window went away, permission was revoked,
+or it was stopped from the system's screen-sharing control) is saved with what was captured and
+shows *Recording stopped early* with the reason (click to open the file), also when Stop was
+pressed right after; if the recording could not be finalised, an error toast says why. A
+recording started from the menu that stops by itself (a GIF at its 10-minute length or 1 GiB frame-memory cap) gets the
+usual *Recording saved* notice; one an Agent API caller started with `max_seconds` stays quiet in the
+menu bar, since that caller collects it.
 Other actions
 report through a small toast in the top-right corner (thumbnail and file name;
 click to open).
