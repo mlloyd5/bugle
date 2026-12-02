@@ -1186,10 +1186,16 @@ impl Engine {
         }
         let _slot = self.edit_slots.acquire()?;
         let dir = out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        // Clear what killed edits left here, then hold the folder's edit lock
+        // until the temporary files below are gone (dropped before it: they
+        // are declared after it), so no sweep removes them meanwhile. Their
+        // names must keep matching `staging::is_edit_temp_name`.
+        bugle_platform::staging::sweep_beside(&out);
+        let _edit_lock = bugle_platform::staging::lock_for_edit(dir);
         // Reserve a name beside the output, then let the writer create the
         // file itself so it gets normal permissions (tempfile's are 0600).
         let tmp = tempfile::Builder::new()
-            .prefix(".bugle-edit-")
+            .prefix(bugle_platform::staging::EDIT_PREFIX)
             .suffix(&format!(".{}", target.extension()))
             .tempfile_in(dir)
             .with_context(|| format!("creating a temporary file in {}", dir.display()))?
@@ -1206,13 +1212,23 @@ impl Engine {
                 let fps = effects_fps(req.fps, track.as_ref().and_then(|t| t.fps), info.nominal_fps);
                 let (w, h) = video_frame_size(info.width.max(1) as u32, info.height.max(1) as u32, req.preset.video_box());
                 let silent = tempfile::Builder::new()
-                    .prefix(".bugle-edit-")
+                    .prefix(bugle_platform::staging::EDIT_PREFIX)
                     .suffix(&format!(".video.{}", target.extension()))
                     .tempfile_in(dir)
                     .context("creating a temporary file")?
                     .into_temp_path();
+                // As for `tmp`: the name only. The writer stages its file and
+                // renames it here when done, so no empty placeholder sits
+                // untouched (and sweepable) for the whole render.
+                std::fs::remove_file(&silent).context("preparing the video file")?;
                 let hevc = req.preset == ExportPreset::Hevc;
                 render_effects(&src.path, &silent, &segs, fps, (w, h), mp4, hevc, fx.as_ref().expect("checked"))?;
+                // The mux reads the render without touching it: start its
+                // idle time now, for a sweep by anything that does not see
+                // this edit's lock (see `staging::EDIT_STALE_AFTER`).
+                if let Err(e) = std::fs::File::open(&silent).and_then(|f| f.set_modified(std::time::SystemTime::now())) {
+                    tracing::debug!("could not refresh the time of {}: {e}", silent.display());
+                }
                 if !bugle_platform::mux_audio_ranges(&silent, &src.path, &segs, &tmp, mp4, Some(export_timeout(total)))? {
                     std::fs::rename(&silent, &tmp).context("moving the rendered video")?;
                 }
@@ -1289,7 +1305,9 @@ impl Engine {
                 (w, h, d, segs)
             }
         };
-        tmp.persist(&out).with_context(|| format!("moving the export to {}", out.display()))?;
+        // On failure the error owns the temporary path: dropped here (the file
+        // removed) rather than carried out, past the edit lock, in the error.
+        tmp.persist(&out).map_err(|e| e.error).with_context(|| format!("moving the export to {}", out.display()))?;
 
         let mut m = MediaItem::new(if target == Target::Gif { MediaKind::Gif } else { MediaKind::Video }, &out);
         m.width = Some(w);
@@ -1972,6 +1990,36 @@ mod tests {
             let d = bugle_platform::media_duration(&out).unwrap();
             assert!((d - 1.2).abs() < 0.15, "{preset}: {d}");
         }
+    }
+
+    #[test]
+    fn an_edit_clears_what_killed_edits_left_beside_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path());
+        let src = fixture_gif(dir.path());
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        // A killed edit's files, a day old, and a recent one (perhaps live).
+        let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
+        let mut old = Vec::new();
+        for name in [".bugle-edit-AbC123.mp4", ".bugle-edit-AbC123.video.mov"] {
+            let p = out_dir.join(name);
+            std::fs::write(&p, b"partial").unwrap();
+            std::fs::File::open(&p).unwrap().set_modified(day_ago).unwrap();
+            old.push(p);
+        }
+        let recent = out_dir.join(".bugle-edit-Zz9900.gif");
+        std::fs::write(&recent, b"partial").unwrap();
+        let out = out_dir.join("cut.gif");
+        let req = EditRequest { source: path_str(&src), output: Some(path_str(&out)), ..Default::default() };
+        engine.edit(&req).unwrap();
+        for p in &old {
+            assert!(!p.exists(), "{}", p.display());
+        }
+        assert!(recent.exists());
+        // The edit's own temporary files are gone too.
+        let left: Vec<_> = std::fs::read_dir(&out_dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(".bugle-edit-")).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from(".bugle-edit-Zz9900.gif")]);
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! making (`bugle record`, `bugle serve`, `bugle mcp`), read from the
 //! engine's recording-state files (`bugle_engine::record::marker`), and
 //! the save of a recording this app's engine finalises after it stopped by
-//! itself, which a new recording from the menu waits for.
+//! itself, which a new recording from the menu waits for, and what the
+//! user is told once that save is over ([`reaped`]).
 
 use crate::Action;
 use bugle_core::{RecordingState, RecordingStatus};
@@ -163,6 +164,61 @@ pub fn command(action: Action, shown: &RecordingView) -> Step {
         return Step::Toast(shown.saving_note().unwrap_or_default().to_string());
     }
     Step::Send { action, record }
+}
+
+/// What the user is told about a recording once it is saved: one this app
+/// stopped (*Stop Recording*), or one that stopped by itself and that the app
+/// finalised (`Engine::record_reap`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reaped {
+    /// Nothing: an Agent API caller's recording that stopped at its
+    /// `max_seconds`; that caller collects it with `record_stop`.
+    Quiet,
+    /// The usual *Recording saved* notice: a recording this app started,
+    /// stopped from the menu or by itself (a GIF at its size or length cap,
+    /// a system recorder that exited).
+    Saved,
+    /// Its capture stopped early (the stream failed, or the user stopped it
+    /// from the system's screen-sharing control): a notice that opens the
+    /// file, which keeps what was captured.
+    StoppedEarly { title: String, subtitle: String },
+}
+
+/// The title of the notice for a recording whose capture stopped early.
+pub const STOPPED_EARLY_TITLE: &str = "Recording stopped early";
+
+/// What to tell the user about the saved recording `m`; `ours`: this app's
+/// worker started it (from the menu or a hotkey).
+pub fn reaped(m: &bugle_core::MediaItem, ours: bool) -> Reaped {
+    match m.failure.as_deref().map(|w| w.trim().trim_end_matches('.').trim_end()).filter(|w| !w.is_empty()) {
+        Some(why) => {
+            let name = m.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.path.display().to_string());
+            Reaped::StoppedEarly { title: STOPPED_EARLY_TITLE.into(), subtitle: format!("{}. Saved {name}", capitalised(why)) }
+        }
+        None if ours => Reaped::Saved,
+        None => Reaped::Quiet,
+    }
+}
+
+/// The error toast for a recording that stopped by itself and could not be
+/// finalised; `e` is `record_reap`'s error (`{e:#}`). Some errors already say
+/// "recording failed" ("converting the recording failed; the original was
+/// kept at …", "finalising the recording failed: …"), and are not prefixed
+/// again.
+pub fn reap_failed(e: &str) -> String {
+    let e = e.trim();
+    if e.is_empty() {
+        "Recording failed".into()
+    } else if e.to_ascii_lowercase().contains("recording failed") {
+        capitalised(e)
+    } else {
+        format!("Recording failed: {e}")
+    }
+}
+
+fn capitalised(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -374,5 +430,69 @@ mod tests {
                 assert_eq!(command(a, &shown(saving)), Step::Send { action: a, record: false });
             }
         }
+    }
+
+    fn item(failure: Option<&str>) -> bugle_core::MediaItem {
+        let mut m = bugle_core::MediaItem::new(bugle_core::MediaKind::Video, "/nonexistent/clip.mp4");
+        m.failure = failure.map(str::to_string);
+        m
+    }
+
+    #[test]
+    fn reap_of_an_api_recording_that_stopped_as_asked_is_quiet() {
+        assert_eq!(reaped(&item(None), false), Reaped::Quiet);
+        assert_eq!(reaped(&item(Some("  ")), false), Reaped::Quiet, "a blank reason is no reason");
+    }
+
+    #[test]
+    fn reap_of_our_own_recording_says_it_was_saved() {
+        assert_eq!(reaped(&item(None), true), Reaped::Saved);
+    }
+
+    #[test]
+    fn stream_that_failed_early_says_so_whoever_started_it() {
+        let m = item(Some("the capture stream stopped: The display was disconnected"));
+        let want = Reaped::StoppedEarly {
+            title: STOPPED_EARLY_TITLE.into(),
+            subtitle: "The capture stream stopped: The display was disconnected. Saved clip.mp4".into(),
+        };
+        assert_eq!(reaped(&m, false), want);
+        assert_eq!(reaped(&m, true), want);
+        let Reaped::StoppedEarly { subtitle, .. } = reaped(&item(Some("the capture was stopped by the user")), false) else {
+            panic!("not stopped early")
+        };
+        assert_eq!(subtitle, "The capture was stopped by the user. Saved clip.mp4");
+    }
+
+    #[test]
+    fn stopped_early_reason_ending_in_a_full_stop_is_not_doubled() {
+        let Reaped::StoppedEarly { subtitle, .. } =
+            reaped(&item(Some("the capture stream stopped: The operation couldn\u{2019}t be completed. ")), true)
+        else {
+            panic!("not stopped early")
+        };
+        assert_eq!(subtitle, "The capture stream stopped: The operation couldn\u{2019}t be completed. Saved clip.mp4");
+        let Reaped::StoppedEarly { subtitle, .. } = reaped(&item(Some("the capture stream stopped: Gone (code 3)...")), true) else {
+            panic!("not stopped early")
+        };
+        assert_eq!(subtitle, "The capture stream stopped: Gone (code 3). Saved clip.mp4");
+    }
+
+    #[test]
+    fn reap_that_could_not_finalise_is_an_error() {
+        assert_eq!(
+            reap_failed("no frames were captured (the capture was stopped by the user)"),
+            "Recording failed: no frames were captured (the capture was stopped by the user)"
+        );
+        assert_eq!(reap_failed("recording failed: the disk is full"), "Recording failed: the disk is full", "not said twice");
+        assert_eq!(
+            reap_failed("converting the recording failed; the original was kept at /tmp/clip.mov: export session failed"),
+            "Converting the recording failed; the original was kept at /tmp/clip.mov: export session failed"
+        );
+        assert_eq!(
+            reap_failed("finalising the recording failed: The disk is full."),
+            "Finalising the recording failed: The disk is full."
+        );
+        assert_eq!(reap_failed(" "), "Recording failed");
     }
 }

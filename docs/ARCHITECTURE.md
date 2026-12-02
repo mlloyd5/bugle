@@ -115,6 +115,44 @@ minutes per process), and `bugle-app`, `bugle serve` and `bugle mcp` sweep
 the save folder on a background thread at start. Sweeping never fails a
 caller.
 
+Edit leftovers: the video editor (`edit.rs`) works in plain temporary files
+beside its output, `.bugle-edit-XXXXXX.<ext>` (`<ext>` is `gif`, `mp4` or
+`mov`) and, for a render with effects, `.bugle-edit-XXXXXX.video.<ext>`
+(`mp4` or `mov` only) (`tempfile`: six ASCII letters or digits). The edit
+reserves each name and removes the empty file at once; the writer stages its
+file and renames it onto the name when done, so neither exists while it is
+being written. They are removed or renamed when the edit ends. A killed edit
+leaves them behind, and `staging::sweep_edits` removes them. The writers
+replace these files by renaming over them, so the lock is on the folder:
+every edit holds a shared `flock` on its output's folder
+(`staging::lock_for_edit`) from before it creates its first temporary file
+until the last is gone. A sweep takes the folder's exclusive lock without
+waiting and keeps it while it removes anything, so nothing is removed while
+an edit on this Mac that holds the lock works there, and no edit starts
+halfway through a sweep. An edit waits up to 2 s for the lock and then goes
+ahead without it, protected by the idle floor alone. The lock is on the
+user's folder itself (the save folder, `~/Desktop`, ...) for the length of
+the edit: another program's exclusive `flock` on that folder makes edits
+wait 2 s and run unlocked, and another program's shared one keeps sweeps
+from removing anything there. A sweep removes only names matching the
+pattern exactly, directly in the swept folder, that are regular files with a
+single link (never a folder, a symlink or a hard-linked file), looked at and
+removed relative to the locked folder's descriptor (`fstatat`/`unlinkat`, no
+symlink followed), still the same device and inode, still single-link and
+still stale just before removal, and untouched for 1 hour on a local volume
+where the lock was taken (which also covers an edit by a build that does not
+lock), or 24 hours on a volume that is not local or has no flock support.
+"Local" is the volume, not whether the folder is mirrored: a folder that a
+sync service mirrors to other Macs is a local volume, so an edit on another
+Mac is protected there only by the 1 hour floor (as for the export sweep).
+An unlocked edit's files are only untouched for long while the audio mux
+reads the finished silent render; the edit refreshes its time when the mux
+starts, so only a mux running over an hour could lose it, and that edit then
+fails. The two patterns never overlap: the export sweep ignores edit files
+and the edit sweep ignores staging folders. Edit leftovers are swept wherever
+export staging folders are (every staged write, the start-up sweep of the
+save folder) and before every edit, in its output's folder.
+
 Window shadows: ScreenCaptureKit clips single-window screenshots to the window
 bounds, so the shadow path uses `CGWindowListCreateImage` (deprecated but
 functional on macOS 26).
@@ -511,7 +549,10 @@ sample or delegate queue, where it would block under the recorder's lock: the mi
 stops at once, a stream that stopped by itself is not stopped again, and a later stop finds
 capture already ended, so the last frame is padded only up to the failure. The engine's own status
 then turns `Finishing` with that reason in `RecordingStatus::failure`, the app reaps it as it does
-an auto-stop (logged as a warning), and `bugle record start` stops waiting and finalises it. After
+an auto-stop (logged as a warning, with a *Recording stopped early* notice that gives the reason and
+opens the file, also when a Stop from the menu took it first; a reap that could not finalise it toasts
+the error), and `bugle record
+start` stops waiting and finalises it. After
 a stream stop the file keeps what was captured and the media record carries the reason in
 `MediaItem::failure` (so a `record_stop` after the app's reap still sees it, and history keeps it);
 with nothing captured the error says "no frames were captured (<why>)". After a writer failure
@@ -561,7 +602,19 @@ the waiting Record. A Stop hotkey toasts the entry's text: *Saving the
 previous recording…* during a plain save, the longer one while a Record
 waits. `recording_view::command` makes these choices, from the view. The reap thread sends a `RecordingChanged` once
 `record_reap` returns (the engine's own announcements come while it still
-saves), so the state clears as soon as the file is written or failed. The
+saves), so the state clears as soon as the file is written or failed.
+`recording_view::reaped` decides what the user hears about it, and about a
+recording stopped from the menu: a *Recording stopped early* notice (the
+reason and the file name; clicking opens the file) when `MediaItem::failure`
+is set; otherwise the usual *Recording saved* notice for a recording the
+app's own worker started (the app remembers its output path from the
+Record action's `Done` until it is stopped or reaped: a menu GIF at its cap,
+or a system-recorder video that exited), and nothing for an Agent API
+caller's recording that stopped at its `max_seconds` (that caller collects
+it). Both go to the quick-access panel or a toast, as a Stop's notice does.
+A reap that could not finalise the recording gets an error toast
+(`recording_view::reap_failed`: *Recording failed: <why>*, unless the error
+already says "recording failed"). The
 app's own recording wins over its save, and its save over another process's
 recording (the app never waits for those). (The
 busy answer covers the reap only: a start that finds an auto-stopped
@@ -747,14 +800,20 @@ mounted). The script copies the bundle off the share, runs it, tees the log
 into the share and `ditto`s the run directory back; the host enforces the time
 limit and a `Vm` guard stops and deletes the clone on every exit path.
 
-Signals (`interrupt.rs`): commands that own a VM install SIGINT, SIGTERM,
-SIGHUP and SIGQUIT handlers that only record the signal (a signal inherited as
-ignored stays ignored, so `nohup` works). Every child process `bundle`,
-`verify` and `smoke-vm` start goes through `interrupt::{status, output}` or
-`isolate`, which then put it in its own process group with a null stdin (a
-background group reading the terminal would stop on SIGTTIN), so a terminal's
-Ctrl-C reaches xtask alone; the one exception is the host `--smoke-test`
-launch, which never runs with the handlers installed. Every wait polls
+Signals (`interrupt.rs`): commands that own a VM or run the host smoke test
+install SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers that only record the
+signal (a signal inherited as ignored stays ignored, so `nohup` works). Every
+child process `bundle`, `verify` and `smoke-vm` start goes through
+`interrupt::{status, output}` or `isolate`, which then put it in its own
+process group with a null stdin (a background group reading the terminal
+would stop on SIGTTIN), so a terminal's Ctrl-C reaches xtask alone.
+`--smoke-test` (on `bundle` and `verify`) installs the handlers too: the app
+runs in its own group with a throwaway `--config` and `TMPDIR` in a temp
+directory (`smoke_config`, `smoke_command`), and its wait is interruptible
+and limited to `BUGLE_SMOKE_TIMEOUT` (180 s by default,
+`SMOKE_TIMEOUT_DEFAULT`). A time-out or Ctrl-C stops the app's whole group
+(an app that exits by itself is not swept), and the directory is removed
+however the run ends (`SmokeDir`). Every wait polls
 (`Wait`): interruptible waits (the build, codesign, notarytool, the boot
 probes, the test's `tart exec`, the sleeps between probes) notice the signal,
 SIGTERM (then SIGKILL after 5 s) the child's whole group and return
