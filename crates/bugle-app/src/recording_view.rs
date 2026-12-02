@@ -66,8 +66,8 @@ impl RecordingView {
     /// where it runs instead of offering a Stop that does nothing; a save
     /// in progress says so the same way.
     pub fn stop_item(&self) -> (String, bool) {
-        if let Some(note) = self.saving_note() {
-            return (note.to_string(), false);
+        if let Some(label) = self.saving_label() {
+            return (label.to_string(), false);
         }
         match (self.own, self.other) {
             (false, Some(pid)) => (other_process_label(pid), false),
@@ -82,13 +82,24 @@ impl RecordingView {
         !self.own && self.saving != Saving::RecordWaits
     }
 
-    /// What a save in progress means for the user, for the Stop entry and
-    /// for the toast a Record or Stop hotkey gets meanwhile.
-    pub fn saving_note(&self) -> Option<&'static str> {
+    /// The Stop entry's label while a save is in progress: short, so the
+    /// menu keeps its width ([`saving_note`](Self::saving_note) has the
+    /// toast's longer wording).
+    pub fn saving_label(&self) -> Option<&'static str> {
         match self.saving {
             Saving::No => None,
             Saving::Previous => Some("Saving the previous recording…"),
+            Saving::RecordWaits => Some("Saving, then the new recording…"),
+        }
+    }
+
+    /// What a save in progress means for the user, for the toast a Record or
+    /// Stop hotkey gets meanwhile: the Stop entry's label, spelt out in full
+    /// while a Record waits.
+    pub fn saving_note(&self) -> Option<&'static str> {
+        match self.saving {
             Saving::RecordWaits => Some("Saving the previous recording; the new one starts once it is saved"),
+            _ => self.saving_label(),
         }
     }
 }
@@ -315,17 +326,29 @@ mod tests {
         assert_eq!(label, "Saving the previous recording…");
         // A Record meanwhile waits for the save; it may still be asked for.
         assert!(v.record_enabled());
+        // The toast says the same as the entry.
+        assert_eq!(v.saving_note(), v.saving_label());
+    }
+
+    #[test]
+    fn saving_labels_keep_the_menu_narrow() {
+        // No wider than the widest entry the menu shows otherwise.
+        let widest = other_process_label(u32::MAX).chars().count();
+        for saving in [Saving::Previous, Saving::RecordWaits] {
+            let label = shown(saving).stop_item().0;
+            assert!(label.chars().count() <= widest, "{label:?} is wider than {widest} characters");
+        }
     }
 
     #[test]
     fn record_waiting_for_the_save() {
         let v = view(&idle(), Saving::RecordWaits, &[], Utc::now());
         assert_eq!(v.title.as_deref(), Some(SAVING_TITLE));
-        assert_eq!(v.stop_item(), ("Saving the previous recording; the new one starts once it is saved".to_string(), false));
+        assert_eq!(v.stop_item(), ("Saving, then the new recording…".to_string(), false));
         // A second Record is not queued behind the first: the entries are
-        // off, and a hotkey gets this note in a toast instead.
+        // off, and a hotkey gets the longer note in a toast instead.
         assert!(!v.record_enabled());
-        assert_eq!(v.saving_note(), Some(v.stop_item().0.as_str()));
+        assert_eq!(v.saving_note(), Some("Saving the previous recording; the new one starts once it is saved"));
     }
 
     #[test]
