@@ -618,6 +618,27 @@ impl Engine {
         self.recorder_state.save_hold.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// For the app's `--smoke-test` only: make the running stream
+    /// recording's capture fail now with `message`
+    /// ([`SckRecorder::fail_stream`]), as when its display goes away, so it
+    /// stops by itself early and its reap keeps what was captured, with the
+    /// failure. An error when no stream recording is capturing.
+    #[doc(hidden)]
+    pub fn fail_recording_capture(&self, message: &str) -> Result<()> {
+        let mut g = self.recorder_state.inner.lock().unwrap();
+        let Some(active) = g.as_mut() else { bail!("no recording is capturing") };
+        if active.poll() != RecordingState::Active {
+            bail!("no recording is capturing");
+        }
+        match &active.backend {
+            Backend::Sck { rec: Some(rec), .. } => {
+                rec.fail_stream(message);
+                Ok(())
+            }
+            _ => bail!("the recording is not made by the stream recorder"),
+        }
+    }
+
     /// Block until no [`Engine::record_reap`] is saving a recording. For a
     /// front end about to ask the user for a selection to record, so the
     /// selection is not wasted on a busy start.
@@ -1640,6 +1661,37 @@ mod tests {
         assert!(reaper.join().unwrap().unwrap().is_ok());
         assert!(!engine.recording_saving());
         assert_eq!(engine.record_stop().unwrap().path, out);
+    }
+
+    /// The smoke test's capture failure makes a stream recording stop by
+    /// itself with the failure, as a real stream failure does; with no stream
+    /// recording capturing it is an error.
+    #[test]
+    fn a_smoke_capture_failure_stops_a_stream_recording_early() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine, _) = watched_engine(tmp.path());
+        assert!(engine.fail_recording_capture("x").is_err(), "idle");
+
+        let release = Arc::new(AtomicBool::new(false));
+        let out = tmp.path().join("a.gif");
+        engine.install(engine.idle_recorder().unwrap(), active(one_frame_gif(&out, release.clone()), out, None));
+        let e = engine.fail_recording_capture("x").unwrap_err();
+        assert!(e.to_string().contains("not made by the stream recorder"), "{e}");
+        release.store(true, Ordering::Relaxed);
+        drop(engine.record_stop());
+
+        // A fixture recorder: no stream, no writer.
+        let mut a = active(Backend::Sck { rec: Some(SckRecorder::fixture()), wants_mov: false, audio: None }, tmp.path().join("b.mp4"), None);
+        a.format = RecordingFormat::Mp4;
+        engine.install(engine.idle_recorder().unwrap(), a);
+        assert_eq!(engine.record_status().state, RecordingState::Active);
+        engine.fail_recording_capture("the display went away").unwrap();
+        wait_until(|| engine.record_status().state == RecordingState::Finishing);
+        assert_eq!(engine.record_status().failure.as_deref(), Some("the capture stream stopped: the display went away"));
+        assert!(engine.fail_recording_capture("again").is_err(), "no longer capturing");
+        // It captured nothing, so the reap fails, saying why.
+        let e = engine.record_reap().unwrap().unwrap_err().to_string();
+        assert!(e.contains("no frames were captured") && e.contains("the display went away"), "{e}");
     }
 
     /// `record_start` checks for a free (not saving) recorder before it

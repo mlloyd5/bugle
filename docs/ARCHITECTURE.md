@@ -630,6 +630,21 @@ Record entries disabled; once released, the waiting Record opens its
 selection (cancelled by the step), and the status item and menu go back to
 idle (no title in the button's own font, *Stop Recording* disabled, Record
 enabled). The recording is checked to be a readable movie and removed.
+The "reap notices" step after it (`reap_smoke.rs`) makes the three notices
+show, each checked against what `App::on_reaped` notes it showed (how, title
+and subtitle) and found on screen (a quick-access panel up, or a new toast
+window): *Recording saved (Ns)* for the app's own recording (a 3.5 s
+`max_seconds` recording that the step then reports as started by the worker,
+with the `Done` the worker sends after *Record Video*; the app's own
+recordings stop by themselves only at a GIF's cap, which takes ten minutes);
+*Recording stopped early* for one whose capture fails after a second
+(`Engine::fail_recording_capture`, used only by the smoke test: it stops the
+running stream and hands the recorder the error, as ScreenCaptureKit does
+when the display goes away), with what was captured kept as a readable movie;
+and the *Recording failed: no frames were captured* error toast for a GIF
+with a `max_seconds` of 0, which stops before its first frame (also what
+`record_stop` then returns). Quick-access panels, like toasts, are let into
+screen captures while the smoke test takes screenshots.
 When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a

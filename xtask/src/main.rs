@@ -930,11 +930,11 @@ fn rosetta_available() -> bool {
 /// Mac ([`smoke`]) and in the VM (where `smoke_vm.rs` adds a minute for the
 /// copies), unless `BUGLE_SMOKE_TIMEOUT` (whole seconds) says otherwise.
 /// A run from a release bundle took about 40 s on an M-series host and about
-/// 65 s in the VM, most of it the editors, the level meter's 2 s recording
-/// (with its encode and waveform) and the short recording of the saving
-/// step. 180 s is nearly three times the slower of those, enough for a debug
-/// bundle, a busy machine or a first launch that waits on a permission
-/// check, while a hung run still fails within a few minutes.
+/// 75 s in the VM, most of it the editors, the level meter's 2 s recording
+/// (with its encode and waveform) and the short recordings of the saving and
+/// reap-notice steps. 180 s is well over twice the slower of those, enough
+/// for a debug bundle, a busy machine or a first launch that waits on a
+/// permission check, while a hung run still fails within a few minutes.
 const SMOKE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(180);
 
 /// The smoke-test time limit from `BUGLE_SMOKE_TIMEOUT` as
@@ -1079,8 +1079,8 @@ fn smoke_wait_error(e: anyhow::Error, limit: Duration) -> anyhow::Error {
 }
 
 /// Launches the bundled app with `--smoke-test` (overlay, toast, pin, the
-/// panels and editors, a 2 s recording and a short one that stops by
-/// itself; then it quits by itself) and fails
+/// panels and editors, a 2 s recording and short ones that stop by
+/// themselves; then it quits by itself) and fails
 /// if it errors or does not finish within `limit`. The app gets a throwaway
 /// config ([`smoke_config`]) and its own `TMPDIR` ([`smoke_command`]), both
 /// in a temp directory removed afterwards, so the run never touches the

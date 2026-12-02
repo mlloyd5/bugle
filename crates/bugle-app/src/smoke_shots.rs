@@ -3,18 +3,20 @@
 //! (`cargo xtask smoke-vm` sets it in the guest and copies the folder back).
 //! The steps check the same states by reading them; these pictures show
 //! what they look like: the recording timer, the menu and the toast while
-//! another process records, the live level meter, the *Saving…* states.
+//! another process records, the live level meter, the *Saving…* states, the
+//! notices for a recording that stopped by itself.
 //!
 //! Each shot is the main display (`NN-<name>.png`), the rightmost
 //! [`BAR_WIDTH`] points of the menu bar (`NN-<name>-bar.png`, the same strip
 //! of the display every time, so the timer's width can be compared between
-//! shots) and, while a menu or toast of this app is up, a crop around it and
-//! the status item (`NN-<name>-crop.png`). They are captured through
-//! ScreenCaptureKit from a worker thread, so the main thread keeps running
-//! (an open menu keeps tracking). Toasts are kept out of screen captures by
-//! design; while shots are on they are let in ([`init`]). A shot that fails
-//! is reported on a `smoke test: screenshot` line and does not fail the run:
-//! the pictures are for review, the checks are elsewhere.
+//! shots) and, while a menu, toast or quick-access panel of this app is up, a
+//! crop around it and the status item (`NN-<name>-crop.png`). They are
+//! captured through ScreenCaptureKit from a worker thread, so the main thread
+//! keeps running (an open menu keeps tracking). Toasts and quick-access
+//! panels are kept out of screen captures by design; while shots are on they
+//! are let in ([`init`]). A shot that fails is reported on a `smoke test:
+//! screenshot` line and does not fail the run: the pictures are for review,
+//! the checks are elsewhere.
 
 use bugle_core::{Rect, WindowInfo};
 use image::RgbaImage;
@@ -51,7 +53,8 @@ fn say(msg: impl AsRef<str>) {
     eprintln!("smoke test: screenshot {}", msg.as_ref());
 }
 
-/// When shots are on: let toasts into screen captures.
+/// When shots are on: let toasts and quick-access panels into screen
+/// captures.
 pub fn init() {
     if enabled() {
         bugle_platform::toast_set_capturable(true);

@@ -19,6 +19,7 @@ mod picker;
 mod quick_access;
 mod quick_panel;
 mod recent_probe;
+mod reap_smoke;
 mod recording_view;
 mod saving_smoke;
 mod smoke_input;
@@ -869,12 +870,20 @@ impl App {
     /// quick-access panel, or else a toast), or, when it could not be
     /// finalised, an error toast (which logs it too).
     fn on_reaped(&mut self, r: Result<Notice, String>) {
+        use reap_smoke::Shown;
         match r {
             Ok(n) if self.quick_show_notice(&n) => {
+                reap_smoke::note_told(Shown::Panel(self.quick.newest()), &n.title, &n.subtitle);
                 notifications::post(&n.title, &n.subtitle, n.open.as_deref(), n.thumb.as_deref())
             }
-            Ok(n) => self.toast(&n),
-            Err(msg) => self.toast_error(&msg),
+            Ok(n) => {
+                self.toast(&n);
+                reap_smoke::note_told(Shown::Toast, &n.title, &n.subtitle);
+            }
+            Err(msg) => {
+                self.toast_error(&msg);
+                reap_smoke::note_told(Shown::ErrorToast, "Bugle", &msg);
+            }
         }
     }
 
@@ -1275,6 +1284,9 @@ fn smoke_test(engine: Arc<Engine>, proxy: Proxy) -> Instant {
         }
         if let Err(e) = saving_smoke::smoke(&engine, &proxy) {
             smoke_fail("saving", e);
+        }
+        if let Err(e) = reap_smoke::smoke(&engine, &proxy) {
+            smoke_fail("reap notices", e);
         }
         std::thread::sleep(Duration::from_millis(1500));
         proxy.send(AppEvent::Quit);

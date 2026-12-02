@@ -1103,10 +1103,10 @@ static void toast_dismiss(void) {
     }];
 }
 
-// Toasts stay out of screen captures (NSWindowSharingNone) unless this is
-// set: `bugle-app --smoke-test` sets it while it takes screenshots of the UI
-// for review.
-static _Atomic int32_t g_toast_capturable = 0;
+// Toasts and quick-access panels (panel.m) stay out of screen captures
+// (NSWindowSharingNone) unless this is set: `bugle-app --smoke-test` sets it
+// while it takes screenshots of the UI for review.
+_Atomic int32_t g_toast_capturable = 0;
 
 void bugle_toast_set_capturable(int32_t on) {
     g_toast_capturable = on ? 1 : 0;
@@ -3244,6 +3244,32 @@ char *bugle_sck_record_warnings(void *handle) {
         [rec.lock unlock];
         return s ? strdup(s.UTF8String) : NULL;
     }
+}
+
+// For `bugle-app --smoke-test` only: make capture fail now, as when
+// ScreenCaptureKit stops a stream with an error (the display or window gone):
+// the stream is stopped, then the delegate is told it stopped with `message`.
+// Off the calling thread, which may hold the engine's recorder lock; a
+// recording stopped meanwhile ignores the late delegate call, as it would a
+// real one.
+void bugle_sck_record_fail_stream(void *handle, const char *message) {
+    if (!handle) return;
+    BugleSckRecorder *rec = (__bridge BugleSckRecorder *)handle;
+    NSString *m = [NSString stringWithUTF8String:message ? message : ""] ?: @"";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            [rec.lock lock];
+            BOOL running = rec.stream && rec.captureRequested && !rec.stopping && !rec.streamStopped;
+            [rec.lock unlock];
+            if (running) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [rec.stream stopCaptureWithCompletionHandler:^(NSError *e) { dispatch_semaphore_signal(sem); }];
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+            }
+            NSError *e = [NSError errorWithDomain:@"BugleSmokeTest" code:-1 userInfo:@{NSLocalizedDescriptionKey: m}];
+            [rec stream:rec.stream didStopWithError:e];
+        }
+    });
 }
 
 void *bugle_sck_record_probe(void *handle) {

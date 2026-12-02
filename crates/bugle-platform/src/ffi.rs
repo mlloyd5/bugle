@@ -261,6 +261,7 @@ extern "C" {
     pub fn bugle_sck_record_warnings(handle: *mut c_void) -> *mut c_char;
     pub fn bugle_sck_record_stop(handle: *mut c_void) -> i32;
     pub fn bugle_sck_record_probe(handle: *mut c_void) -> *mut c_void;
+    pub fn bugle_sck_record_fail_stream(handle: *mut c_void, message: *const c_char);
     pub fn bugle_sck_probe_stopped(probe: *mut c_void) -> i32;
     pub fn bugle_sck_probe_failure(probe: *mut c_void) -> *mut c_char;
     pub fn bugle_sck_probe_release(probe: *mut c_void);
