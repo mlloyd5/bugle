@@ -58,6 +58,9 @@ const GUEST_SHARES: &str = "/Volumes/My Shared Files";
 /// The folder of the guest run directory the app saves its screenshots in
 /// (`BUGLE_SMOKE_SCREENSHOTS`); it comes back with the rest of it.
 const SCREENSHOTS: &str = "screenshots";
+/// The record of the screen-capture approval step ([`approve_capture_lines`])
+/// in the run share, next to `smoke.log`.
+const APPROVE_LOG: &str = "approve.log";
 /// The guest copy of the bundle and the run directory live here, at a fixed
 /// path so the path-based TCC grants written by `--prepare` match it.
 const GUEST_DIR: &str = "/Users/admin/bugle-smoke";
@@ -275,6 +278,10 @@ impl VmSmoke {
         let log = std::fs::read_to_string(share.join("smoke.log")).unwrap_or_default();
         let artifacts = share.join("artifacts");
         report_screenshots(&artifacts.join(SCREENSHOTS), &log);
+        let approve_log = std::fs::read_to_string(share.join(APPROVE_LOG)).unwrap_or_default();
+        for w in approval_warnings(&approve_log) {
+            errln!("{w} (from {})", share.join(APPROVE_LOG).display());
+        }
         if !status.success() {
             bail!("smoke test failed in the VM ({status}); log and artefacts in {}", share.display());
         }
@@ -340,7 +347,8 @@ fn missing_grant(log: &str) -> Option<&str> {
 /// The shell script run in the guest: copy the bundle `shared_name` out of
 /// the read-only share to `Bugle.app` in [`GUEST_DIR`] (the path the TCC
 /// grants name), keep macOS's screen-capture alert for the guest agent off
-/// the screen ([`approve_capture_lines`]), run the smoke test
+/// the screen ([`approve_capture_lines`], its output also in [`APPROVE_LOG`]
+/// in the run share), run the smoke test
 /// with the throwaway config, tee its output to the run share and copy the
 /// guest run directory (captures, history, kept temp files, the screenshots
 /// of the menu-bar UI in [`SCREENSHOTS`]) back.
@@ -361,7 +369,9 @@ rm -rf {dir} && mkdir -p {captures} {tmp} || exit 90
 ditto {shared_app} {app} || exit 91
 cp {shared_config} {config} || exit 92
 cd {run} || exit 93
+{{
 {approve}
+}} 2>&1 | tee {approve_log}
 env -u BUGLE_CONFIG TMPDIR={tmp} BUGLE_SMOKE_SCREENSHOTS={screenshots} \
   BUGLE_SMOKE_KEEP=1 BUGLE_SMOKE_CLIPBOARD=1 BUGLE_SMOKE_SAVE=1 \
   {exe} --smoke-test --config {config} 2>&1 | tee {log}
@@ -379,6 +389,7 @@ exit "$status"
         config = q(&format!("{run}/config.toml")),
         exe = q(&format!("{app}/Contents/MacOS/{APP_EXECUTABLE}")),
         approve = approve_capture_lines(&format!("{app}/Contents/MacOS/{APP_EXECUTABLE}")),
+        approve_log = q(&format!("{shared_run}/{APPROVE_LOG}")),
         log = q(&format!("{shared_run}/smoke.log")),
         artifacts = q(&format!("{shared_run}/artifacts")),
         run = q(&run),
@@ -750,31 +761,67 @@ done
 /// The far-future date [`approve_capture_lines`] records (XML plist form).
 const APPROVED_UNTIL: &str = "2100-01-01T00:00:00Z";
 
-/// Guest script lines that keep macOS 15+ from asking again whether a
-/// screen recorder may "bypass the system private window picker": `replayd`
-/// alerts once a client's entry in its `ScreenCaptureApprovals.plist` (one
-/// dict per executable path) is missing or old. A process started by `tart
-/// exec` has the Tart guest agent as its responsible process, so the alert
-/// names the agent, not Bugle, and sits over the middle of the screen the
-/// smoke test photographs. The lines record [`APPROVED_UNTIL`] for the
-/// resolved executable of the script's parent (the agent) and for `exe`,
-/// then restart `replayd`, which reads the file only when it starts (launchd
-/// starts it again on the next capture). Best effort: a failure is printed,
-/// never fatal, since the alert only spoils the screenshots. A path with ':'
+/// The guest agent's executable name, which [`approve_capture_lines`]
+/// expects as the script's parent.
+const GUEST_AGENT: &str = "tart-guest-agent";
+
+/// The first macOS whose `ScreenCaptureApprovals.plist` format
+/// [`approve_capture_lines`] knows (the macOS 26 image is the only one it has
+/// been checked on; older releases used another format).
+const APPROVALS_FROM_MACOS: u32 = 26;
+
+/// Guest script lines that keep macOS from asking again whether a screen
+/// recorder may "bypass the system private window picker": `replayd` keeps
+/// one entry per executable path in its `ScreenCaptureApprovals.plist` and
+/// alerts for a client it has no current approval for. A process started by
+/// `tart exec` has the Tart guest agent as its responsible process, so the
+/// alert names the agent, not Bugle, and sits over the middle of the screen
+/// the smoke test photographs. The lines record [`APPROVED_UNTIL`] for the
+/// executable of the script's parent (the agent; its text file in `lsof`,
+/// a warning if its name is not [`GUEST_AGENT`]) and for `exe`, then restart
+/// `replayd` with `launchctl kickstart -k` so it reads the file again (it
+/// keeps the approvals in memory and writes them back; a plain SIGTERM waits
+/// for its open transactions) and wait up to 2 s for the old process to go.
+///
+/// Only on macOS [`APPROVALS_FROM_MACOS`] and later; older guests get a note
+/// and no write. Best effort: a failure prints a `warning:` line, never
+/// fatal, since the alert only spoils the screenshots. A path with ':'
 /// (PlistBuddy's key separator) or '"' fails; [`GUEST_DIR`] has neither.
 fn approve_capture_lines(exe: &str) -> String {
     format!(
         r#"# Keep replayd's periodic screen-capture alert off the guest's screen.
 {function}
-if agent=$(realpath "$(ps -o comm= -p "$PPID")") && approve_screen_capture \
+guest_macos=$(sw_vers -productVersion)
+agent=$({{ lsof -a -p "$PPID" -d txt -Fn || true; }} | awk '/^n/ {{ print substr($0, 2); exit }}')
+if [ "${{guest_macos%%.*}}" -lt {from} ] 2>/dev/null; then
+  echo "screen-capture approvals not recorded: their format is known from macOS {from}, this guest runs $guest_macos"
+elif [ -n "$agent" ] && approve_screen_capture \
     "$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist" "$agent" {exe}; then
-  killall replayd 2>/dev/null || true
+  if [ "$(basename "$agent")" != {agent_name} ]; then
+    echo "warning: this script's parent is $agent, not {agent_name}; macOS may still show its alert for the agent" >&2
+  fi
+  old_replayd=$(pgrep -x -u "$(id -u)" replayd || true)
+  if launchctl kickstart -k "gui/$(id -u)/com.apple.replayd" >/dev/null 2>&1; then
+    for pid in $old_replayd; do
+      n=0; while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 20 ]; do sleep 0.1; n=$((n + 1)); done
+    done
+    echo "replayd restarted"
+  else
+    echo "warning: could not restart replayd; it may not see the approvals" >&2
+  fi
 else
-  echo "warning: could not record the screen-capture approvals; macOS may show its alert in the screenshots" >&2
+  echo "warning: could not record the screen-capture approvals (parent executable: ${{agent:-unknown}}); macOS may show its alert in the screenshots" >&2
 fi"#,
         function = approve_capture_function(),
+        from = APPROVALS_FROM_MACOS,
+        agent_name = GUEST_AGENT,
         exe = sh_quote(exe),
     )
+}
+
+/// The `warning:` lines of the approval step's log ([`APPROVE_LOG`]).
+fn approval_warnings(log: &str) -> Vec<&str> {
+    log.lines().map(str::trim).filter(|l| l.starts_with("warning:")).collect()
 }
 
 /// `approve_screen_capture <plist> <executable>...`: replaces each
@@ -1568,7 +1615,7 @@ mod tests {
         let home = guest_prepare_script("io.example.bugle", "/p", UserDb::Home);
         assert!(home.contains("/Library/Application Support/com.apple.TCC/TCC.db"));
         assert!(home.contains(r#"user_db="$HOME/Library/Application Support/com.apple.TCC/TCC.db""#), "{home}");
-        assert!(!home.contains("lsof") && !home.contains("csrutil"), "{home}");
+        assert!(!home.contains("-c tccd") && !home.contains("csrutil"), "{home}");
         assert!(home.contains(&format!("exit {EXIT_SQLITE}")) && home.contains(&format!("exit {EXIT_MISSING_DB}")));
         let tccd = guest_prepare_script("io.example.bugle", "/p", UserDb::Tccd);
         assert!(tccd.contains("-c tccd") && tccd.contains(&format!("exit {EXIT_NO_USER_DB}")), "{tccd}");
@@ -1580,23 +1627,119 @@ mod tests {
         let run = guest_run_script("Bugle.app");
         // Approved for the guest agent (the script's parent) and Bugle, then
         // replayd restarted, all before the app starts.
-        let approve = run.find("if agent=$(realpath \"$(ps -o comm= -p \"$PPID\")\") && approve_screen_capture").expect(&run);
+        let approve = run.find("{\n# Keep replayd's periodic screen-capture alert").expect(&run);
         let launch = run.find(&format!("{exe} --smoke-test")).expect(&run);
         assert!(approve < launch, "{run}");
-        assert!(run[approve..launch].contains(&format!("ScreenCaptureApprovals.plist\" \"$agent\" {exe}; then")), "{run}");
-        assert!(run[approve..launch].contains("killall replayd"), "{run}");
+        let step = &run[approve..launch];
+        assert!(step.contains(&format!("ScreenCaptureApprovals.plist\" \"$agent\" {exe}; then")), "{run}");
+        assert!(step.contains("launchctl kickstart -k \"gui/$(id -u)/com.apple.replayd\""), "{run}");
+        // Its output is kept in the run share.
+        assert!(step.contains("} 2>&1 | tee '/Volumes/My Shared Files/run/approve.log'\n"), "{run}");
         let prepare = guest_prepare_script("io.example.bugle", "/a b/bugle-app", UserDb::Home);
-        assert!(prepare.contains("\"$agent\" '/a b/bugle-app'; then\n  killall replayd"), "{prepare}");
-        assert!(!prepare.contains("defaults write"), "{prepare}");
+        assert!(prepare.contains("\"$agent\" '/a b/bugle-app'; then\n"), "{prepare}");
+        assert!(!prepare.contains("defaults write") && !prepare.contains("killall"), "{prepare}");
+    }
+
+    /// A scratch directory removed when the test ends, failed asserts included.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(what: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("bugle-xtask-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs the whole approval step on this Mac with `HOME` in a scratch
+    /// directory and every command that looks at or changes the host's
+    /// processes (`lsof`, `pgrep`, `launchctl`, `sw_vers`) stubbed first on
+    /// `PATH`; the stubbed `launchctl` only records its arguments.
+    #[test]
+    fn approve_step_runs_with_stubs() {
+        let scratch = Scratch::new("approve-step");
+        let (bin, home) = (scratch.0.join("bin"), scratch.0.join("home"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin.join(name);
+            std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub("sw_vers", r#"echo "$GUEST_MACOS""#);
+        stub("lsof", r#"printf '%b' "$LSOF_OUT""#);
+        stub("pgrep", "exit 1");
+        stub("launchctl", r#"echo "$*" >> "$HOME/launchctl.log""#);
+        for name in ["sw_vers", "lsof", "pgrep", "launchctl"] {
+            assert!(bin.join(name).is_file(), "{name} must be stubbed");
+        }
+        let script = approve_capture_lines("/x/bugle-app");
+        assert!(!script.contains("killall") && !script.contains("/usr/bin/launchctl"), "{script}");
+        let run = |macos: &str, lsof: &str| {
+            let o = Command::new("/bin/bash")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("HOME", &home)
+                .env("GUEST_MACOS", macos)
+                .env("LSOF_OUT", lsof)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "the step never fails the script");
+            let launchctl = std::fs::read_to_string(home.join("launchctl.log")).unwrap_or_default();
+            let agent_approved = command_stdout(
+                Command::new("plutil")
+                    .args(["-extract", "/opt/x/tart-guest-agent.kScreenCaptureApprovalLastAlerted", "raw"])
+                    .arg(home.join("Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist")),
+            )
+            .ok();
+            let _ = std::fs::remove_dir_all(&home);
+            let (out, err) = (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned());
+            (out, err, launchctl, agent_approved)
+        };
+        let agent = "p1\\nftxt\\nn/opt/x/tart-guest-agent\\nftxt\\nn/usr/lib/dyld\\n";
+        // Success: both approved, replayd restarted, no warning.
+        let (out, err, launchctl, approved) = run("26.6.2", agent);
+        assert!(out.contains("approved until 2100 for /opt/x/tart-guest-agent\n"), "{out}{err}");
+        assert!(out.contains("approved until 2100 for /x/bugle-app\n") && out.contains("replayd restarted"), "{out}{err}");
+        assert!(err.is_empty() && approved.as_deref() == Some(APPROVED_UNTIL), "{out}{err}");
+        let uid = command_stdout(Command::new("id").arg("-u")).unwrap();
+        assert_eq!(launchctl, format!("kickstart -k gui/{uid}/com.apple.replayd\n"));
+        // A parent that is not the agent: approved, with a warning.
+        let (out, err, _, _) = run("27.0", "n/usr/local/bin/other\\n");
+        assert!(out.contains("for /usr/local/bin/other\n"), "{out}");
+        assert!(approval_warnings(&err)[0].contains("parent is /usr/local/bin/other, not tart-guest-agent"), "{err}");
+        // No parent executable found: nothing written, a warning.
+        let (out, err, launchctl, approved) = run("26.6.2", "");
+        assert!(!out.contains("approved") && launchctl.is_empty() && approved.is_none(), "{out}");
+        assert!(
+            approval_warnings(&err)[0].contains("could not record the screen-capture approvals (parent executable: unknown)"),
+            "{err}"
+        );
+        // An older guest: a note, nothing written.
+        let (out, err, launchctl, approved) = run("15.5", agent);
+        assert!(out.contains("known from macOS 26, this guest runs 15.5"), "{out}");
+        assert!(err.is_empty() && launchctl.is_empty() && approved.is_none(), "{err}");
+    }
+
+    #[test]
+    fn approval_warnings_are_found() {
+        let log = "screen capture approved until 2100 for /a\nwarning: x\n  warning: y\nnot a warning: z\n";
+        assert_eq!(approval_warnings(log), ["warning: x", "warning: y"]);
     }
 
     /// Runs the generated function on this Mac against a scratch plist (never
     /// the real one, and without restarting replayd).
     #[test]
     fn approve_function_writes_far_future_entries() {
-        let dir = std::env::temp_dir().join(format!("bugle-xtask-approvals-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let plist = dir.join("group").join("ScreenCaptureApprovals.plist");
+        let scratch = Scratch::new("approvals");
+        let plist = scratch.0.join("group").join("ScreenCaptureApprovals.plist");
         let script = format!(
             "{}\napprove_screen_capture \"$1\" /opt/x/agent '/a b/bugle-app' && approve_screen_capture \"$1\" /opt/x/agent",
             approve_capture_function()
@@ -1621,7 +1764,6 @@ mod tests {
                     .chain([(value(&format!("{client}.kScreenCapturePrivacyHintPolicy")).ok(), "2592000".into())])
             })
             .collect();
-        let _ = std::fs::remove_dir_all(&dir);
         let shown = shown.unwrap();
         assert_eq!(shown.matches("<key>/").count(), 2, "{shown}");
         for (got, want) in checks {
