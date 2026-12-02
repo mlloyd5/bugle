@@ -40,32 +40,38 @@
 //! The video editor (`bugle_engine::edit`) works in plain temporary files
 //! next to its output, named by `tempfile` as [`EDIT_PREFIX`], six ASCII
 //! letters or digits, then `.gif`, `.mp4` or `.mov`, or `.video.mp4` or
-//! `.video.mov` (the silent render before its audio is muxed). Neither
-//! exists while its writer works (writers stage in a `.bugle-export.`
-//! folder and rename the finished file over the name). They are files,
-//! never folders, and are removed or renamed when the edit ends, unless the
-//! process is killed; [`sweep_edits`] removes such leftovers.
+//! `.video.mov` (the silent render before its audio is muxed). A video
+//! file does not exist while its writer works (video writers stage in a
+//! `.bugle-export.` folder and rename the finished file over the name); a
+//! GIF is written straight into its name, its time advancing as it grows.
+//! They are files, never folders, and are removed or renamed when the edit
+//! ends, unless the process is killed; [`sweep_edits`] removes such
+//! leftovers.
 //!
 //! A file cannot carry the lock itself (writers replace it by renaming a
-//! new file over it), so the lock is on the folder: every edit holds a
-//! shared `flock` on the output's folder ([`lock_for_edit`]) from before it
-//! creates its first temporary file until it has removed or renamed its
-//! last. A sweep takes the exclusive lock on that folder without waiting,
-//! and holds it while it removes anything, so while any edit on this Mac
-//! that got the lock works in the folder nothing there is removed, and no
-//! edit can start creating files halfway through a sweep. An edit that
-//! cannot get the lock within 2 s (a sweep that holds on, another program's
-//! exclusive lock on the folder, or a volume without locks) goes ahead
-//! without it, protected by its files' times alone: for as long as it runs
-//! (until its [`EditGuard`] is dropped, also on failure or panic) it sets the
-//! time of each of its temporary files to now every
-//! [`EDIT_KEEP_FRESH_EVERY`], well below any idle floor, so none of them
-//! looks idle, not even the finished silent render that the audio mux only
-//! reads for what can be hours. Once the edit is gone, by ending or by its
-//! process being killed, nothing touches them, and its leftovers age out
-//! and are removed as any others. Another program's shared lock on the
-//! folder keeps sweeps from removing anything there. A file is removed only
-//! when:
+//! new file over it), so the lock is on the folder: every edit holds an
+//! [`EditGuard`] ([`guard_edit`]), a shared `flock` on the output's folder,
+//! from before it creates its first temporary file until it has removed or
+//! renamed its last. A sweep takes the exclusive lock on that
+//! folder without waiting, and holds it while it removes anything, so while
+//! any edit on this Mac that got the lock works in the folder nothing there
+//! is removed, and no edit can start creating files halfway through a
+//! sweep. An edit that cannot get the lock within 2 s (a sweep that holds
+//! on, another program's exclusive lock on the folder, or a volume without
+//! locks) goes ahead without it, protected by its files' times alone: until
+//! its guard is dropped (also on failure or panic) a keep-alive sets the
+//! time of each of its temporary files to now once
+//! [`EDIT_KEEP_FRESH_EVERY`] has passed by the wall clock, checking every
+//! [`EDIT_KEEP_FRESH_TICK`]. While the Mac is awake none of them is ever
+//! older than about that interval, far below any idle floor, not even the
+//! finished silent render that the audio mux only reads, for what can be
+//! hours. The keep-alive's waits stop while the Mac sleeps, so after a
+//! sleep longer than a floor its files look idle until its next check, at
+//! most one tick after waking: a sweep in that window can still remove
+//! them. Once the edit is gone, by ending or by its process being killed,
+//! nothing touches them, and its leftovers age out and are removed as any
+//! others. Another program's shared lock on the folder keeps sweeps from
+//! removing anything there. A file is removed only when:
 //!
 //! - its name is exactly the pattern above and it sits directly in the
 //!   folder being swept;
@@ -329,7 +335,7 @@ const EDIT_VIDEO_EXTENSIONS: [&str; 2] = ["mp4", "mov"];
 /// reads untouched for as long as the mux runs.
 pub const EDIT_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 
-/// How long [`lock_for_edit`] waits for a sweep holding the folder.
+/// How long an edit waits for a sweep holding its folder's lock.
 const EDIT_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// The age floors an edit sweep applies (tests lower them).
@@ -373,26 +379,37 @@ pub fn is_edit_temp_name(name: &OsStr) -> bool {
 }
 
 /// How often an edit without the folder's lock sets its temporary files'
-/// times to now: well below [`EDIT_STALE_AFTER`], so none of them is ever
-/// idle for a floor while the edit lives.
+/// times to now, by the wall clock: well below [`EDIT_STALE_AFTER`].
 pub const EDIT_KEEP_FRESH_EVERY: Duration = Duration::from_secs(10 * 60);
 
+/// How often that keep-alive wakes to check the wall clock. Its waits run
+/// on a clock that stops while the Mac sleeps, so after a sleep it notices
+/// that the files' times have aged within this long of waking.
+pub const EDIT_KEEP_FRESH_TICK: Duration = Duration::from_secs(30);
+
+/// The lock wait and keep-alive timing of an edit guard (tests lower them).
+#[derive(Debug, Clone)]
+pub(crate) struct EditTiming {
+    pub lock_wait: Duration,
+    pub every: Duration,
+    pub tick: Duration,
+    /// Each file the keep-alive (not the first touch on registering) set the
+    /// time of, in order.
+    pub touched: Option<Arc<Mutex<Vec<PathBuf>>>>,
+}
+
+const EDIT_TIMING: EditTiming = EditTiming { lock_wait: EDIT_LOCK_WAIT, every: EDIT_KEEP_FRESH_EVERY, tick: EDIT_KEEP_FRESH_TICK, touched: None };
+
 /// A shared lock on a folder an edit works in (see "Edit leftovers" above),
-/// held until dropped. Dropped after the edit's temporary files are gone.
-#[must_use = "the folder is only protected while the lock is held"]
+/// held until dropped.
 #[derive(Debug)]
-pub struct EditLock {
+struct EditLock {
     _folder: File,
 }
 
-/// Take the shared edit lock on `dir`, waiting briefly for a sweep that
-/// holds it. `None` (logged) when it cannot be had: the edit goes ahead,
-/// protected by its files' times alone (see [`guard_edit`]).
-pub fn lock_for_edit(dir: &Path) -> Option<EditLock> {
-    lock_for_edit_within(dir, EDIT_LOCK_WAIT)
-}
-
-fn lock_for_edit_within(dir: &Path, wait: Duration) -> Option<EditLock> {
+/// Take the shared edit lock on `dir`, waiting up to `wait` for a sweep that
+/// holds it. `None` (logged) when it cannot be had.
+fn lock_for_edit(dir: &Path, wait: Duration) -> Option<EditLock> {
     let folder = match OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir) {
         Ok(f) => f,
         Err(e) => {
@@ -416,14 +433,16 @@ fn lock_for_edit_within(dir: &Path, wait: Duration) -> Option<EditLock> {
 /// What protects an edit's temporary files from sweeps until it is dropped
 /// (see "Edit leftovers" above): the folder's shared lock, or, when that
 /// could not be had, a keep-alive that sets the time of every file passed to
-/// [`EditGuard::keep_fresh`] to now every [`EDIT_KEEP_FRESH_EVERY`]. Dropped
-/// after the edit's temporary files are gone; once it is dropped (also when
-/// the edit fails or panics) no file is touched again, so what the edit left
-/// ages out as before.
+/// [`EditGuard::keep_fresh`] to now every [`EDIT_KEEP_FRESH_EVERY`] by the
+/// wall clock (checked every [`EDIT_KEEP_FRESH_TICK`]). Dropped after the
+/// edit's temporary files are gone; once it is dropped (also when the edit
+/// fails or panics) no file is touched again, so what the edit left ages
+/// out as before.
 #[must_use = "the edit's files are only protected while the guard is held"]
 #[derive(Debug)]
 pub struct EditGuard {
-    lock: Option<EditLock>,
+    /// Held, not read: the lock lasts as long as the guard.
+    _lock: Option<EditLock>,
     /// The files to keep fresh; emptied when dropped. Touches happen while
     /// it is held, so none is in flight once the guard is gone.
     files: Arc<Mutex<Vec<PathBuf>>>,
@@ -431,28 +450,35 @@ pub struct EditGuard {
     _stop: Option<mpsc::Sender<()>>,
 }
 
-/// Take the shared edit lock on `dir` ([`lock_for_edit`]), or start keeping
-/// the edit's files fresh if it cannot be had.
+/// Take the shared edit lock on the folder `dir`, waiting up to 2 s for a
+/// sweep that holds it, or, if it cannot be had, start keeping the edit's
+/// files fresh. Hold the guard from before the edit creates its first
+/// temporary file until its last is removed or renamed.
 pub fn guard_edit(dir: &Path) -> EditGuard {
-    guard_edit_with(dir, EDIT_LOCK_WAIT, EDIT_KEEP_FRESH_EVERY)
+    #[cfg(feature = "test-hooks")]
+    if let Some(t) = test_hooks::edit_timing() {
+        return guard_edit_with(dir, &t);
+    }
+    guard_edit_with(dir, &EDIT_TIMING)
 }
 
-pub(crate) fn guard_edit_with(dir: &Path, wait: Duration, every: Duration) -> EditGuard {
-    let lock = lock_for_edit_within(dir, wait);
+pub(crate) fn guard_edit_with(dir: &Path, timing: &EditTiming) -> EditGuard {
+    let lock = lock_for_edit(dir, timing.lock_wait);
     let files = Arc::new(Mutex::new(Vec::new()));
-    let stop = if lock.is_some() { None } else { keep_fresh_in_background(dir, files.clone(), every) };
-    EditGuard { lock, files, _stop: stop }
+    let stop = if lock.is_some() { None } else { keep_fresh_in_background(dir, files.clone(), timing.clone()) };
+    EditGuard { _lock: lock, files, _stop: stop }
 }
 
 impl EditGuard {
     /// Whether the edit holds the folder's lock.
-    pub fn is_locked(&self) -> bool {
-        self.lock.is_some()
+    #[cfg(test)]
+    fn is_locked(&self) -> bool {
+        self._lock.is_some()
     }
 
     /// Count `path` as one of the edit's temporary files: its time is set to
-    /// now if it exists (a writer that stages its file creates it later),
-    /// and, without the lock, again every [`EDIT_KEEP_FRESH_EVERY`] while
+    /// now if it exists yet (a video writer stages its file and only renames
+    /// it onto `path` when done), and, without the lock, kept fresh while
     /// the guard is held. Never creates it; a failure is only logged.
     pub fn keep_fresh(&self, path: &Path) {
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
@@ -463,20 +489,39 @@ impl EditGuard {
 
 impl Drop for EditGuard {
     fn drop(&mut self) {
-        // Waits for a touch in flight; `_stop` then ends the keep-alive.
+        // Waits for a touch in flight (so a touch stalled on a slow volume
+        // delays the edit's return); `_stop` then ends the keep-alive.
         self.files.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
-/// Every `every`, set the time of each of `files` to now, until the sender
-/// returned is dropped. `None` (logged) when no thread can be started: the
-/// edit then has only its files' last write times, as before.
-fn keep_fresh_in_background(dir: &Path, files: Arc<Mutex<Vec<PathBuf>>>, every: Duration) -> Option<mpsc::Sender<()>> {
+/// Whether the keep-alive should touch its files now, `last` being when it
+/// last did, by the wall clock: once `every` has passed (including over a
+/// sleep, which the wall clock counts), or if the clock was set back.
+fn touch_due(last: SystemTime, now: SystemTime, every: Duration) -> bool {
+    now.duration_since(last).map_or(true, |d| d >= every)
+}
+
+/// Every `timing.tick`, set the time of each of `files` to now if
+/// [`touch_due`], until the sender returned is dropped. `None` (logged)
+/// when no thread can be started: the edit then has only its files' last
+/// write times, as before.
+fn keep_fresh_in_background(dir: &Path, files: Arc<Mutex<Vec<PathBuf>>>, timing: EditTiming) -> Option<mpsc::Sender<()>> {
     let (stop, stopped) = mpsc::channel::<()>();
     let spawned = std::thread::Builder::new().name("bugle-edit-keep-fresh".into()).spawn(move || {
-        while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+        let mut last = SystemTime::now();
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(timing.tick) {
+            let now = SystemTime::now();
+            if !touch_due(last, now, timing.every) {
+                continue;
+            }
+            last = now;
             for f in files.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                touch(f);
+                if touch(f) {
+                    if let Some(log) = &timing.touched {
+                        log.lock().unwrap_or_else(|e| e.into_inner()).push(f.clone());
+                    }
+                }
             }
         }
     });
@@ -490,16 +535,63 @@ fn keep_fresh_in_background(dir: &Path, files: Arc<Mutex<Vec<PathBuf>>>, every: 
 }
 
 /// Set the access and modification times of `path` to now, by name, without
-/// following a symlink or creating anything. A missing file is skipped; any
-/// other failure is logged.
-fn touch(path: &Path) {
-    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
-        return;
+/// following a symlink or creating anything. Whether it did; a missing file
+/// is skipped quietly, any other failure is logged.
+fn touch(path: &Path) -> bool {
+    let c = match CString::new(path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("could not refresh the time of {}: {e}", path.display());
+            return false;
+        }
     };
     if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::NotFound {
             tracing::debug!("could not refresh the time of {}: {e}", path.display());
+        }
+        return false;
+    }
+    true
+}
+
+/// Hooks for other crates' tests (the `test-hooks` feature, enabled only
+/// by dev-dependencies): lower the lock wait and keep-alive timing of the
+/// edits guarded on this thread, and see what the keep-alive touched.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TIMING: RefCell<Option<EditTiming>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn edit_timing() -> Option<EditTiming> {
+        TIMING.with(|t| t.borrow().clone())
+    }
+
+    /// Until the value returned is dropped, edits guarded on this thread
+    /// wait `lock_wait` for the lock and, without it, touch their files
+    /// every `tick` (no wall-clock interval). Returns the log of the
+    /// keep-alive's touches.
+    #[must_use = "the timing is reset when this is dropped"]
+    pub fn edit_timing_for_tests(lock_wait: Duration, tick: Duration) -> (EditTimingOverride, Arc<Mutex<Vec<PathBuf>>>) {
+        let touched = Arc::new(Mutex::new(Vec::new()));
+        let t = EditTiming { lock_wait, every: Duration::ZERO, tick, touched: Some(touched.clone()) };
+        TIMING.with(|c| *c.borrow_mut() = Some(t));
+        (EditTimingOverride { _not_send: std::marker::PhantomData }, touched)
+    }
+
+    /// Resets the timing set by [`edit_timing_for_tests`] when dropped.
+    #[derive(Debug)]
+    pub struct EditTimingOverride {
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    impl Drop for EditTimingOverride {
+        fn drop(&mut self) {
+            TIMING.with(|c| *c.borrow_mut() = None);
         }
     }
 }
@@ -875,9 +967,9 @@ mod tests {
         let p = edit_file(tmp.path(), ".bugle-edit-AbC123.video.mp4");
         // What an edit does: a shared lock on the folder, which a sweep's
         // exclusive one conflicts with even within one process.
-        let edit = lock_for_edit(tmp.path()).unwrap();
+        let edit = lock_for_edit(tmp.path(), EDIT_LOCK_WAIT).unwrap();
         // A second edit in the same folder can lock it too.
-        let other = lock_for_edit(tmp.path()).unwrap();
+        let other = lock_for_edit(tmp.path(), EDIT_LOCK_WAIT).unwrap();
         assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 0);
         drop(edit);
         assert_eq!(sweep_edits_with(tmp.path(), EDITS_AT_ONCE), 0);
@@ -899,7 +991,7 @@ mod tests {
             drop(sweeping);
         });
         let started = Instant::now();
-        let lock = lock_for_edit(tmp.path());
+        let lock = lock_for_edit(tmp.path(), EDIT_LOCK_WAIT);
         release.join().unwrap();
         assert!(lock.is_some());
         assert!(started.elapsed() >= Duration::from_millis(150));
@@ -910,8 +1002,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sweeping = File::open(tmp.path()).unwrap();
         sweeping.try_lock().unwrap();
-        assert!(lock_for_edit(tmp.path()).is_none());
-        assert!(lock_for_edit(&tmp.path().join("missing")).is_none());
+        assert!(lock_for_edit(tmp.path(), EDIT_LOCK_WAIT).is_none());
+        assert!(lock_for_edit(&tmp.path().join("missing"), EDIT_LOCK_WAIT).is_none());
     }
 
     fn modified(p: &Path) -> SystemTime {
@@ -934,6 +1026,45 @@ mod tests {
     /// volume the temporary folder is on.
     const AN_HOUR: &EditFloors = &EditFloors { stale_after: EDIT_STALE_AFTER, remote_stale_after: EDIT_STALE_AFTER };
 
+    /// No lock wait, and a keep-alive touching every `tick_ms`.
+    fn fast(tick_ms: u64) -> EditTiming {
+        EditTiming { lock_wait: Duration::ZERO, every: Duration::ZERO, tick: Duration::from_millis(tick_ms), touched: None }
+    }
+
+    #[test]
+    fn the_keep_alive_goes_by_the_wall_clock() {
+        let now = SystemTime::now();
+        let every = EDIT_KEEP_FRESH_EVERY;
+        assert!(!touch_due(now - Duration::from_secs(60), now, every));
+        assert!(touch_due(now - every, now, every));
+        // Woken from a sleep longer than the interval: the wall clock moved
+        // on although the keep-alive's own wait barely did, so its next
+        // check touches.
+        assert!(touch_due(now - 2 * EDIT_STALE_AFTER, now, every));
+        // The clock set back: touched too, rather than waiting it out.
+        assert!(touch_due(now + Duration::from_secs(60), now, every));
+        assert!(EDIT_KEEP_FRESH_TICK < EDIT_KEEP_FRESH_EVERY);
+    }
+
+    #[test]
+    fn the_keep_alive_does_not_touch_on_every_tick() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sweeping = File::open(tmp.path()).unwrap();
+        sweeping.try_lock().unwrap();
+        // Checks every 5 ms, but touches only once an hour has passed.
+        let touched = Arc::new(Mutex::new(Vec::new()));
+        let timing = EditTiming { every: EDIT_STALE_AFTER, touched: Some(touched.clone()), ..fast(5) };
+        let edit = guard_edit_with(tmp.path(), &timing);
+        drop(sweeping);
+        assert!(!edit.is_locked());
+        let silent = edit_file(tmp.path(), ".bugle-edit-AbC123.video.mp4");
+        edit.keep_fresh(&silent);
+        backdate(&silent, 60);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(older_than(modified(&silent), Duration::from_secs(30)));
+        assert!(touched.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn an_unlocked_edit_keeps_its_silent_render_through_a_long_mux() {
         let tmp = tempfile::tempdir().unwrap();
@@ -941,10 +1072,10 @@ mod tests {
         // wait: the edit goes ahead without the lock.
         let sweeping = File::open(tmp.path()).unwrap();
         sweeping.try_lock().unwrap();
-        let edit = guard_edit_with(tmp.path(), Duration::ZERO, Duration::from_millis(20));
+        let edit = guard_edit_with(tmp.path(), &fast(20));
         assert!(!edit.is_locked());
         drop(sweeping);
-        // Its output is not written yet (writers stage it elsewhere); its
+        // Its output is not written yet (video writers stage it); its
         // finished silent render has been read by the mux, untouched, for
         // longer than the floor.
         let output = tmp.path().join(".bugle-edit-AbC123.mp4");
@@ -971,7 +1102,7 @@ mod tests {
     #[test]
     fn a_locked_edit_needs_no_keep_alive() {
         let tmp = tempfile::tempdir().unwrap();
-        let edit = guard_edit_with(tmp.path(), Duration::ZERO, Duration::from_millis(20));
+        let edit = guard_edit_with(tmp.path(), &fast(20));
         assert!(edit.is_locked());
         let silent = edit_file(tmp.path(), ".bugle-edit-AbC123.video.mov");
         backdate(&silent, 2 * EDIT_STALE_AFTER.as_secs());
@@ -993,7 +1124,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sweeping = File::open(tmp.path()).unwrap();
         sweeping.try_lock().unwrap();
-        let edit = guard_edit_with(tmp.path(), Duration::ZERO, Duration::from_millis(5));
+        let edit = guard_edit_with(tmp.path(), &fast(5));
         drop(sweeping);
         let user = tmp.path().join("movie.mp4");
         std::fs::write(&user, b"user").unwrap();
