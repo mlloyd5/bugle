@@ -1297,6 +1297,24 @@ mod tests {
         wait_until(|| a.poll() == RecordingState::Finishing);
     }
 
+    /// The app tells its own recording from a later one by these two
+    /// (`recording_view::still_own`), so stopping by itself must not change
+    /// them.
+    #[test]
+    fn status_keeps_output_and_start_when_it_stops_by_itself() {
+        let release = Arc::new(AtomicBool::new(false));
+        let (backend, _) = gif(release.clone(), || Ok(0));
+        let mut a = active(backend, PathBuf::from("/nonexistent/x.gif"), None);
+        let before = a.status();
+        assert_eq!(before.state, RecordingState::Active);
+        release.store(true, Ordering::Relaxed);
+        wait_until(|| a.poll() == RecordingState::Finishing);
+        let after = a.status();
+        assert_eq!(after.state, RecordingState::Finishing);
+        assert_eq!((after.output, after.started_at), (before.output, before.started_at));
+        assert!(after.started_at.is_some());
+    }
+
     #[test]
     fn sck_deadline_counts_as_finished_and_elapsed_is_capped() {
         let mut a = active(Backend::Sck { rec: None, wants_mov: false, audio: None }, PathBuf::from("/nonexistent/x.mp4"), Some(0.01));

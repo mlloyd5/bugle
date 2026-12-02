@@ -211,6 +211,37 @@ pub fn reaped(m: &bugle_core::MediaItem, ours: bool) -> Reaped {
     }
 }
 
+/// The recording this app's worker started (from the menu or a hotkey), as
+/// the engine reported it: its file, and its start, which tells it apart
+/// from a later recording written to the same file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnRecording {
+    pub output: std::path::PathBuf,
+    pub started_at: DateTime<Utc>,
+}
+
+impl OwnRecording {
+    /// The recording the engine holds in `st` (running, or stopped by itself
+    /// and not finalised yet); `None` when idle.
+    pub fn of(st: &RecordingStatus) -> Option<OwnRecording> {
+        match (&st.state, &st.output, st.started_at) {
+            (RecordingState::Idle, _, _) => None,
+            (_, Some(output), Some(started_at)) => Some(OwnRecording { output: output.into(), started_at }),
+            _ => None,
+        }
+    }
+}
+
+/// `own` while the engine (status `st`) still holds that recording, running
+/// or stopped by itself and waiting for the app to finalise it; `None` once
+/// something else took it: an Agent API `record_stop`, or a `record_start`
+/// that finalised it and started another (even one to the same file). The
+/// app takes `own` itself when it finalises the recording, so a pending
+/// finalisation needs nothing here.
+pub fn still_own(own: Option<OwnRecording>, st: &RecordingStatus) -> Option<OwnRecording> {
+    own.filter(|o| OwnRecording::of(st).as_ref() == Some(o))
+}
+
 /// The error toast for a recording that stopped by itself and could not be
 /// finalised; `e` is `record_reap`'s error (`{e:#}`). Some errors already say
 /// "recording failed" ("converting the recording failed; the original was
@@ -520,5 +551,58 @@ mod tests {
             "Finalising the recording failed: The disk is full."
         );
         assert_eq!(reap_failed(" "), "Recording failed");
+    }
+
+    fn recording(state: RecordingState, output: &str, started_at: DateTime<Utc>) -> RecordingStatus {
+        RecordingStatus { state, output: Some(output.into()), started_at: Some(started_at), format: Some(RecordingFormat::Mp4), ..idle() }
+    }
+
+    #[test]
+    fn own_recording_of_the_status() {
+        let t = Utc::now();
+        let own = OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t };
+        assert_eq!(OwnRecording::of(&recording(RecordingState::Active, "/tmp/a.mp4", t)), Some(own.clone()));
+        assert_eq!(OwnRecording::of(&recording(RecordingState::Finishing, "/tmp/a.mp4", t)), Some(own));
+        assert_eq!(OwnRecording::of(&idle()), None);
+        assert_eq!(OwnRecording::of(&RecordingStatus { state: RecordingState::Active, ..idle() }), None, "no file reported");
+        assert_eq!(OwnRecording::of(&recording(RecordingState::Idle, "/tmp/a.mp4", t)), None, "idle, whatever else it says");
+    }
+
+    #[test]
+    fn own_recording_moved_by_sync_is_still_saved() {
+        // Whose it is comes from the status before the reap; the saved
+        // item's path is not compared (a `[sync]` in move mode moves it).
+        let t = Utc::now();
+        let own = Some(OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t });
+        let ours = still_own(own, &recording(RecordingState::Finishing, "/tmp/a.mp4", t)).is_some();
+        let moved = bugle_core::MediaItem { path: PathBuf::from("/Volumes/Sync/a.mp4"), ..item(None) };
+        assert_eq!(reaped(&moved, ours), Reaped::Saved);
+    }
+
+    #[test]
+    fn own_recording_kept_while_the_engine_holds_it() {
+        let t = Utc::now();
+        let own = OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t };
+        // Running.
+        assert_eq!(still_own(Some(own.clone()), &recording(RecordingState::Active, "/tmp/a.mp4", t)), Some(own.clone()));
+        // Stopped by itself, waiting to be finalised: its reap still gets
+        // the *Recording saved* notice.
+        assert_eq!(still_own(Some(own.clone()), &recording(RecordingState::Finishing, "/tmp/a.mp4", t)), Some(own));
+        assert_eq!(still_own(None, &recording(RecordingState::Active, "/tmp/a.mp4", t)), None, "not adopted");
+    }
+
+    #[test]
+    fn own_recording_dropped_once_something_else_took_it() {
+        let t = Utc::now();
+        let own = || Some(OwnRecording { output: PathBuf::from("/tmp/a.mp4"), started_at: t });
+        // An Agent API `record_stop` took it.
+        assert_eq!(still_own(own(), &idle()), None);
+        // An Agent API `record_start` finalised it and started another,
+        // to a different file or to the same one.
+        let later = t + chrono::Duration::milliseconds(1500);
+        assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/b.mp4", later)), None);
+        assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/b.mp4", t)), None, "same start, other file");
+        assert_eq!(still_own(own(), &recording(RecordingState::Active, "/tmp/a.mp4", later)), None);
+        assert_eq!(still_own(own(), &recording(RecordingState::Finishing, "/tmp/a.mp4", later)), None, "and that one stopped by itself");
     }
 }
