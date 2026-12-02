@@ -15,6 +15,11 @@ image.workspace = true
 libc.workspace = true
 tracing.workspace = true
 
+[features]
+# Hooks for other crates' tests (`staging::test_hooks`); enabled only by
+# dev-dependencies.
+test-hooks = []
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The versions `muda` (via `tray-icon`) uses, for its attributed menu titles.
 objc2 = "0.6"

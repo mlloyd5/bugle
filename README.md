@@ -277,12 +277,14 @@ on, when its output is not recognised, or when the guest's macOS is outside
 tries the macOS 27 layout on a newer guest). An image named for a macOS newer
 than this Mac's is refused before cloning, since Virtualization.framework
 cannot boot it. Only the macOS 26 (`tahoe`) image with SIP off has actually
-been prepared and run (the current `--prepare` from a local copy of it, with
-`--from` and another `--image`, then a smoke run cloning the result); the
-SIP-on, custom-SIP and other-version paths are covered by unit tests on
-`csrutil`/`sw_vers` output, not by real images.
-`--force` rebuilds an existing golden image, for instance
-after a month, when macOS may ask to re-confirm screen recording.
+been prepared and run (`--prepare` from a local copy of it, with `--from` and
+another `--image`, then smoke runs cloning the result). That was before
+`--prepare` also recorded the screen-capture approvals described below; that
+step has run only at the start of smoke runs, and in `--prepare` it is
+covered by unit tests. The SIP-on, custom-SIP and other-version paths are
+covered by unit tests on `csrutil`/`sw_vers` output, not by real images.
+`--force` rebuilds an existing golden image, for instance to pick up a
+change to the grants or a newer base image.
 
 A run builds the bundle into `target/xtask/smoke-vm/<run>/dist`, clones the
 golden image to `bugle-smoke-run-<millis>-p<pid>-s<start>` (copy-on-write, so it is
@@ -319,11 +321,16 @@ are let in while shots are on.
 They add about five seconds to a run. A shot that fails is a warning, not a
 failed run. The guest's display is 1024×768 at 1×, and its appearance is light:
 switching a running guest to dark mode needs System Events (an Automation
-grant the guest agent lacks) or a new login, so dark mode is not shown. On
-the macOS 26 image, macOS asks whether `tart-guest-agent` (the process the
-smoke test runs under) may keep bypassing the window picker, in an alert in
-the middle of the screen that stays there for the run; it does not affect
-the test, but it is in the pictures.
+grant the guest agent lacks) or a new login, so dark mode is not shown.
+macOS would ask whether `tart-guest-agent` (the process the smoke test runs
+under, since `tart exec` starts it) may bypass the window picker, in an alert
+in the middle of the screen that would be in every picture. So before the app
+starts, the guest script records far-future approvals for the agent and for
+Bugle in the guest's
+`~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist`
+and restarts `replayd`, on guests from macOS 26 (the format is not known for
+older ones); `--prepare` does the same. What it did is in `share/approve.log`,
+and its warnings are repeated at the end of the run.
 
 Every `tart clone` runs with `TART_NO_AUTO_PRUNE`: on a disk with less free
 space than the source's full size, Tart otherwise deletes pulled images from
@@ -531,8 +538,8 @@ length or memory cap, the system recorder exiting) though nobody has called `rec
 when the recording process crashes or is killed.
 While Bugle is still saving a recording that stopped at its `max_seconds`, the status item shows
 *Saving…* and the disabled Stop entry reads *Saving the previous recording…*; a Record picked then
-starts once the save is done, and until then the entry reads *Saving the previous recording; the new
-one starts once it is saved* and the Record entries are disabled.
+starts once the save is done, and until then the entry reads *Saving, then the new recording…* and
+the Record entries are disabled.
 A recording whose capture stopped early (a display or window went away, permission was revoked,
 or it was stopped from the system's screen-sharing control) is saved with what was captured and
 shows *Recording stopped early* with the reason (click to open the file), also when Stop was

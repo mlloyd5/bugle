@@ -119,18 +119,26 @@ Edit leftovers: the video editor (`edit.rs`) works in plain temporary files
 beside its output, `.bugle-edit-XXXXXX.<ext>` (`<ext>` is `gif`, `mp4` or
 `mov`) and, for a render with effects, `.bugle-edit-XXXXXX.video.<ext>`
 (`mp4` or `mov` only) (`tempfile`: six ASCII letters or digits). The edit
-reserves each name and removes the empty file at once; the writer stages its
-file and renames it onto the name when done, so neither exists while it is
-being written. They are removed or renamed when the edit ends. A killed edit
+reserves each name and removes the empty file at once; a video writer stages
+its file and renames it onto the name when done, so it does not exist while
+being written, and a GIF is written straight into its name, its time
+advancing as it grows. They are removed or renamed when the edit ends. A killed edit
 leaves them behind, and `staging::sweep_edits` removes them. The writers
 replace these files by renaming over them, so the lock is on the folder:
-every edit holds a shared `flock` on its output's folder
-(`staging::lock_for_edit`) from before it creates its first temporary file
-until the last is gone. A sweep takes the folder's exclusive lock without
+every edit holds a `staging::EditGuard` (`staging::guard_edit`), which takes
+a shared `flock` on its output's folder, from before it creates its first
+temporary file until the last is gone. A sweep takes the folder's exclusive lock without
 waiting and keeps it while it removes anything, so nothing is removed while
 an edit on this Mac that holds the lock works there, and no edit starts
 halfway through a sweep. An edit waits up to 2 s for the lock and then goes
-ahead without it, protected by the idle floor alone. The lock is on the
+ahead without it, protected by its files' times alone: until its guard is
+dropped (also on failure or panic), a keep-alive thread sets the time of each
+of its temporary files to now once 10 minutes have passed by the wall clock,
+checking every 30 s. While the Mac is awake no live edit's file is ever idle
+for anywhere near a floor; after a sleep longer than a floor its files look
+idle until the keep-alive's next check, at most 30 s after waking, and a sweep
+in that window can still remove them. Once the edit is gone (ended, or its
+process killed) nothing touches them and they age out as any leftover. The lock is on the
 user's folder itself (the save folder, `~/Desktop`, ...) for the length of
 the edit: another program's exclusive `flock` on that folder makes edits
 wait 2 s and run unlocked, and another program's shared one keeps sweeps
@@ -145,10 +153,9 @@ lock), or 24 hours on a volume that is not local or has no flock support.
 "Local" is the volume, not whether the folder is mirrored: a folder that a
 sync service mirrors to other Macs is a local volume, so an edit on another
 Mac is protected there only by the 1 hour floor (as for the export sweep).
-An unlocked edit's files are only untouched for long while the audio mux
-reads the finished silent render; the edit refreshes its time when the mux
-starts, so only a mux running over an hour could lose it, and that edit then
-fails. The two patterns never overlap: the export sweep ignores edit files
+The keep-alive matters most for the finished silent render, which the audio
+mux only reads, for what can be hours; a locked edit only sets its time once,
+when the render is done. The two patterns never overlap: the export sweep ignores edit files
 and the edit sweep ignores staging folders. Edit leftovers are swept wherever
 export staging folders are (every staged write, the start-up sweep of the
 save folder) and before every edit, in its output's folder.
@@ -594,15 +601,17 @@ meanwhile) `recording_view::view` shows *Saving…* as the status item's title
 and *Saving the previous recording…* in the disabled Stop entry; once a
 Record waits for that save (the app's `record_running`, set when it hands a
 Record to the worker and cleared on its `Done`, whether it started, failed or
-was cancelled), the entry reads *Saving the previous recording; the new one
-starts once it is saved* and the three Record entries are disabled. A Record
-hotkey toasts that text only when a Record already waits, and is not queued
-(one Record at a time waits); during a plain save it is accepted and becomes
-the waiting Record. A Stop hotkey toasts the entry's text: *Saving the
-previous recording…* during a plain save, the longer one while a Record
-waits. `recording_view::command` makes these choices, from the view. The reap thread sends a `RecordingChanged` once
-`record_reap` returns (the engine's own announcements come while it still
-saves), so the state clears as soon as the file is written or failed.
+was cancelled), the entry reads *Saving, then the new recording…* and the
+three Record entries are disabled (`RecordingView::saving_label`). A Record
+hotkey toasts *Saving the previous recording; the new one starts once it is
+saved* (`RecordingView::saving_note`) only when a Record already waits, and
+is not queued (one Record at a time waits); during a plain save it is
+accepted and becomes the waiting Record. A Stop hotkey toasts *Saving the
+previous recording…* during a plain save, the longer sentence while a Record
+waits. `recording_view::command` makes these choices, from the view. The
+reap thread sends a `RecordingChanged` once `record_reap` returns (the
+engine's own announcements come while it still saves), so the state clears
+as soon as the file is written or failed.
 `recording_view::reaped` decides what the user hears about it, and about a
 recording stopped from the menu: a *Recording stopped early* notice (the
 reason and the file name; clicking opens the file) when `MediaItem::failure`
@@ -794,7 +803,8 @@ exit quotes its log for other images). The script then
 no code requirement so ad-hoc rebuilds still match, into the system and the
 user `TCC.db` (macOS 27: the user database is found through `tccd`'s open
 files), the same way the image build grants its guest agent; a `sqlite3`
-failure exits 6 and is reported with its error. Writing TCC.db
+failure exits 6 and is reported with its error. It then records the
+screen-capture approvals (`approve_capture_lines`, below). Writing TCC.db
 needs SIP off, which those images already are in the guest (their build runs
 `csrutil disable` from guest recovery); the host is never asked to change SIP.
 A run (`VmSmoke`; `bundle --smoke-vm` and `verify --smoke-vm` make one before
@@ -813,9 +823,25 @@ needed). `--no-audio` leaves the guest a null speaker, so system audio is
 still a device to record while nothing plays on the host and the host
 microphone is not attached. Readiness is `tart exec <vm> test -e
 "/Volumes/My Shared Files/run/run.sh"` (agent up, user logged in, shares
-mounted). The script copies the bundle off the share, runs it, tees the log
-into the share and `ditto`s the run directory back; the host enforces the time
-limit and a `Vm` guard stops and deletes the clone on every exit path.
+mounted). The script copies the bundle off the share, records the
+screen-capture approvals, runs the app, tees the log into the share and
+`ditto`s the run directory back; the host enforces the time limit and a `Vm`
+guard stops and deletes the clone on every exit path. The approvals
+(`approve_capture_lines`, in the run script and in `--prepare`): a process
+`tart exec` starts has the guest agent as its responsible process, so
+`replayd` attributes Bugle's captures to `tart-guest-agent` and, with no
+approval on record for it, shows its "bypass the system private window
+picker" alert over the screen the smoke test photographs. The step finds the
+script's parent executable with `lsof -d txt` (a warning unless it is
+`tart-guest-agent`), writes dict entries dated 2100 for it and Bugle's guest
+executable into `ScreenCaptureApprovals.plist` with PlistBuddy (merged from
+XML: PlistBuddy reads a date typed on its command line by the locale and
+ignores one it cannot parse), and restarts `replayd` with `launchctl
+kickstart -k` (it keeps the approvals in memory and writes them back, and a
+SIGTERM waits for its open transactions). It runs only on guests from macOS
+26, the format checked; failures print `warning:` lines and never stop the
+run. The run script tees the step's output to `approve.log` in the share, and
+the host repeats its warnings.
 
 Signals (`interrupt.rs`): commands that own a VM or run the host smoke test
 install SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers that only record the
