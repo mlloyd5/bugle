@@ -28,4 +28,5 @@ dirs.workspace = true
 futures.workspace = true
 
 [dev-dependencies]
+bugle-platform = { workspace = true, features = ["test-hooks"] }
 axum.workspace = true

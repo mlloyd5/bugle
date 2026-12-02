@@ -1187,11 +1187,12 @@ impl Engine {
         let _slot = self.edit_slots.acquire()?;
         let dir = out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         // Clear what killed edits left here, then hold the folder's edit lock
+        // (or, without it, keep the files passed to `keep_fresh` fresh)
         // until the temporary files below are gone (dropped before it: they
         // are declared after it), so no sweep removes them meanwhile. Their
         // names must keep matching `staging::is_edit_temp_name`.
         bugle_platform::staging::sweep_beside(&out);
-        let _edit_lock = bugle_platform::staging::lock_for_edit(dir);
+        let edit_guard = bugle_platform::staging::guard_edit(dir);
         // Reserve a name beside the output, then let the writer create the
         // file itself so it gets normal permissions (tempfile's are 0600).
         let tmp = tempfile::Builder::new()
@@ -1201,6 +1202,7 @@ impl Engine {
             .with_context(|| format!("creating a temporary file in {}", dir.display()))?
             .into_temp_path();
         std::fs::remove_file(&tmp).context("preparing the output file")?;
+        edit_guard.keep_fresh(&tmp);
 
         let rec = &self.config.recordings;
         let no_video = || anyhow!("the export produced no video");
@@ -1223,12 +1225,11 @@ impl Engine {
                 std::fs::remove_file(&silent).context("preparing the video file")?;
                 let hevc = req.preset == ExportPreset::Hevc;
                 render_effects(&src.path, &silent, &segs, fps, (w, h), mp4, hevc, fx.as_ref().expect("checked"))?;
-                // The mux reads the render without touching it: start its
-                // idle time now, for a sweep by anything that does not see
-                // this edit's lock (see `staging::EDIT_STALE_AFTER`).
-                if let Err(e) = std::fs::File::open(&silent).and_then(|f| f.set_modified(std::time::SystemTime::now())) {
-                    tracing::debug!("could not refresh the time of {}: {e}", silent.display());
-                }
+                // The mux reads the render without touching it, for as long
+                // as it takes: its time is set now and, without the lock,
+                // kept fresh until the edit ends, for sweeps that do not see
+                // this edit (see `staging::EditGuard`).
+                edit_guard.keep_fresh(&silent);
                 if !bugle_platform::mux_audio_ranges(&silent, &src.path, &segs, &tmp, mp4, Some(export_timeout(total)))? {
                     std::fs::rename(&silent, &tmp).context("moving the rendered video")?;
                 }
@@ -2020,6 +2021,37 @@ mod tests {
         // The edit's own temporary files are gone too.
         let left: Vec<_> = std::fs::read_dir(&out_dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(".bugle-edit-")).collect();
         assert_eq!(left, vec![std::ffi::OsString::from(".bugle-edit-Zz9900.gif")]);
+    }
+
+    #[test]
+    fn an_unlocked_edit_keeps_its_silent_render_fresh_through_the_mux() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path());
+        let src = dir.path().join("tone.mp4");
+        bugle_platform::write_tone_fixture(&src, &bugle_platform::ToneFixture { tracks: 1, seconds: 2.0, video: true, ..Default::default() }).unwrap();
+        let track = EventTrack::new(bugle_core::Rect::new(0.0, 0.0, 32.0, 32.0), false, 2.0, vec![CursorEvent::moved(0.0, 4.0, 4.0), click_at(1.5, 16.0, 16.0)]);
+        track.save(&EventTrack::sidecar_path(&src)).unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        // Another program holds the folder exclusively for the whole edit:
+        // the edit goes ahead without the lock at once, and its keep-alive
+        // touches its files every millisecond.
+        let held = std::fs::File::open(&out_dir).unwrap();
+        held.try_lock().unwrap();
+        let (_timing, touched) = bugle_platform::staging::test_hooks::edit_timing_for_tests(std::time::Duration::ZERO, std::time::Duration::from_millis(1));
+        // Effects and audio: a silent render, then the audio mux reading it.
+        let out = out_dir.join("drawn.mp4");
+        let req = EditRequest { source: path_str(&src), smooth_cursor: true, output: Some(path_str(&out)), ..Default::default() };
+        let m = engine.edit(&req).unwrap();
+        // The render was kept fresh after it was finished, that is while
+        // the mux read it (it is removed once the mux is done).
+        let renders = touched.lock().unwrap().iter().filter(|p| p.to_string_lossy().ends_with(".video.mp4")).count();
+        assert!(renders > 0, "{:?}", touched.lock().unwrap());
+        // The mux was not upset by its input's time changing.
+        assert_eq!(bugle_platform::audio_track_count(&out).unwrap(), 1, "audio muxed in");
+        assert!((m.duration_seconds.unwrap() - 2.0).abs() < 0.1, "{:?}", m.duration_seconds);
+        let left: Vec<_> = std::fs::read_dir(&out_dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(".bugle-edit-")).collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
