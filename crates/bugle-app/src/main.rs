@@ -567,11 +567,14 @@ struct App {
     /// A thread is finalising a recording that stopped by itself
     /// ([`App::reap_auto_stopped`]).
     reaping: Arc<std::sync::atomic::AtomicBool>,
-    /// The file of the recording this app's worker last started (from the
-    /// menu or a hotkey), until it is stopped or reaped: a reap of that one
-    /// gets the usual *Recording saved* notice, while an Agent API caller's
-    /// stays quiet.
-    own_recording: Option<PathBuf>,
+    /// The recording this app's worker last started (from the menu or a
+    /// hotkey) while the engine still holds it: a reap of that one gets the
+    /// usual *Recording saved* notice, while an Agent API caller's stays
+    /// quiet. Cleared when the app stops or reaps it, and on every status
+    /// read once the engine no longer holds it (an Agent API `record_stop`
+    /// took it, or a `record_start` finalised it and started another), see
+    /// [`recording_view::still_own`].
+    own_recording: Option<recording_view::OwnRecording>,
     quick: quick_access::QuickAccess,
     /// Numbers editor windows, so a late save or preview reaches only its own.
     editor_generation: u64,
@@ -733,8 +736,7 @@ impl App {
             // engine, running or stopped by itself, unless an API
             // `record_stop` took it.
             (Action::RecordVideo | Action::RecordGif | Action::RecordWindow, Ok(Some(_))) => {
-                let st = self.engine.record_status();
-                self.own_recording = st.output.filter(|_| st.state != RecordingState::Idle).map(PathBuf::from);
+                self.own_recording = recording_view::OwnRecording::of(&self.engine.record_status());
             }
             (Action::StopRecording, _) => self.own_recording = None,
             _ => {}
@@ -756,6 +758,8 @@ impl App {
 
     fn update_recording_ui(&mut self) {
         let st = self.engine.record_status();
+        // Every recording change (the Agent API's too) and tick comes here.
+        self.own_recording = recording_view::still_own(self.own_recording.take(), &st);
         let saving = recording_view::Saving::of(self.engine.recording_saving(), self.record_running);
         let shown = recording_view::view(&st, saving, &self.other_recordings, chrono::Utc::now());
         if self.recording_shown.as_ref() != Some(&shown) {
@@ -849,7 +853,7 @@ impl App {
                         Some(why) => tracing::warn!("recording stopped early ({why}), saved what was captured to {}", m.path.display()),
                         None => tracing::info!("recording stopped by itself, saved to {}", m.path.display()),
                     }
-                    recording_notice(&engine, &m, ours.as_deref() == Some(m.path.as_path())).map(Ok)
+                    recording_notice(&engine, &m, ours.is_some_and(|o| o.output == m.path)).map(Ok)
                 }
                 Some(Err(e)) => Some(Err(recording_view::reap_failed(&format!("{e:#}")))),
                 None => None,
