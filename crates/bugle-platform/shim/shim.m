@@ -1891,8 +1891,18 @@ bugle_image_t bugle_video_frame(const char *path, double seconds) {
         gen.appliesPreferredTrackTransform = YES;
         gen.requestedTimeToleranceBefore = CMTimeMake(1, 10);
         gen.requestedTimeToleranceAfter = CMTimeMake(1, 10);
+        CMTime at = CMTimeMakeWithSeconds(seconds, 600);
+        // A video track that starts after 0 (an empty edit first: a stream
+        // recording without audio starts its video at its first frame) has
+        // no frame before its start, and the generator fails there: ask for
+        // the first one instead.
+        for (AVAssetTrackSegment *seg in [asset tracksWithMediaType:AVMediaTypeVideo].firstObject.segments) {
+            if (seg.isEmpty) continue;
+            if (CMTimeCompare(at, seg.timeMapping.target.start) < 0) at = seg.timeMapping.target.start;
+            break;
+        }
         NSError *err = nil;
-        CGImageRef img = [gen copyCGImageAtTime:CMTimeMakeWithSeconds(seconds, 600) actualTime:NULL error:&err];
+        CGImageRef img = [gen copyCGImageAtTime:at actualTime:NULL error:&err];
         if (!img) { set_error(@"frame extraction failed for %@: %@", url.path, err.localizedDescription); return (bugle_image_t){0}; }
         bugle_image_t out = cg_to_rgba(img);
         CGImageRelease(img);
