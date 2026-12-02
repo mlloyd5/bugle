@@ -2,13 +2,15 @@
 //! recording that stopped by itself ([`crate::App::on_reaped`]): each case
 //! makes such a recording, waits for the notice, checks what it said and how
 //! it was shown (the quick-access panel, a toast or an error toast) and that
-//! it is on screen, and, with screenshots on ([`smoke_shots`]), takes a
+//! it is on screen (a window of it that was not there before the case), and,
+//! with screenshots on ([`smoke_shots`]), takes a
 //! picture of it.
 //!
 //! 1. *Recording saved*: this app's own recording that stopped by itself.
 //!    The step starts a short recording with a `max_seconds` and then tells
 //!    the app it started it, as the worker does after *Record Video*
-//!    (`AppEvent::Done`), since a selection cannot be made without a person.
+//!    (`AppEvent::RecordStarted` with what the start returned, then
+//!    `AppEvent::Done`), since a selection cannot be made without a person.
 //!    The app's own recordings have no `max_seconds`; theirs stop by
 //!    themselves at a GIF's size or length cap, which takes ten minutes, so
 //!    `max_seconds` stands in for that cap. The notice is the same.
@@ -35,7 +37,9 @@ use crate::recording_view::{self, STOPPED_EARLY_TITLE};
 use crate::{meter_smoke, smoke_shots, Action, AppEvent, Notice, Proxy};
 use bugle_core::{CaptureTarget, MediaKind, RecordRequest, RecordingFormat, RecordingState, Rect};
 use bugle_engine::Engine;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,7 +60,7 @@ const SHOW_TIMEOUT: Duration = Duration::from_secs(6);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown {
     /// The quick-access panel, with its generation.
-    Panel(Option<u64>),
+    Panel(u64),
     Toast,
     ErrorToast,
 }
@@ -79,11 +83,19 @@ pub struct Told {
     pub subtitle: String,
 }
 
-/// Every notice shown for a reaped recording since launch, oldest first.
+/// Set once the step starts: before that (outside the smoke test, always)
+/// nothing is noted.
+static NOTING: AtomicBool = AtomicBool::new(false);
+/// Every notice shown for a reaped recording since the step started, oldest
+/// first.
 static TOLD: Mutex<Vec<Told>> = Mutex::new(Vec::new());
 
-/// Main thread, once a reaped recording's notice is up: note it.
+/// Main thread, once a reaped recording's notice is up: note it, while the
+/// step runs.
 pub fn note_told(shown: Shown, title: &str, subtitle: &str) {
+    if !NOTING.load(Ordering::SeqCst) {
+        return;
+    }
     TOLD.lock().unwrap_or_else(|e| e.into_inner()).push(Told { shown, title: title.into(), subtitle: subtitle.into() });
 }
 
@@ -108,7 +120,7 @@ struct Want {
 /// *Recording saved* for this app's own recording of `seconds` saved as
 /// `file`; shown on the panel when quick access is on.
 fn want_saved(quick_access: bool, seconds: f64, file: &str) -> Want {
-    Want { panel: quick_access, error: false, title: format!("Recording saved ({seconds:.0}s)"), subtitle: file.into() }
+    Want { panel: quick_access, error: false, title: recording_view::saved_title(seconds), subtitle: file.into() }
 }
 
 /// *Recording stopped early* for a recording whose capture failed with
@@ -178,44 +190,37 @@ fn panel_count(proxy: &Proxy) -> Option<(usize, usize)> {
     rx.recv_timeout(Duration::from_secs(2)).ok()
 }
 
-/// Check that the notice `told` is on screen (a panel up, or a toast that
-/// was not there in `toasts_before`), take shot `shot` of it, and take it
-/// down: the panel is closed, a toast waited out (gone in 5 s), so it is not
-/// in the next case's pictures.
-fn on_screen(proxy: &Proxy, case: &str, told: &Told, toasts_before: &std::collections::HashSet<u32>, shot: &str) -> Vec<String> {
+/// Check that the notice `told` is on screen (a window of this app's at the
+/// toast level, which a quick-access panel is too, that was not in
+/// `before`: a hidden panel or toast is not listed), take shot `shot` of it,
+/// and take it down: the panel is closed, a toast waited out (gone in 5 s)
+/// unless `last`, so it is not in the next case's pictures.
+fn on_screen(proxy: &Proxy, case: &str, told: &Told, before: &HashSet<u32>, shot: &str, last: bool) -> Vec<String> {
     let mut failures = Vec::new();
     // Let it fade in and draw.
     std::thread::sleep(Duration::from_millis(500));
+    let new: Vec<u32> = smoke_shots::toast_ids().difference(before).copied().collect();
+    say(format!("{case}: new {} windows on screen {new:?} (want one)", told.shown.kind()));
+    if new.is_empty() {
+        failures.push(format!("{case}: no {} on screen", told.shown.kind()));
+    }
+    smoke_shots::shoot(shot);
     match told.shown {
         Shown::Panel(generation) => {
-            let count = panel_count(proxy);
-            say(format!("{case}: quick-access panels (state, on screen) {count:?} (want both at least 1), panel {generation:?}"));
-            if !count.is_some_and(|(state, screen)| state >= 1 && screen >= 1) {
-                failures.push(format!("{case}: no quick-access panel on screen ({count:?})"));
-            }
-            smoke_shots::shoot(shot);
-            match generation {
-                Some(generation) => {
-                    proxy.send(AppEvent::QuickAccess(QuickEvent::Choice { generation, choice: bugle_platform::PanelChoice::Close }));
-                    if wait_for(SHOW_TIMEOUT, || panel_count(proxy).is_some_and(|(s, _)| s == 0)).is_none() {
-                        say(format!("{case}: the panel did not close"));
-                    }
-                }
-                None => failures.push(format!("{case}: the app noted a panel but none is up")),
+            say(format!("{case}: quick-access panels (state, on screen) {:?}, panel {generation}", panel_count(proxy)));
+            proxy.send(AppEvent::QuickAccess(QuickEvent::Choice { generation, choice: bugle_platform::PanelChoice::Close }));
+            let gone = || !new.iter().any(|id| smoke_shots::toast_ids().contains(id));
+            if wait_for(SHOW_TIMEOUT, gone).is_none() {
+                failures.push(format!("{case}: the panel did not close (panels {:?})", panel_count(proxy)));
             }
         }
-        Shown::Toast | Shown::ErrorToast => {
-            let new: Vec<u32> = smoke_shots::toast_ids().difference(toasts_before).copied().collect();
-            say(format!("{case}: new toast windows {new:?} (want one)"));
-            if new.is_empty() {
-                failures.push(format!("{case}: no toast on screen"));
-            }
-            smoke_shots::shoot(shot);
+        Shown::Toast | Shown::ErrorToast if !last => {
             let t = Instant::now();
             while new.iter().any(|id| smoke_shots::toast_ids().contains(id)) && t.elapsed() < Duration::from_secs(7) {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        Shown::Toast | Shown::ErrorToast => {}
     }
     failures
 }
@@ -226,7 +231,9 @@ fn on_screen(proxy: &Proxy, case: &str, told: &Told, toasts_before: &std::collec
 pub fn smoke(engine: &Engine, proxy: &Proxy) -> Result<(), String> {
     let dir = std::env::temp_dir();
     let outs = [dir.join("bugle-smoke-reap-saved.mp4"), dir.join("bugle-smoke-reap-stopped-early.mp4"), dir.join("bugle-smoke-reap-failed.gif")];
+    NOTING.store(true, Ordering::SeqCst);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(engine, proxy, &outs)));
+    NOTING.store(false, Ordering::SeqCst);
     cleanup(engine, &outs);
     match result {
         Ok(Ok(())) => Ok(()),
@@ -367,7 +374,12 @@ fn saved_case(engine: &Engine, proxy: &Proxy, quick: bool, out: &Path) -> Result
     let status = engine.record_start(&request(RecordingFormat::Mp4, SAVED_AFTER_S, out)?).map_err(|e| format!("could not start the recording: {e:#}"))?;
     let t0 = Instant::now();
     // What the worker sends once *Record Video* started a recording: the app
-    // takes it as its own.
+    // takes it as its own, then shows the *Recording video* toast.
+    let Some(own) = recording_view::OwnRecording::of(&status) else {
+        return Err(format!("the start returned no recording ({status:?})"));
+    };
+    let toasts = smoke_shots::toast_ids();
+    proxy.send(AppEvent::RecordStarted(own));
     proxy.send(AppEvent::Done(
         Action::RecordVideo,
         Ok(Some(Notice {
@@ -377,6 +389,9 @@ fn saved_case(engine: &Engine, proxy: &Proxy, quick: bool, out: &Path) -> Result
             open: None,
         })),
     ));
+    // Its toast is not the notice looked for.
+    wait_for(Duration::from_secs(2), || !smoke_shots::toast_ids().is_subset(&toasts));
+    let before = smoke_shots::toast_ids();
     let Some(told) = next_told(seen, Duration::from_secs_f64(SAVED_AFTER_S) + SHOW_TIMEOUT) else {
         return Err(format!("no notice within {:.1}s of the start (record state {:?})", t0.elapsed().as_secs_f64(), engine.record_status().state));
     };
@@ -389,8 +404,7 @@ fn saved_case(engine: &Engine, proxy: &Proxy, quick: bool, out: &Path) -> Result
     if m.failure.is_some() {
         failures.push(format!("{CASE}: the recording has a failure: {:?}", m.failure));
     }
-    // The *Recording video* toast is gone by now.
-    failures.extend(on_screen(proxy, CASE, &told, &Default::default(), "reap-saved"));
+    failures.extend(on_screen(proxy, CASE, &told, &before, "reap-saved", false));
     Ok(failures)
 }
 
@@ -424,7 +438,7 @@ fn stopped_early_case(engine: &Engine, proxy: &Proxy, quick: bool, out: &Path) -
         Ok(i) => say(format!("{CASE}: kept {} {}×{} {:.1}s", out.display(), i.width, i.height, i.duration)),
         Err(e) => failures.push(format!("{CASE}: what was captured is not a readable movie: {e:#}")),
     }
-    failures.extend(on_screen(proxy, CASE, &told, &toasts, "reap-stopped-early"));
+    failures.extend(on_screen(proxy, CASE, &told, &toasts, "reap-stopped-early", false));
     Ok(failures)
 }
 
@@ -451,7 +465,7 @@ fn failed_case(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<Vec<String>
     if saved(engine, out).is_some() || out.exists() {
         failures.push(format!("{CASE}: {} was saved", out.display()));
     }
-    failures.extend(on_screen(proxy, CASE, &told, &toasts, "reap-failed"));
+    failures.extend(on_screen(proxy, CASE, &told, &toasts, "reap-failed", true));
     Ok(failures)
 }
 
@@ -465,10 +479,17 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_noted_outside_the_step() {
+        assert!(!NOTING.load(Ordering::SeqCst));
+        note_told(Shown::Toast, "Recording saved (1s)", "a.mp4");
+        assert!(super::told().is_empty());
+    }
+
+    #[test]
     fn a_saved_recording_is_told_on_the_panel_or_a_toast() {
         let want = want_saved(true, 3.46, "a.mp4");
         assert_eq!((want.title.as_str(), want.subtitle.as_str()), ("Recording saved (3s)", "a.mp4"));
-        assert!(mismatches("c", &told(Shown::Panel(Some(1)), "Recording saved (3s)", "a.mp4"), &want).is_empty());
+        assert!(mismatches("c", &told(Shown::Panel(1), "Recording saved (3s)", "a.mp4"), &want).is_empty());
         let e = mismatches("c", &told(Shown::Toast, "Recording saved (3s)", "a.mp4"), &want);
         assert_eq!(e, vec!["c: shown as a toast, not the quick-access panel".to_string()]);
         let want = want_saved(false, 3.5, "a.mp4");
@@ -485,8 +506,8 @@ mod tests {
         let Reaped::StoppedEarly { title, subtitle } = recording_view::reaped(&m, false) else { panic!("not stopped early") };
         let want = want_stopped_early(true, &failure, "b.mp4");
         assert_eq!((want.title.as_str(), want.subtitle.as_str()), (title.as_str(), subtitle.as_str()));
-        assert!(mismatches("c", &told(Shown::Panel(Some(2)), &title, &subtitle), &want).is_empty());
-        let e = mismatches("c", &told(Shown::Panel(Some(2)), &title, "Saved b.mp4"), &want);
+        assert!(mismatches("c", &told(Shown::Panel(2), &title, &subtitle), &want).is_empty());
+        let e = mismatches("c", &told(Shown::Panel(2), &title, "Saved b.mp4"), &want);
         assert_eq!(e.len(), 1, "{e:?}");
         assert!(e[0].starts_with("c: the subtitle is \"Saved b.mp4\""), "{e:?}");
     }

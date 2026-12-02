@@ -91,16 +91,17 @@ impl App {
         if matches!(action, Action::OcrLatest | Action::PinLatest | Action::SyncLatest) {
             return false;
         }
-        self.quick_show_notice(n)
+        self.quick_show_notice(n).is_some()
     }
 
-    /// Show the panel for a saved file, whatever produced it. `false` when
-    /// the panel is disabled or there is nothing to act on.
-    pub(crate) fn quick_show_notice(&mut self, n: &Notice) -> bool {
+    /// Show the panel for a saved file, whatever produced it: its
+    /// generation, or `None` when the panel is disabled or there is nothing
+    /// to act on.
+    pub(crate) fn quick_show_notice(&mut self, n: &Notice) -> Option<u64> {
         if !self.quick.wants_panel(n.thumb.is_some(), n.open.as_deref()) {
-            return false;
+            return None;
         }
-        let Some(path) = n.open.as_deref() else { return false };
+        let path = n.open.as_deref()?;
         let recent = self.engine.history.recent(20).unwrap_or_default();
         let target = quick_access::resolve_target(&recent, path);
         // The kind's own destination (`[sync.destinations.<kind>]`), as `sync` uses.
@@ -127,14 +128,14 @@ impl App {
             // The other panels stay up, each with its own timeout.
             tracing::warn!("quick access: {e:#}");
             self.quick.forget(generation);
-            return false;
+            return None;
         }
         // While the stack is hidden the new panel joins it off screen; it
         // comes back with the others once nothing is grabbing the screen.
         self.quick_after_action();
         tracing::info!("quick access: panel {generation} for {} with {labels:?}", file_name(&target.path));
         spawn_sharper_thumb(self.proxy.clone(), generation, target);
-        true
+        Some(generation)
     }
 
     pub(crate) fn on_quick(&mut self, e: QuickEvent) {

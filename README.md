@@ -134,8 +134,9 @@ when the run fails, times out or is stopped with Ctrl-C (kept with
 `BUGLE_SMOKE_MICROPHONE=1` records the microphone, `BUGLE_SMOKE_SAVE=1` saves
 and exports (into the throwaway folder) and `BUGLE_SMOKE_SCREENSHOTS=<folder>`
 saves pictures of the menu-bar UI. From the release bundle the run took about
-40 s (about 75 s in the VM); after 180 s the app and anything it started are
-stopped and the run fails with a "timed out" error
+40 s on a Mac before the reap-notice step was added (which adds about 10 s
+in the VM, where the whole run now takes about 75 s); after 180 s the app and
+anything it started are stopped and the run fails with a "timed out" error
 (`BUGLE_SMOKE_TIMEOUT=<seconds>` changes the limit, and a bad value fails
 before anything is built). The time-out, Ctrl-C and clean-up paths are
 covered by unit tests that launch a stand-in for the app.
@@ -236,9 +237,10 @@ credentials are missing or incomplete; any failing step fails the run.
 
 ### Testing in a VM
 
-The smoke test takes over the Mac it runs on for about 40 s: overlays, editor
-windows, in-process mouse and key events, a 2 s recording with system audio and
-a sound, and short ones that stop by themselves. `cargo xtask smoke-vm` runs it in a macOS virtual machine instead,
+The smoke test takes over the Mac it runs on while it runs (about 40 s when
+last timed on a Mac, before the reap-notice step, which adds about 10 s in the
+VM): overlays, editor windows, in-process mouse and key events, a 2 s
+recording with system audio and a sound, and short ones that stop by themselves. `cargo xtask smoke-vm` runs it in a macOS virtual machine instead,
 with [Tart](https://tart.run) (Apple's Virtualization.framework; Apple silicon
 only), so nothing appears on your screen, clipboard or speakers.
 

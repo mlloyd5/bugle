@@ -359,7 +359,7 @@ fn recording_notice(engine: &Engine, media: &bugle_core::MediaItem, ours: bool) 
     let (title, subtitle) = match recording_view::reaped(media, ours) {
         recording_view::Reaped::Quiet => return None,
         recording_view::Reaped::Saved => {
-            (format!("Recording saved ({:.0}s)", media.duration_seconds.unwrap_or(0.0)), saved_subtitle(engine, media))
+            (recording_view::saved_title(media.duration_seconds.unwrap_or(0.0)), saved_subtitle(engine, media))
         }
         recording_view::Reaped::StoppedEarly { title, subtitle } => (title, subtitle),
     };
@@ -883,14 +883,16 @@ impl App {
     fn on_reaped(&mut self, r: Result<Notice, String>) {
         use reap_smoke::Shown;
         match r {
-            Ok(n) if self.quick_show_notice(&n) => {
-                reap_smoke::note_told(Shown::Panel(self.quick.newest()), &n.title, &n.subtitle);
-                notifications::post(&n.title, &n.subtitle, n.open.as_deref(), n.thumb.as_deref())
-            }
-            Ok(n) => {
-                self.toast(&n);
-                reap_smoke::note_told(Shown::Toast, &n.title, &n.subtitle);
-            }
+            Ok(n) => match self.quick_show_notice(&n) {
+                Some(generation) => {
+                    reap_smoke::note_told(Shown::Panel(generation), &n.title, &n.subtitle);
+                    notifications::post(&n.title, &n.subtitle, n.open.as_deref(), n.thumb.as_deref())
+                }
+                None => {
+                    self.toast(&n);
+                    reap_smoke::note_told(Shown::Toast, &n.title, &n.subtitle);
+                }
+            },
             Err(msg) => {
                 self.toast_error(&msg);
                 reap_smoke::note_told(Shown::ErrorToast, "Bugle", &msg);

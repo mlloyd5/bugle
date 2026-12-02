@@ -310,6 +310,8 @@ int32_t bugle_panel_show(uint64_t ident, const uint8_t *png, size_t len, const c
         s.textColor = [NSColor colorWithWhite:1 alpha:0.75];
         s.lineBreakMode = NSLineBreakByTruncatingMiddle;
         s.frame = NSMakeRect(tx, height - pad - 36, textW + 20, 16);
+        // The whole line on hover, when it is cut short.
+        s.toolTip = s.stringValue;
         [root addSubview:s];
 
         CGFloat bx = tx;

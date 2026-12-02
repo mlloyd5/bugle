@@ -440,7 +440,7 @@ impl App {
                     bugle_platform::editor_close(window);
                 }
                 tracing::info!("editor: saved {}", n.subtitle);
-                if !self.quick_show_notice(&n) {
+                if self.quick_show_notice(&n).is_none() {
                     self.toast(&n);
                 }
                 self.refresh_recent();

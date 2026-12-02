@@ -1882,6 +1882,10 @@ double bugle_media_duration(const char *path) {
     }
 }
 
+static AVAssetTrack *first_video_track(AVAsset *asset) {
+    return [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+}
+
 bugle_image_t bugle_video_frame(const char *path, double seconds) {
     @autoreleasepool {
         clear_error();
@@ -1892,11 +1896,11 @@ bugle_image_t bugle_video_frame(const char *path, double seconds) {
         gen.requestedTimeToleranceBefore = CMTimeMake(1, 10);
         gen.requestedTimeToleranceAfter = CMTimeMake(1, 10);
         CMTime at = CMTimeMakeWithSeconds(seconds, 600);
-        // A video track that starts after 0 (an empty edit first: a stream
-        // recording without audio starts its video at its first frame) has
-        // no frame before its start, and the generator fails there: ask for
-        // the first one instead.
-        for (AVAssetTrackSegment *seg in [asset tracksWithMediaType:AVMediaTypeVideo].firstObject.segments) {
+        // A time before the video track's first sample (it can start a few
+        // hundredths of a second in, after an empty edit, as stream
+        // recordings do) can fail with "Cannot Open" even within the
+        // tolerance: ask for the first one instead.
+        for (AVAssetTrackSegment *seg in first_video_track(asset).segments) {
             if (seg.isEmpty) continue;
             if (CMTimeCompare(at, seg.timeMapping.target.start) < 0) at = seg.timeMapping.target.start;
             break;
@@ -1913,10 +1917,6 @@ bugle_image_t bugle_video_frame(const char *path, double seconds) {
 // ---------------------------------------------------------------------------
 // Editing: trimmed / re-encoded export, frame reader, frame writer
 // ---------------------------------------------------------------------------
-
-static AVAssetTrack *first_video_track(AVAsset *asset) {
-    return [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-}
 
 static AVURLAsset *precise_asset(const char *path) {
     return [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]]

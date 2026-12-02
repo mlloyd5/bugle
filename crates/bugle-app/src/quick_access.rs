@@ -252,10 +252,6 @@ impl QuickAccess {
         self.shown.len()
     }
 
-    /// The generation of the newest panel up, if any.
-    pub fn newest(&self) -> Option<u64> {
-        self.shown.last().map(|s| s.generation)
-    }
 
     /// Map a click to the action and its target and end that panel; the
     /// others stay. Clicks on a panel that has ended are ignored.
