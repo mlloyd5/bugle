@@ -319,7 +319,9 @@ They are taken in the app with ScreenCaptureKit while the menu stays open; the
 toasts and quick-access panels, which keep themselves out of screen captures,
 are let in while shots are on.
 They add about five seconds to a run. A shot that fails is a warning, not a
-failed run. The guest's display is 1024×768 at 1×, and its appearance is light:
+failed run; a toast or quick-access panel in a shot that is not about it (one
+an earlier step left up) does fail it. The steps that save or export close
+their panels when they end, so each picture shows only what it is about. The guest's display is 1024×768 at 1×, and its appearance is light:
 switching a running guest to dark mode needs System Events (an Automation
 grant the guest agent lacks) or a new login, so dark mode is not shown.
 macOS would ask whether `tart-guest-agent` (the process the smoke test runs

@@ -16,7 +16,10 @@
 //! panels are kept out of screen captures by design; while shots are on they
 //! are let in ([`init`]). A shot that fails is reported on a `smoke test:
 //! screenshot` line and does not fail the run: the pictures are for review,
-//! the checks are elsewhere.
+//! the checks are elsewhere. One thing is checked here: a shot shows only
+//! the notices its step is about ([`shoot`] none, [`shoot_notices`] the ones
+//! named), so a panel or toast an earlier step left up fails the run rather
+//! than sitting unnoticed in a picture about something else.
 
 use bugle_core::{Rect, WindowInfo};
 use image::RgbaImage;
@@ -124,13 +127,30 @@ pub fn menu_open() -> bool {
     menus_and_toasts().iter().any(|w| w.layer == MENU_LEVEL)
 }
 
-/// Take shot `name` now. Returns at once when shots are off.
+/// Take shot `name` now, of something that is not a notice: no toast or
+/// quick-access panel of this app may be on screen. Returns at once when
+/// shots are off.
 pub fn shoot(name: &str) {
+    shoot_notices(name, &[]);
+}
+
+/// Take shot `name` now, of the toasts or quick-access panels with window
+/// ids `notices` ([`toast_ids`]). Any other toast or panel of this app on
+/// screen when the shot is taken was left up by an earlier step: that fails
+/// the run. Returns at once when shots are off.
+pub fn shoot_notices(name: &str, notices: &[u32]) {
     let Some(dir) = folder() else { return };
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let stem = format!("{n:02}-{name}");
-    if let Err(e) = take(&dir, &stem) {
-        say(format!("{stem} FAILED ({e:#}); not a smoke-test failure"));
+    match take(&dir, &stem) {
+        Ok(shown) => {
+            let extra: Vec<u32> = shown.into_iter().filter(|id| !notices.contains(id)).collect();
+            if !extra.is_empty() {
+                say(format!("{stem}: toast or panel windows {extra:?} on screen are not what the shot is about (want only {notices:?})"));
+                crate::smoke_fail("screenshots", format!("{stem} shows toast or panel windows {extra:?} left up by an earlier step"));
+            }
+        }
+        Err(e) => say(format!("{stem} FAILED ({e:#}); not a smoke-test failure")),
     }
 }
 
@@ -163,7 +183,9 @@ pub fn shoot_open_menu_soon(name: &'static str) -> Option<std::thread::JoinHandl
     enabled().then(|| std::thread::spawn(move || shoot_open_menu(name, Duration::from_millis(350), Duration::from_secs(4))))
 }
 
-fn take(dir: &std::path::Path, stem: &str) -> anyhow::Result<()> {
+/// Capture the shot; the window ids of the toasts and panels on screen as it
+/// was taken.
+fn take(dir: &std::path::Path, stem: &str) -> anyhow::Result<Vec<u32>> {
     std::fs::create_dir_all(dir)?;
     let display = bugle_platform::main_display()?;
     let ws = menus_and_toasts();
@@ -197,7 +219,7 @@ fn take(dir: &std::path::Path, stem: &str) -> anyhow::Result<()> {
         notes.push(format!("{menus} menu(s), {} toast(s) of this app", ws.len() - menus));
     }
     say(format!("{stem}: {}", notes.join(", ")));
-    Ok(())
+    Ok(ws.iter().filter(|w| w.layer == STATUS_LEVEL).map(|w| w.id).collect())
 }
 
 /// The smallest rect holding all of `rs`.
