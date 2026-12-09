@@ -12,6 +12,7 @@ mod editor_window;
 mod icon;
 mod level_meter;
 mod login;
+mod login_smoke;
 mod markup_editor;
 mod meter_smoke;
 mod notifications;
@@ -139,6 +140,9 @@ enum AppEvent {
     AudioPrompt(audio_menu::Field, Option<String>),
     /// Open the status menu and sample it (`--smoke-test`).
     MeterProbe(meter_smoke::ProbeRequest),
+    /// Click or re-read *Open at Login* and report what it shows
+    /// (`--smoke-test`).
+    LoginItem(login_smoke::Request),
     Quit,
 }
 
@@ -1239,6 +1243,7 @@ fn main() -> Result<()> {
                     app.update_recording_ui();
                     meter_smoke::open_probe(&app.tray, &app.items.menu, req)
                 }
+                AppEvent::LoginItem(req) => login_smoke::answer(app.items.login.as_mut(), req),
                 AppEvent::Quit => app.quit(control_flow),
             },
             Event::LoopDestroyed => {
@@ -1307,6 +1312,9 @@ fn smoke_test(engine: Arc<Engine>, proxy: Proxy) -> Instant {
         }
         if let Err(e) = reap_smoke::smoke(&engine, &proxy) {
             smoke_fail("reap notices", e);
+        }
+        if let Err(e) = login_smoke::smoke(&proxy) {
+            smoke_fail("open at login", e);
         }
         std::thread::sleep(Duration::from_millis(1500));
         proxy.send(AppEvent::Quit);

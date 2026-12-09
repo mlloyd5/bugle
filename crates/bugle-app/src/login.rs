@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use tray_icon::menu::CheckMenuItem;
 
 pub const MENU_ID: &str = "login_item";
+/// The item's title, and its title while the user still has to approve it.
+pub const TITLE: &str = "Open at Login";
+pub const TITLE_NEEDS_APPROVAL: &str = "Open at Login (needs approval)";
 const APPROVAL_HINT: &str = "Allow Bugle in System Settings → General → Login Items";
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
@@ -26,7 +29,7 @@ impl LoginMenu {
         if !login_item::in_app_bundle() {
             return None;
         }
-        let item = CheckMenuItem::with_id(MENU_ID, "Open at Login", true, false, None);
+        let item = CheckMenuItem::with_id(MENU_ID, TITLE, true, false, None);
         let mut menu = Self { item, last_refresh: Instant::now() };
         let status = menu.sync();
         tracing::debug!("open at login: {status:?}");
@@ -68,15 +71,21 @@ impl LoginMenu {
         }
     }
 
-    fn sync(&mut self) -> LoginItemStatus {
+    /// Reads the status now and sets the check mark and title from it.
+    pub fn sync(&mut self) -> LoginItemStatus {
         self.last_refresh = Instant::now();
         let status = login_item::status();
         self.item.set_checked(status.is_enabled());
-        self.item.set_text(if status == LoginItemStatus::RequiresApproval {
-            "Open at Login (needs approval)"
-        } else {
-            "Open at Login"
-        });
+        self.item.set_text(title(status));
         status
+    }
+}
+
+/// The item's title for `status`.
+pub fn title(status: LoginItemStatus) -> &'static str {
+    if status == LoginItemStatus::RequiresApproval {
+        TITLE_NEEDS_APPROVAL
+    } else {
+        TITLE
     }
 }
