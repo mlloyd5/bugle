@@ -824,9 +824,10 @@ still a device to record while nothing plays on the host and the host
 microphone is not attached. Readiness is `tart exec <vm> test -e
 "/Volumes/My Shared Files/run/run.sh"` (agent up, user logged in, shares
 mounted). The script copies the bundle off the share, records the
-screen-capture approvals, runs the app, tees the log into the share and
-`ditto`s the run directory back; the host enforces the time limit and a `Vm`
-guard stops and deletes the clone on every exit path. The approvals
+screen-capture approvals, quits apps macOS reopened at login, runs the app,
+tees the log into the share and `ditto`s the run directory back; the host
+enforces the time limit and a `Vm` guard stops and deletes the clone on every
+exit path. The approvals
 (`approve_capture_lines`, in the run script and in `--prepare`): a process
 `tart exec` starts has the guest agent as its responsible process, so
 `replayd` attributes Bugle's captures to `tart-guest-agent` and, with no
@@ -840,8 +841,15 @@ ignores one it cannot parse), and restarts `replayd` with `launchctl
 kickstart -k` (it keeps the approvals in memory and writes them back, and a
 SIGTERM waits for its open transactions). It runs only on guests from macOS
 26, the format checked; failures print `warning:` lines and never stop the
-run. The run script tees the step's output to `approve.log` in the share, and
-the host repeats its warnings.
+run. Next, in the run script only (`quit_restored_apps_lines`), it ends the
+apps in `RESTORED_APPS` (Terminal) that macOS reopened at login, because the
+base image was shut down with a Terminal window open and every login of the
+golden image reopens it (quitting it before a clean shutdown does not stop
+that): it waits up to 30 s for Finder (loginwindow reopens apps before it),
+sends each running one SIGTERM (no AppleScript `quit`: the guest agent has no
+Automation grant, and its prompt would be in the pictures) and warns if one is
+still running 3 s later. The run script tees both steps' output to
+`approve.log` in the share, and the host repeats their warnings.
 
 Signals (`interrupt.rs`): commands that own a VM or run the host smoke test
 install SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers that only record the
