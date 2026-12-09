@@ -1253,6 +1253,9 @@ fn main() -> Result<()> {
                 if let Some(d) = &smoke_dir {
                     let _ = std::fs::remove_dir_all(d);
                 }
+                if smoke_started.is_some() {
+                    login_smoke::on_exit();
+                }
                 if SMOKE_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
                     eprintln!("smoke test: FAILED");
                     std::process::exit(1);
@@ -1313,6 +1316,8 @@ fn smoke_test(engine: Arc<Engine>, proxy: Proxy) -> Instant {
         if let Err(e) = reap_smoke::smoke(&engine, &proxy) {
             smoke_fail("reap notices", e);
         }
+        // Must stay last: registering makes macOS show a notification of
+        // its own (still up seconds later), which the app cannot wait for.
         if let Err(e) = login_smoke::smoke(&proxy) {
             smoke_fail("open at login", e);
         }
