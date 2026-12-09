@@ -1091,7 +1091,9 @@ fn smoke_wait_error(e: anyhow::Error, limit: Duration) -> anyhow::Error {
 /// SIGKILL), and the directory is removed on the way out either way.
 /// The app's own opt-ins pass through from the environment on purpose:
 /// `BUGLE_SMOKE_CLIPBOARD=1` pastes through the real clipboard,
-/// `BUGLE_SMOKE_MICROPHONE=1` records the microphone, `BUGLE_SMOKE_SAVE`
+/// `BUGLE_SMOKE_MICROPHONE=1` records the microphone,
+/// `BUGLE_SMOKE_LOGIN_ITEM=1` registers Bugle as a login item of the user's
+/// account and unregisters it again (never set here), `BUGLE_SMOKE_SAVE`
 /// saves and exports (into the throwaway `save_dir`), `BUGLE_SMOKE_KEEP`
 /// keeps the files, `BUGLE_SMOKE_SCREENSHOTS` names a folder for pictures.
 fn smoke(app: &Path, limit: Duration) -> Result<()> {

@@ -354,7 +354,9 @@ fn missing_grant(log: &str) -> Option<&str> {
 /// of the menu-bar UI in [`SCREENSHOTS`]) back.
 ///
 /// The guest's clipboard is its own (`--no-clipboard`), so the ⌘V step runs,
-/// and saving is on, since nothing it writes leaves the VM.
+/// saving is on, since nothing it writes leaves the VM, and so is the *Open
+/// at Login* step, since the login item it registers (and removes) is the
+/// throwaway guest's.
 fn guest_run_script(shared_name: &str) -> String {
     let run = format!("{GUEST_DIR}/run");
     let app = format!("{GUEST_DIR}/{APP_NAME}.app");
@@ -373,7 +375,7 @@ cd {run} || exit 93
 {approve}
 }} 2>&1 | tee {approve_log}
 env -u BUGLE_CONFIG TMPDIR={tmp} BUGLE_SMOKE_SCREENSHOTS={screenshots} \
-  BUGLE_SMOKE_KEEP=1 BUGLE_SMOKE_CLIPBOARD=1 BUGLE_SMOKE_SAVE=1 \
+  BUGLE_SMOKE_KEEP=1 BUGLE_SMOKE_CLIPBOARD=1 BUGLE_SMOKE_LOGIN_ITEM=1 BUGLE_SMOKE_SAVE=1 \
   {exe} --smoke-test --config {config} 2>&1 | tee {log}
 status=${{PIPESTATUS[0]}}
 ditto {run} {artifacts} || echo "copying the artefacts back failed" >&2
@@ -1802,6 +1804,7 @@ mod tests {
             assert!(ok, "bash -n rejected:\n{script}");
         }
         assert!(guest_run_script("Bugle.app").contains("BUGLE_SMOKE_SAVE=1 \\\n  '/Users/admin"));
+        assert!(guest_run_script("Bugle.app").contains(" BUGLE_SMOKE_LOGIN_ITEM=1 "));
         assert!(guest_run_script("Bugle.app").contains("BUGLE_SMOKE_SCREENSHOTS='/Users/admin/bugle-smoke/run/screenshots' "));
     }
 
