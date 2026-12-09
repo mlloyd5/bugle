@@ -292,6 +292,9 @@ impl VmSmoke {
                 self.image
             );
         }
+        if let Some(problem) = login_item_unexercised(&log) {
+            bail!("smoke test passed in the VM but {problem}; log and artefacts in {}", share.display());
+        }
         outln!(
             "smoke test passed in the VM in {:.1}s; artefacts in {}",
             t0.elapsed().as_secs_f32(),
@@ -342,6 +345,19 @@ fn run_dir(ws: &Workspace, name: &str) -> PathBuf {
 /// recording step is otherwise only skipped, which passes).
 fn missing_grant(log: &str) -> Option<&str> {
     log.lines().map(str::trim).find(|l| l.contains("Screen Recording access is not granted"))
+}
+
+/// Why the log shows the *Open at Login* step did not register in the VM
+/// (the guest script opts in, so a skip there means the opt-in, the VM
+/// check or the bundle check broke); `None` when it did.
+fn login_item_unexercised(log: &str) -> Option<String> {
+    if let Some(l) = log.lines().map(str::trim).find(|l| l.contains("open at login: skipped")) {
+        return Some(format!("the Open at Login step was skipped: {l:?}"));
+    }
+    if !log.contains("open at login: registered:") {
+        return Some("the Open at Login step did not report registering".into());
+    }
+    None
 }
 
 /// The shell script run in the guest: copy the bundle `shared_name` out of
@@ -1825,6 +1841,15 @@ mod tests {
         let f = failed_screenshots(log);
         assert_eq!(f.len(), 2, "{f:?}");
         assert!(f[0].contains("02-b") && f[1].contains("c:"), "{f:?}");
+    }
+
+    #[test]
+    fn an_unexercised_login_item_step_is_found() {
+        let ran = "smoke test: open at login: registered: status Enabled after 0.0s\n";
+        assert_eq!(login_item_unexercised(ran), None);
+        let skipped = "smoke test: open at login: skipped (not running from an app bundle)\n";
+        assert!(login_item_unexercised(skipped).unwrap().contains("not running from an app bundle"));
+        assert!(login_item_unexercised("smoke test: saving: ok\n").unwrap().contains("did not report"));
     }
 
     #[test]
