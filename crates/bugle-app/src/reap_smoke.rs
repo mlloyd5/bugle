@@ -130,7 +130,7 @@ fn want_stopped_early(quick_access: bool, failure: &str, file: &str) -> Want {
     if let Some(c) = why.get_mut(..1) {
         c.make_ascii_uppercase();
     }
-    Want { panel: quick_access, error: false, title: STOPPED_EARLY_TITLE.into(), subtitle: format!("{why}. Saved {file}") }
+    Want { panel: quick_access, error: false, title: STOPPED_EARLY_TITLE.into(), subtitle: format!("{why}.\nSaved {file}") }
 }
 
 /// The error toast for a reap that failed with `error`.
