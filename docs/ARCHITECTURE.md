@@ -662,17 +662,27 @@ re-read on the periodic tick (every 5 s) and set only for an enabled item; a
 pending approval is shown in the title, and clicking it then opens System
 Settings → Login Items. The smoke test's last step (`login_smoke.rs`) registers and
 unregisters it, only with `BUGLE_SMOKE_LOGIN_ITEM=1` (set by the `smoke-vm`
-guest script, never by a host run), from a bundle, and when the app is not
-already registered. It asks the main thread (an `AppEvent::LoginItem`) to run
-`LoginMenu::toggle`, as a click does, and reads back the status, the item's
-check mark and title; a status still `RequiresApproval` is re-read for up to
+guest script), only in a virtual machine (`login_item::virtual_machine`,
+`sysctl kern.hv_vmm_present`; never on a physical Mac, even with the variable
+set), from a bundle, and when macOS reports the bundle `NotRegistered` or
+`NotFound` (`login_smoke::gate`, unit-tested). It asks the main thread (an
+`AppEvent::LoginItem`) to run `LoginMenu::toggle`, as a click does but without
+the menu event (no toast, no flip of the mark by the menu), after re-reading
+that the status still says not registered, and reads back the status and the
+item's check mark and title from one read; a status still `RequiresApproval` is re-read for up to
 3 s, and either `Enabled` or `RequiresApproval` passes (the log says which).
 It then opens the status menu with the probe, whose sample also lists each
 item's check mark, and checks the entry there. Unregistering is a second
 toggle when enabled, else `login_item::set_enabled(false)` (a click on an
 item awaiting approval only opens System Settings), followed by the same
-checks for not registered; whatever happens, the step unregisters before it
-returns. In the macOS 26 guest an ad-hoc signed bundle goes from `NotFound`
+checks for `NotRegistered` or `NotFound`. After a failed check or a panic the
+step unregisters before it returns, or reports that it could not. A request
+the step stopped waiting for (10 s) is marked cancelled and dropped by the
+main thread; and while the step may have registered, the event loop's
+`LoopDestroyed` unregisters (`login_smoke::on_exit`), which covers a quit
+during the step. A process killed outright leaves the item registered.
+`smoke-vm` fails a run whose log shows the step skipped or not
+registering. In the macOS 26 guest an ad-hoc signed bundle goes from `NotFound`
 to `Enabled` on the first toggle and back to `NotRegistered`. The *Audio Levels* submenu (`audio_menu.rs`) offers
 level presets for the microphone and system audio, a ducking toggle and
 ducking-amount presets in dB, each list ending in *Custom…*, which asks for a

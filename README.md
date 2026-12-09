@@ -50,7 +50,7 @@ Verified on macOS 26.5 (arm64), Rust 1.99:
 | `Bugle.app` bundle | `cargo xtask bundle` (hardened runtime, ad-hoc or Developer ID) | ✅ ad-hoc; Developer ID signing and notarization not yet exercised |
 | Disk image, universal binary | `cargo xtask dmg` (`hdiutil`, `/Applications` link), `--universal` (`lipo`) | ✅ DMG; universal needs both Rust targets installed |
 | System notifications | `UNUserNotificationCenter` from Bugle.app, alongside the toast (`[general] system_notifications`), with the capture's thumbnail attached | built; reading the authorization verified from the bundle, posting and the attached thumbnail unverified |
-| Open at Login | `SMAppService.mainAppService` | ✅ registering and unregistering through the menu item's own code in the VM smoke run (ad-hoc signed bundle in a macOS 26 guest: enabled at once, no approval asked), with the check mark read from the open menu; never run by a host smoke test; launching at a real login not exercised |
+| Open at Login | `SMAppService.mainAppService` | ✅ registering and unregistering through the menu item's own code in the VM smoke run (ad-hoc signed bundle in a macOS 26 guest: enabled at once, no approval asked), with the check mark read from the open menu; the step runs only in a virtual machine, never on a physical Mac; the approval path and launching at a real login not exercised |
 
 ## Build
 
@@ -133,12 +133,17 @@ when the run fails, times out or is stopped with Ctrl-C (kept with
 `BUGLE_SMOKE_CLIPBOARD=1` pastes through the real clipboard,
 `BUGLE_SMOKE_MICROPHONE=1` records the microphone, `BUGLE_SMOKE_SAVE=1` saves
 and exports (into the throwaway folder), `BUGLE_SMOKE_SCREENSHOTS=<folder>`
-saves pictures of the menu-bar UI and `BUGLE_SMOKE_LOGIN_ITEM=1` registers
-Bugle as a login item of your account and unregisters it again (the *Open at
-Login* step; without it the step is skipped, so a host run leaves your login
-items alone, and it is skipped too when Bugle is already registered). From the release bundle the run took about
+saves pictures of the menu-bar UI. `BUGLE_SMOKE_LOGIN_ITEM=1` turns on the
+*Open at Login* step, which registers the bundle under test as a login item of
+the account and unregisters it again; it runs only in a virtual machine
+(`kern.hv_vmm_present` 1), so on a Mac it is skipped even with the variable
+set, and it is skipped too when macOS reports this bundle as registered. In
+the VM, registering makes macOS show its own *Login Item Added*
+notification, a registration that waits for approval opens System Settings,
+and the status ends `NotRegistered` (it starts as `NotFound`). From the release bundle the run took about
 40 s on a Mac before the reap-notice step was added (which adds about 10 s
-in the VM, where the whole run now takes about 75 s); after 180 s the app and
+in the VM, where the whole run now takes about 80 s with the *Open at Login*
+step); after 180 s the app and
 anything it started are stopped and the run fails with a "timed out" error
 (`BUGLE_SMOKE_TIMEOUT=<seconds>` changes the limit, and a bad value fails
 before anything is built). The time-out, Ctrl-C and clean-up paths are
@@ -298,13 +303,18 @@ read-only and a run directory read-write. Through the Tart guest agent
 runs `--smoke-test` with the same throwaway config as `verify --smoke-test`,
 plus `BUGLE_SMOKE_KEEP`, `BUGLE_SMOKE_CLIPBOARD=1`, `BUGLE_SMOKE_LOGIN_ITEM=1`
 and `BUGLE_SMOKE_SAVE` (nothing leaves the VM, so the clipboard, *Open at
-Login* and export steps run too). The *Open at Login* step, last, clicks the
-item through its own code to register the guest's Bugle.app with
+Login* and export steps run too). The *Open at Login* step, last, calls the
+menu item's own toggle (`LoginMenu::toggle`, directly on the main thread: not
+a click, so the app's toast for a pending approval and the menu's own flip of
+the mark are not part of it) to register the guest's Bugle.app with
 `SMAppService`, checks that macOS reports it enabled (or waiting for approval,
 which also passes and is logged as such) and that the item's check mark and
-title follow, then clicks it again to unregister and checks it is back to not
-registered; it unregisters on every exit path. On the macOS 26 guest the
-ad-hoc signed bundle is enabled at once. The output
+title follow, then calls it again to unregister and checks it is back to not
+registered. After a failed check or a panic it unregisters, or reports that
+it could not; if the app quits during the step it unregisters on the way out;
+a process killed outright leaves the item in the guest, which is deleted
+anyway. On the macOS 26 guest the ad-hoc signed bundle is enabled at once.
+The run fails if the step was skipped or did not report registering. The output
 streams to your terminal and to `share/smoke.log`; the guest's run directory
 (captures, history, kept temp files) comes back as `share/artifacts`.
 
@@ -383,7 +393,7 @@ ready within `BUGLE_SMOKE_VM_BOOT_TIMEOUT` (300 s), or if the recording step
 was skipped for lack of Screen Recording access. Nothing is downloaded on its
 own: a missing `tart` or image is an error naming the command to run. With the
 build cached, a run takes about 100–120 s on an M-series Mac: the VM is ready
-after 25–45 s and the smoke test takes about 75 s.
+after 25–45 s and the smoke test takes about 80 s.
 
 ## Permissions
 
