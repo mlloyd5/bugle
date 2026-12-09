@@ -97,7 +97,7 @@ cargo xtask dmg                    # also dist/Bugle-<version>.dmg (= bundle --d
 cargo xtask bundle --universal     # arm64 + x86_64 in one bundle
 cargo xtask bundle --smoke-vm      # then smoke-test that bundle in a throwaway macOS VM (see Testing in a VM)
 cargo xtask verify --smoke-vm      # re-check a bundle, then smoke-test it in a VM
-cargo xtask verify --smoke-test    # the same smoke test on this Mac (takes over the screen; ~40 s when last timed, before the reap-notice step)
+cargo xtask verify --smoke-test    # the same smoke test on this Mac (takes over the screen; timing under Testing in a VM)
 cargo xtask smoke-vm               # build and smoke-test in a VM (see Testing in a VM)
 ```
 
@@ -313,8 +313,8 @@ the one saying *Recording stopped early* for a recording whose capture
 failed, and the error toast *Recording failed: no frames were captured*. Each is the
 whole guest display, `-bar` (the rightmost 400 points of the menu bar, the
 same strip of the display in every shot, so the timer's width can be compared)
-and, while a menu, toast or quick-access panel of the app is
-up, `-crop` around it and the status item. The status item's position is printed with each shot.
+and, while a menu, toast or toast-sized quick-access panel of the app is
+up, `-crop` around it and the status item (where last found). The status item's position is printed with each shot.
 They are taken in the app with ScreenCaptureKit while the menu stays open; the
 toasts and quick-access panels, which keep themselves out of screen captures,
 are let in while shots are on.
