@@ -660,7 +660,20 @@ When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a
 pending approval is shown in the title, and clicking it then opens System
-Settings → Login Items. The *Audio Levels* submenu (`audio_menu.rs`) offers
+Settings → Login Items. The smoke test's last step (`login_smoke.rs`) registers and
+unregisters it, only with `BUGLE_SMOKE_LOGIN_ITEM=1` (set by the `smoke-vm`
+guest script, never by a host run), from a bundle, and when the app is not
+already registered. It asks the main thread (an `AppEvent::LoginItem`) to run
+`LoginMenu::toggle`, as a click does, and reads back the status, the item's
+check mark and title; a status still `RequiresApproval` is re-read for up to
+3 s, and either `Enabled` or `RequiresApproval` passes (the log says which).
+It then opens the status menu with the probe, whose sample also lists each
+item's check mark, and checks the entry there. Unregistering is a second
+toggle when enabled, else `login_item::set_enabled(false)` (a click on an
+item awaiting approval only opens System Settings), followed by the same
+checks for not registered; whatever happens, the step unregisters before it
+returns. In the macOS 26 guest an ad-hoc signed bundle goes from `NotFound`
+to `Enabled` on the first toggle and back to `NotRegistered`. The *Audio Levels* submenu (`audio_menu.rs`) offers
 level presets for the microphone and system audio, a ducking toggle and
 ducking-amount presets in dB, each list ending in *Custom…*, which asks for a
 free-form value in a prompt (`bugle_platform::prompt_text`, a small panel
