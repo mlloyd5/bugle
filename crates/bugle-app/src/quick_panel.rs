@@ -166,6 +166,13 @@ impl App {
             QuickEvent::Count(tx) => {
                 let _ = tx.send((self.quick.count(), bugle_platform::panel_count()));
             }
+            QuickEvent::CloseAll(tx) => {
+                let generations = self.quick.generations();
+                for &generation in &generations {
+                    self.on_quick(QuickEvent::Choice { generation, choice: bugle_platform::PanelChoice::Close });
+                }
+                let _ = tx.send(generations.len());
+            }
         }
     }
 
@@ -260,5 +267,43 @@ pub(crate) fn smoke(proxy: &Proxy) {
     }
     if let Err(e) = std::fs::remove_file(&path) {
         eprintln!("smoke test: could not remove {} ({e})", path.display());
+    }
+}
+
+/// `--smoke-test`, at the end of a step that may have saved or exported a
+/// file (`want` is how many panels it showed): close the quick-access
+/// panels it left up, as their close buttons would, then wait for them and
+/// any toast of this app to leave the screen, so the steps after it (and
+/// their screenshots, [`crate::smoke_shots`]) start from a clear screen. A
+/// panel comes a moment after its file is written: the first `want` are
+/// waited for (at most 3 s). Anything still on screen after 7 s fails the
+/// run. Outside the smoke test panels keep their own timeout.
+pub(crate) fn smoke_clear(proxy: &Proxy, step: &str, want: usize) {
+    let count = || {
+        let (tx, rx) = mpsc::channel();
+        proxy.send(AppEvent::QuickAccess(QuickEvent::Count(tx)));
+        rx.recv_timeout(Duration::from_secs(2)).ok().map(|(state, _)| state)
+    };
+    let t = Instant::now();
+    while count().is_some_and(|n| n < want) && t.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (tx, rx) = mpsc::channel();
+    proxy.send(AppEvent::QuickAccess(QuickEvent::CloseAll(tx)));
+    let closed = rx.recv_timeout(Duration::from_secs(2)).ok();
+    let t = Instant::now();
+    let mut left = crate::smoke_shots::toast_ids();
+    while !left.is_empty() && t.elapsed() < Duration::from_secs(7) {
+        std::thread::sleep(Duration::from_millis(100));
+        left = crate::smoke_shots::toast_ids();
+    }
+    let mut left: Vec<u32> = left.into_iter().collect();
+    left.sort_unstable();
+    eprintln!(
+        "smoke test: {step}: closed {closed:?} quick-access panel(s) (want Some({want})); panels and toasts of this app on screen after {:.1}s: {left:?} (want [])",
+        t.elapsed().as_secs_f64()
+    );
+    if !left.is_empty() {
+        crate::smoke_fail(step, format!("panel or toast windows {left:?} still on screen at the end of the step"));
     }
 }

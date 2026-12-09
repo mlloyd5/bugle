@@ -482,6 +482,8 @@ pub(crate) fn smoke(proxy: &Proxy) {
             eprintln!("smoke test: could not remove {} ({e})", p.display());
         }
     }
+    // The export's quick-access panel goes with the step.
+    crate::quick_panel::smoke_clear(proxy, "video editor", usize::from(std::env::var_os("BUGLE_SMOKE_SAVE").is_some()));
 }
 
 /// The smoke test's recording and its event track: 320x200 pt recorded at

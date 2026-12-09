@@ -608,6 +608,8 @@ pub(crate) fn smoke(proxy: &Proxy) {
             _ => {}
         }
     }
+    // The saved copy's quick-access panel goes with the step.
+    crate::quick_panel::smoke_clear(proxy, "editor", usize::from(std::env::var_os("BUGLE_SMOKE_SAVE").is_some()));
 }
 
 #[cfg(test)]
