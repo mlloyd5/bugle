@@ -1,5 +1,6 @@
 //! Quick-access panels (`shim/panel.m`): floating, non-activating panels with
-//! a thumbnail, two lines of text, a row of buttons and a close button.
+//! a thumbnail, a title, a subtitle on one or two lines, a row of buttons and
+//! a close button.
 //!
 //! A panel is dumb on purpose: it reports clicks and closes. Which buttons
 //! it shows, what they do and when it times out belong to the caller.
@@ -39,6 +40,8 @@ extern "C" {
     fn bugle_panel_hovered() -> i32;
     fn bugle_reveal_path(path: *const c_char);
     fn bugle_open_with(path: *const c_char, bundle_id: *const c_char, err: *mut c_char, err_len: usize) -> i32;
+    fn bugle_panel_subtitle_lines(subtitle: *const c_char, width: f64) -> *mut c_char;
+    fn bugle_panel_subtitle_width(text: *const c_char) -> f64;
 }
 
 /// What the user clicked on the panel. The panel has already closed itself.
@@ -82,6 +85,14 @@ type Handler = Box<dyn FnMut(PanelChoice)>;
 /// joins it off screen and comes back with [`panel_show_all`]. `on_choice` runs
 /// on the main thread for at most one click; it is dropped when the panel
 /// closes for any reason.
+///
+/// `subtitle` takes one line, or two when it does not fit (see
+/// [`subtitle_lines`]); the panel's tooltip has all of it. A line break in
+/// it separates a message from a detail: the message is never cut in the
+/// middle (only at its end, when two lines are not enough), and the detail
+/// follows it while there is room, cut in the middle or left out first.
+/// Without one, the second line is cut in the middle, so a file name keeps
+/// its extension.
 pub fn panel_show(
     id: u64,
     png: Option<&[u8]>,
@@ -215,9 +226,119 @@ pub fn open_with(path: &Path, bundle_id: Option<&str>) -> Result<Opened> {
     }
 }
 
+/// The lines a panel draws `subtitle` on when they may be `width` points
+/// wide, as [`panel_show`] lays them out. Text measuring only (no window,
+/// any thread); for tests.
+#[doc(hidden)]
+pub fn subtitle_lines(subtitle: &str, width: f64) -> Vec<String> {
+    let Ok(s) = CString::new(subtitle) else { return Vec::new() };
+    let p = unsafe { bugle_panel_subtitle_lines(s.as_ptr(), width) };
+    if p.is_null() {
+        return Vec::new();
+    }
+    let out = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().split('\n').map(str::to_string).collect();
+    unsafe { crate::ffi::bugle_free(p as *mut c_void) };
+    out
+}
+
+/// The width in points of `text` in the panel's subtitle font; for tests.
+#[doc(hidden)]
+pub fn subtitle_width(text: &str) -> f64 {
+    CString::new(text).map(|s| unsafe { bugle_panel_subtitle_width(s.as_ptr()) }).unwrap_or(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `lines` each fit `w`.
+    fn all_fit(lines: &[String], w: f64) {
+        for l in lines {
+            assert!(subtitle_width(l) <= w, "{l:?} is wider than {w} ({lines:?})");
+        }
+    }
+
+    #[test]
+    fn a_subtitle_that_fits_is_one_line() {
+        assert_eq!(subtitle_lines("Bugle shot.png", 198.0), ["Bugle shot.png"]);
+        assert_eq!(subtitle_lines("   Bugle shot.png  ", 198.0), ["Bugle shot.png"]);
+        assert_eq!(subtitle_lines("", 198.0), [""]);
+        assert_eq!(subtitle_lines("\n", 198.0), [""]);
+    }
+
+    #[test]
+    fn a_plain_subtitle_wraps_and_cuts_its_second_line_in_the_middle() {
+        let s = "aaa bbb ccc ddd eee";
+        // The first character that does not fit is the space after a word,
+        // or the first letter of the next one: the word stays on line 1.
+        assert_eq!(subtitle_lines(s, subtitle_width("aaa bbb ccc")), ["aaa bbb ccc", "ddd eee"]);
+        assert_eq!(subtitle_lines(s, subtitle_width("aaa bbb ccc ")), ["aaa bbb ccc", "ddd eee"]);
+
+        let name = "Bugle Recording 2026-12-09 at 23.09.44 of the whole display with sound.mp4";
+        let w = (subtitle_width(name) / 3.0).ceil();
+        let l = subtitle_lines(name, w);
+        assert_eq!(l.len(), 2, "{l:?}");
+        all_fit(&l, w);
+        assert!(name.starts_with(&l[0]), "{l:?}");
+        assert!(l[1].contains('…') && l[1].ends_with(".mp4"), "{l:?}");
+
+        // A break that would leave line 1 nearly empty is not taken.
+        let url = "https://abcdefghijklmnopqrstuvwxyz0123456789.example.com/bucket/x.png";
+        let w = 198.0;
+        let l = subtitle_lines(url, w);
+        all_fit(&l, w);
+        assert!(subtitle_width(&l[0]) >= 0.6 * w, "{l:?}");
+        assert!(l[1].ends_with("x.png"), "{l:?}");
+    }
+
+    #[test]
+    fn a_message_and_its_detail() {
+        // Both on one line.
+        assert_eq!(subtitle_lines("Gone.\nSaved a.mp4", 198.0), ["Gone. Saved a.mp4"]);
+
+        // The message on line 1, the detail on line 2.
+        let msg = "The display was disconnected.";
+        let w = subtitle_width(msg) + 2.0;
+        assert_eq!(subtitle_lines(&format!("{msg}\nSaved clip.mp4"), w), [msg, "Saved clip.mp4"]);
+
+        // The message wraps, and the detail shares line 2 with its end,
+        // whole or cut in the middle.
+        let msg = "aaaa bbbb cccc dddd eeee ffff gggg";
+        let w = subtitle_width("aaaa bbbb cccc dddd eeee ffff") + 1.0;
+        assert_eq!(subtitle_lines(&format!("{msg}\nSaved x.mp4"), w), ["aaaa bbbb cccc dddd eeee ffff", "gggg Saved x.mp4"]);
+        let l = subtitle_lines(&format!("{msg}\nSaved a-very-long-name-for-a-recording-of-the-display.mp4"), w);
+        all_fit(&l, w);
+        assert_eq!(l[0], "aaaa bbbb cccc dddd eeee ffff");
+        assert!(l[1].starts_with("gggg Saved a") && l[1].contains('…') && l[1].ends_with(".mp4"), "{l:?}");
+
+        // A word that ends right at the limit stays on line 1.
+        let msg = "The capture stream stopped: Screen recording permission was revoked.";
+        let w = subtitle_width("The capture stream stopped: Screen");
+        let l = subtitle_lines(&format!("{msg}\nSaved Bugle 2026-12-09 at 23.09.44.mp4"), w);
+        assert_eq!(l[0], "The capture stream stopped: Screen", "{l:?}");
+        assert!(l[1].starts_with("recording permission was revoked."), "{l:?}");
+        all_fit(&l, w);
+    }
+
+    #[test]
+    fn a_message_too_long_for_two_lines_is_cut_at_its_end_and_drops_the_detail() {
+        let msg = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo pppp";
+        let w = subtitle_width("aaaa bbbb cccc dddd eeee ffff") + 1.0;
+        let l = subtitle_lines(&format!("{msg}\nSaved x.mp4"), w);
+        all_fit(&l, w);
+        assert_eq!(l[0], "aaaa bbbb cccc dddd eeee ffff");
+        assert!(l[1].starts_with("gggg hhhh") && l[1].ends_with('…') && !l[1].contains("Saved"), "{l:?}");
+    }
+
+    #[test]
+    fn a_very_long_subtitle_is_laid_out_quickly() {
+        let long = "x".repeat(4000) + ".png";
+        let t = std::time::Instant::now();
+        let l = subtitle_lines(&long, 198.0);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        all_fit(&l, 198.0);
+        assert!(l[1].ends_with(".png"), "{l:?}");
+    }
 
     #[test]
     fn choice_codes() {
