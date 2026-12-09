@@ -18,8 +18,10 @@
 //! screenshot` line and does not fail the run: the pictures are for review,
 //! the checks are elsewhere. One thing is checked here: a shot shows only
 //! the notices its step is about ([`shoot`] none, [`shoot_notices`] the ones
-//! named), so a panel or toast an earlier step left up fails the run rather
-//! than sitting unnoticed in a picture about something else.
+//! named), so a toast or panel left up (by an earlier step, or a stray one of
+//! this step) fails the run rather than sitting unnoticed in a picture about
+//! something else. Notices are told by the window numbers the shim noted
+//! when it showed them ([`bugle_platform::notice_window_ids`]).
 
 use bugle_core::{Rect, WindowInfo};
 use image::RgbaImage;
@@ -42,10 +44,8 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 /// The app's `NSStatusItem`, set once on the main thread ([`set_status_item`]).
 static STATUS_ITEM: AtomicUsize = AtomicUsize::new(0);
 
-/// The window level of an open menu (`NSPopUpMenuWindowLevel`) and of the
-/// status bar (`NSStatusWindowLevel`), at which this app shows its toasts.
+/// The window level of an open menu (`NSPopUpMenuWindowLevel`).
 const MENU_LEVEL: i32 = 101;
-const STATUS_LEVEL: i32 = 25;
 /// Points kept around the status item, menu and toast in the crop.
 const MARGIN: f64 = 24.0;
 /// How much of the menu bar, from the display's right edge, the bar strip
@@ -97,35 +97,86 @@ fn status_item_frame(menu_open: bool) -> Option<(Rect, bool)> {
     }
 }
 
-/// This process's on-screen menus and toasts.
-fn menus_and_toasts() -> Vec<WindowInfo> {
-    let pid = std::process::id() as i32;
-    bugle_platform::windows(true)
-        .unwrap_or_default()
-        .into_iter()
+/// A window of this process's on screen: an open menu, or a notice (a
+/// toast or a quick-access panel).
+#[derive(Debug)]
+enum Shown {
+    Menu(WindowInfo),
+    Notice(WindowInfo),
+}
+
+impl Shown {
+    fn window(&self) -> &WindowInfo {
+        match self {
+            Shown::Menu(w) | Shown::Notice(w) => w,
+        }
+    }
+}
+
+/// The menus and notices of process `pid` among `ws` (the on-screen window
+/// list). A notice is told by its window number, which the shim noted when
+/// it showed it (`notices`, [`bugle_platform::notice_window_ids`]), not by
+/// its level or size: other windows of the app share the status level (on
+/// macOS 15 and earlier the status item's own window), and a panel with
+/// many buttons is wider than a toast. A menu is told by its level. Windows
+/// that are fully transparent or empty are not shown.
+fn classify(ws: Vec<WindowInfo>, pid: i32, notices: &[u32]) -> Vec<Shown> {
+    ws.into_iter()
         .filter(|w| w.pid == pid && w.alpha > 0.0 && w.frame.w > 0.0 && w.frame.h > 0.0)
-        .filter(|w| w.layer == MENU_LEVEL || is_toast(w))
+        .filter_map(|w| {
+            if notices.contains(&w.id) {
+                Some(Shown::Notice(w))
+            } else if w.layer == MENU_LEVEL {
+                Some(Shown::Menu(w))
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
-/// A toast: a panel at the status level of a toast's size (this app keeps
-/// other, larger and transparent windows at that level; its status item's
-/// window is not its own in the window list).
-fn is_toast(w: &WindowInfo) -> bool {
-    w.layer == STATUS_LEVEL && w.frame.w <= 400.0 && w.frame.h <= 240.0
+/// This process's on-screen menus and notices.
+fn menus_and_notices() -> Vec<Shown> {
+    let notices = bugle_platform::notice_window_ids();
+    classify(bugle_platform::windows(true).unwrap_or_default(), std::process::id() as i32, &notices)
 }
 
-/// The window ids of this app's toasts on screen. A new toast is a new
-/// window (one shown over another replaces it), so a toast appeared when an
-/// id not seen before is listed.
+/// The window ids of this app's notices (toasts and quick-access panels) on
+/// screen, a fading one included. A new toast is a new window (one shown
+/// over another replaces it), so a toast appeared when an id not seen
+/// before is listed.
 pub fn toast_ids() -> std::collections::HashSet<u32> {
-    menus_and_toasts().iter().filter(|w| w.layer == STATUS_LEVEL).map(|w| w.id).collect()
+    menus_and_notices()
+        .iter()
+        .filter_map(|s| match s {
+            Shown::Notice(w) => Some(w.id),
+            Shown::Menu(_) => None,
+        })
+        .collect()
 }
 
 /// Whether one of this process's menus is open on screen.
 pub fn menu_open() -> bool {
-    menus_and_toasts().iter().any(|w| w.layer == MENU_LEVEL)
+    menus_and_notices().iter().any(|s| matches!(s, Shown::Menu(_)))
 }
+
+/// The notices among `shown` that are not in `about`, each as "window <id>
+/// at <x>,<y> <w>×<h>" (points).
+fn extra_notices(shown: &[Shown], about: &[u32]) -> Vec<String> {
+    shown
+        .iter()
+        .filter_map(|s| match s {
+            Shown::Notice(w) if !about.contains(&w.id) => {
+                let f = w.frame;
+                Some(format!("window {} at {:.0},{:.0} {:.0}×{:.0}", w.id, f.x, f.y, f.w, f.h))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Set once a shot showed a notice it is not about: the run fails once.
+static EXTRA_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Take shot `name` now, of something that is not a notice: no toast or
 /// quick-access panel of this app may be on screen. Returns at once when
@@ -136,18 +187,21 @@ pub fn shoot(name: &str) {
 
 /// Take shot `name` now, of the toasts or quick-access panels with window
 /// ids `notices` ([`toast_ids`]). Any other toast or panel of this app on
-/// screen when the shot is taken was left up by an earlier step: that fails
-/// the run. Returns at once when shots are off.
+/// screen as the shot is taken is printed on a line of its own (`… not what
+/// the shot is about: …`), and the first such shot fails the run. Returns at
+/// once when shots are off.
 pub fn shoot_notices(name: &str, notices: &[u32]) {
     let Some(dir) = folder() else { return };
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let stem = format!("{n:02}-{name}");
     match take(&dir, &stem) {
         Ok(shown) => {
-            let extra: Vec<u32> = shown.into_iter().filter(|id| !notices.contains(id)).collect();
+            let extra = extra_notices(&shown, notices);
             if !extra.is_empty() {
-                say(format!("{stem}: toast or panel windows {extra:?} on screen are not what the shot is about (want only {notices:?})"));
-                crate::smoke_fail("screenshots", format!("{stem} shows toast or panel windows {extra:?} left up by an earlier step"));
+                say(format!("{stem}: on screen and not what the shot is about: {}", extra.join("; ")));
+                if !EXTRA_FAILED.swap(true, Ordering::SeqCst) {
+                    crate::smoke_fail("screenshots", format!("{stem} shows a toast or quick-access panel it is not about"));
+                }
             }
         }
         Err(e) => say(format!("{stem} FAILED ({e:#}); not a smoke-test failure")),
@@ -183,13 +237,12 @@ pub fn shoot_open_menu_soon(name: &'static str) -> Option<std::thread::JoinHandl
     enabled().then(|| std::thread::spawn(move || shoot_open_menu(name, Duration::from_millis(350), Duration::from_secs(4))))
 }
 
-/// Capture the shot; the window ids of the toasts and panels on screen as it
-/// was taken.
-fn take(dir: &std::path::Path, stem: &str) -> anyhow::Result<Vec<u32>> {
+/// Capture the shot; the menus and notices on screen as it was taken.
+fn take(dir: &std::path::Path, stem: &str) -> anyhow::Result<Vec<Shown>> {
     std::fs::create_dir_all(dir)?;
     let display = bugle_platform::main_display()?;
-    let ws = menus_and_toasts();
-    let menu_open = ws.iter().any(|w| w.layer == MENU_LEVEL);
+    let shown = menus_and_notices();
+    let menu_open = shown.iter().any(|s| matches!(s, Shown::Menu(_)));
     let img = bugle_platform::capture_display(Some(display.id), false)?;
     img.save(dir.join(format!("{stem}.png")))?;
     let scale = img.width() as f64 / display.frame.w;
@@ -210,16 +263,16 @@ fn take(dir: &std::path::Path, stem: &str) -> anyhow::Result<Vec<u32>> {
             None
         }
     };
-    if !ws.is_empty() {
-        let frames: Vec<Rect> = ws.iter().map(|w| w.frame).chain(item).collect();
+    if !shown.is_empty() {
+        let frames: Vec<Rect> = shown.iter().map(|s| s.window().frame).chain(item).collect();
         if let Some(r) = union(&frames).and_then(|u| clamp(&grow(&u, MARGIN), &display.frame)) {
             crop(&img, &r, &display.frame, scale).save(dir.join(format!("{stem}-crop.png")))?;
         }
-        let menus = ws.iter().filter(|w| w.layer == MENU_LEVEL).count();
-        notes.push(format!("{menus} menu(s), {} toast(s) of this app", ws.len() - menus));
+        let menus = shown.iter().filter(|s| matches!(s, Shown::Menu(_))).count();
+        notes.push(format!("{menus} menu(s), {} toast(s) of this app", shown.len() - menus));
     }
     say(format!("{stem}: {}", notes.join(", ")));
-    Ok(ws.iter().filter(|w| w.layer == STATUS_LEVEL).map(|w| w.id).collect())
+    Ok(shown)
 }
 
 /// The smallest rect holding all of `rs`.
@@ -278,5 +331,35 @@ mod tests {
         // Never past the image, whatever the rect says.
         let c = crop(&img, &Rect::new(1000.0, 700.0, 500.0, 500.0), &display, 2.0);
         assert_eq!((c.width(), c.height()), (48, 136));
+    }
+
+    fn window(id: u32, pid: i32, layer: i32, frame: Rect, alpha: f64) -> WindowInfo {
+        WindowInfo { id, pid, owner: "Bugle".into(), title: String::new(), frame, layer, on_screen: true, alpha }
+    }
+
+    #[test]
+    fn notices_are_told_by_window_number() {
+        const PID: i32 = 42;
+        let toast = window(10, PID, 25, Rect::new(688.0, 46.0, 320.0, 76.0), 1.0);
+        let panel = window(11, PID, 25, Rect::new(648.0, 588.0, 360.0, 104.0), 1.0);
+        let wide_panel = window(12, PID, 25, Rect::new(488.0, 476.0, 520.0, 104.0), 1.0);
+        let fading = window(13, PID, 25, Rect::new(648.0, 476.0, 360.0, 104.0), 0.4);
+        let faded = window(14, PID, 25, Rect::new(648.0, 364.0, 360.0, 104.0), 0.0);
+        // The status item's window on macOS 15 and earlier: the app's own, at the status level.
+        let status_item = window(20, PID, 25, Rect::new(756.0, 0.0, 38.0, 24.0), 1.0);
+        let overlay = window(21, PID, 25, Rect::new(0.0, 0.0, 1024.0, 768.0), 1.0);
+        let menu = window(22, PID, MENU_LEVEL, Rect::new(746.0, 32.0, 270.0, 530.0), 1.0);
+        let other_app = window(10, PID + 1, 25, Rect::new(688.0, 46.0, 320.0, 76.0), 1.0);
+        let notices = [10, 11, 12, 13, 14, 99];
+        let ws = vec![toast, panel, wide_panel, fading, faded, status_item, overlay, menu, other_app];
+        let shown = classify(ws, PID, &notices);
+        let kinds: Vec<(bool, u32)> = shown.iter().map(|s| (matches!(s, Shown::Notice(_)), s.window().id)).collect();
+        assert_eq!(kinds, [(true, 10), (true, 11), (true, 12), (true, 13), (false, 22)]);
+        // A shot about the toast: the panels, the fading one included, are extra; the menu is not a notice.
+        let extra = extra_notices(&shown, &[10]);
+        assert_eq!(extra, ["window 11 at 648,588 360×104", "window 12 at 488,476 520×104", "window 13 at 648,476 360×104"]);
+        assert_eq!(extra_notices(&shown, &[10, 11, 12, 13]), Vec::<String>::new());
+        // Nothing of this app on screen: nothing extra, whatever the shot is about.
+        assert!(extra_notices(&classify(Vec::new(), PID, &notices), &[]).is_empty());
     }
 }

@@ -1112,6 +1112,32 @@ void bugle_toast_set_capturable(int32_t on) {
     g_toast_capturable = on ? 1 : 0;
 }
 
+// The window numbers of every toast and quick-access panel this process has
+// made, so a caller can tell exactly which on-screen windows are notices
+// (`bugle_notice_windows`). Window numbers are not reused while the process
+// runs, and there is one per notice, so the set only grows, by a few a
+// session. Any thread.
+static NSMutableSet<NSNumber *> *g_notice_windows = nil;
+
+void bugle_notice_window_note(NSInteger window_number) {
+    if (window_number <= 0) return;
+    @synchronized([NSProcessInfo class]) {
+        if (!g_notice_windows) g_notice_windows = [NSMutableSet set];
+        [g_notice_windows addObject:@(window_number)];
+    }
+}
+
+int32_t bugle_notice_windows(uint32_t *out, int32_t cap) {
+    @synchronized([NSProcessInfo class]) {
+        int32_t n = 0;
+        for (NSNumber *w in g_notice_windows) {
+            if (out && n < cap) out[n] = (uint32_t)w.unsignedIntValue;
+            n++;
+        }
+        return n;
+    }
+}
+
 void bugle_toast_show(const uint8_t *png, size_t len, const char *title, const char *subtitle, const char *open_path,
                       double seconds) {
     @autoreleasepool {
@@ -1186,6 +1212,7 @@ void bugle_toast_show(const uint8_t *png, size_t len, const char *title, const c
         panel.contentView = root;
         panel.alphaValue = 1.0;
         [panel orderFrontRegardless];
+        bugle_notice_window_note(panel.windowNumber);
         g_toast = panel;
         g_toast_timer = [NSTimer scheduledTimerWithTimeInterval:(seconds > 0 ? seconds : 2.5)
                                                         repeats:NO
