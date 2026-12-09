@@ -191,8 +191,10 @@ pub enum Reaped {
     Saved,
     /// Its capture stopped early (the stream failed, or the user stopped it
     /// from the system's screen-sharing control): a notice that opens the
-    /// file, which keeps what was captured. The subtitle is the reason and,
-    /// after a line break, `Saved {file name}`.
+    /// file, which keeps what was captured. The subtitle is the reason (for
+    /// a stream that failed, the system's words without the
+    /// `the capture stream stopped: ` the title makes redundant) and, after a
+    /// line break, `Saved {file name}`.
     StoppedEarly { title: String, subtitle: String },
 }
 
@@ -210,10 +212,13 @@ pub fn reaped(m: &bugle_core::MediaItem, ours: bool) -> Reaped {
     match m.failure.as_deref().map(|w| w.trim().trim_end_matches('.').trim_end()).filter(|w| !w.is_empty()) {
         Some(why) => {
             let name = m.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.path.display().to_string());
-            // One line break, between the reason and the file: the panel keeps
-            // the reason whole and cuts the file name if it must.
+            // One line break, between the reason and the file: the panel never
+            // cuts the reason in the middle and leaves out the file name first.
             let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-            Reaped::StoppedEarly { title: STOPPED_EARLY_TITLE.into(), subtitle: format!("{}.\nSaved {name}", capitalised(&why)) }
+            // The title already says the capture stopped: start with the cause.
+            // `MediaItem::failure` (history, the API, the log) keeps it all.
+            let why = why.strip_prefix(bugle_platform::STREAM_STOPPED_PREFIX).unwrap_or(&why);
+            Reaped::StoppedEarly { title: STOPPED_EARLY_TITLE.into(), subtitle: format!("{}.\nSaved {name}", capitalised(why)) }
         }
         None if ours => Reaped::Saved,
         None => Reaped::Quiet,
@@ -520,7 +525,7 @@ mod tests {
         let m = item(Some("the capture stream stopped: The display was disconnected"));
         let want = Reaped::StoppedEarly {
             title: STOPPED_EARLY_TITLE.into(),
-            subtitle: "The capture stream stopped: The display was disconnected.\nSaved clip.mp4".into(),
+            subtitle: "The display was disconnected.\nSaved clip.mp4".into(),
         };
         assert_eq!(reaped(&m, false), want);
         assert_eq!(reaped(&m, true), want);
@@ -537,11 +542,20 @@ mod tests {
         else {
             panic!("not stopped early")
         };
-        assert_eq!(subtitle, "The capture stream stopped: The operation couldn\u{2019}t be completed.\nSaved clip.mp4");
+        assert_eq!(subtitle, "The operation couldn\u{2019}t be completed.\nSaved clip.mp4");
         let Reaped::StoppedEarly { subtitle, .. } = reaped(&item(Some("the capture stream stopped: Gone (code 3)...")), true) else {
             panic!("not stopped early")
         };
-        assert_eq!(subtitle, "The capture stream stopped: Gone (code 3).\nSaved clip.mp4");
+        assert_eq!(subtitle, "Gone (code 3).\nSaved clip.mp4");
+    }
+
+    #[test]
+    fn stopped_early_subtitle_leaves_out_the_stream_lead_in() {
+        // As the stream recorder words it (`bugle-platform` checks the shim
+        // writes this prefix).
+        let failure = format!("{}The display was disconnected", bugle_platform::STREAM_STOPPED_PREFIX);
+        let Reaped::StoppedEarly { subtitle, .. } = reaped(&item(Some(&failure)), true) else { panic!("not stopped early") };
+        assert_eq!(subtitle, "The display was disconnected.\nSaved clip.mp4");
     }
 
     #[test]
@@ -549,7 +563,7 @@ mod tests {
         let Reaped::StoppedEarly { subtitle, .. } = reaped(&item(Some("the capture stream stopped:\n  Gone\t(code 3)")), true) else {
             panic!("not stopped early")
         };
-        assert_eq!(subtitle, "The capture stream stopped: Gone (code 3).\nSaved clip.mp4");
+        assert_eq!(subtitle, "Gone (code 3).\nSaved clip.mp4");
     }
 
     #[test]

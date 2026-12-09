@@ -76,7 +76,7 @@ A C ABI over an Objective-C shim (`shim/shim.m`, compiled by `build.rs` with the
 | `toast_show` | non-activating `NSPanel` with `NSVisualEffectView`, thumbnail + two lines, fades out |
 | `editor_open` (`shim/editor.m`) | markup editor windows, several at once, each named by the `EditorId` `editor_open` returns: toolbar with pull-down menus, canvas in an `NSScrollView` (fit, zoom stops, pinch, ⌘+/⌘−/⌘1/⌘0), multi-line label text field, unsaved-changes sheet; reports input in edited-image pixels through a callback and draws the image (told where the edited image's origin lies in it), overlay primitives and menus it is handed |
 | `video_editor_open` (`shim/video_editor.m`) | video editor window: `NSImageView` preview, a timeline view (audio waveform, kept range, in/out handles, struck-out cuts and the cut being marked, playhead, click markers; drags move locally until Rust answers, a click (not a drag) snaps the playhead onto a marker), control bar (play, Set In/Out, Cut/Restore, zoom, click-zoom and preset pop-ups, smoothing check box, Export); reports input as times in seconds through a callback and shows the frame, control state, markers and waveform it is handed (the waveform and the track's place can be read back, for the smoke test) |
-| `panel_show` (`shim/panel.m`) | quick-access panels: non-activating, never-key `NSPanel`s, thumbnail, title, a subtitle on one line or wrapped onto two (a long file name keeps its extension; a subtitle's line break sets a message, kept whole, apart from a detail cut first), buttons, close, each named by an id the caller picks; several stack in the corner (newest nearest it) and close up when one goes; `panel_hide_all` / `panel_show_all` take them off screen during a capture; reports clicks through a callback |
+| `panel_show` (`shim/panel.m`) | quick-access panels: non-activating, never-key `NSPanel`s, thumbnail, title, a subtitle on one line or wrapped onto two (a long file name keeps its extension; a line break in it sets a message apart from a detail: the message is never cut in the middle, only at its end when two lines are not enough, and the detail is cut or left out first), buttons, close, each named by an id the caller picks; several stack in the corner (newest nearest it) and close up when one goes; `panel_hide_all` / `panel_show_all` take them off screen during a capture; reports clicks through a callback |
 | `clipboard_*` | `NSPasteboard` |
 | `SckRecorder` (`bugle_sck_record_*`) | `SCStream` (`capturesAudio`, `excludesCurrentProcessAudio`, `showMouseClicks`) → `AVAssetWriter` H.264 + AAC .mp4; `AVCaptureSession` microphone as a second AAC track |
 | `export_audio_m4a`, `export_mp4`, `export_mov`, `video_frame`, `media_duration` | `AVAssetExportSession`, `AVAssetImageGenerator` |
@@ -614,7 +614,8 @@ engine's own announcements come while it still saves), so the state clears
 as soon as the file is written or failed.
 `recording_view::reaped` decides what the user hears about it, and about a
 recording stopped from the menu: a *Recording stopped early* notice (the
-reason and the file name; clicking opens the file) when `MediaItem::failure`
+reason without the title's "the capture stream stopped", then the file name,
+which the panel leaves out when the reason needs both lines; clicking opens the file) when `MediaItem::failure`
 is set; otherwise the usual *Recording saved* notice for a recording the
 app's own worker started (the app remembers its output path from the
 Record action's `Done` until it is stopped or reaped: a menu GIF at its cap,

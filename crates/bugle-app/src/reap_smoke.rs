@@ -123,10 +123,11 @@ fn want_saved(quick_access: bool, seconds: f64, file: &str) -> Want {
     Want { panel: quick_access, error: false, title: recording_view::saved_title(seconds), subtitle: file.into() }
 }
 
-/// *Recording stopped early* for a recording whose capture failed with
-/// `failure` (the stream recorder's words for it), saved as `file`.
-fn want_stopped_early(quick_access: bool, failure: &str, file: &str) -> Want {
-    let mut why = failure.to_string();
+/// *Recording stopped early* for a recording whose capture stream failed
+/// with `cause` (the error's own words, which the stream recorder's failure
+/// puts after "the capture stream stopped: "), saved as `file`.
+fn want_stopped_early(quick_access: bool, cause: &str, file: &str) -> Want {
+    let mut why = cause.to_string();
     if let Some(c) = why.get_mut(..1) {
         c.make_ascii_uppercase();
     }
@@ -430,7 +431,7 @@ fn stopped_early_case(engine: &Engine, proxy: &Proxy, quick: bool, out: &Path) -
         return Err(format!("no history entry for {}", out.display()));
     };
     let failure = format!("the capture stream stopped: {FAILURE}");
-    let mut failures = mismatches(CASE, &told, &want_stopped_early(quick, &failure, &crate::file_name(out)));
+    let mut failures = mismatches(CASE, &told, &want_stopped_early(quick, FAILURE, &crate::file_name(out)));
     if m.failure.as_deref() != Some(failure.as_str()) {
         failures.push(format!("{CASE}: the recording's failure is {:?}, not {failure:?}", m.failure));
     }
@@ -500,11 +501,10 @@ mod tests {
 
     #[test]
     fn the_stopped_early_notice_says_what_the_app_says() {
-        let failure = format!("the capture stream stopped: {FAILURE}");
         let mut m = bugle_core::MediaItem::new(MediaKind::Video, Path::new("/tmp/b.mp4"));
-        m.failure = Some(failure.clone());
+        m.failure = Some(format!("the capture stream stopped: {FAILURE}"));
         let Reaped::StoppedEarly { title, subtitle } = recording_view::reaped(&m, false) else { panic!("not stopped early") };
-        let want = want_stopped_early(true, &failure, "b.mp4");
+        let want = want_stopped_early(true, FAILURE, "b.mp4");
         assert_eq!((want.title.as_str(), want.subtitle.as_str()), (title.as_str(), subtitle.as_str()));
         assert!(mismatches("c", &told(Shown::Panel(2), &title, &subtitle), &want).is_empty());
         let e = mismatches("c", &told(Shown::Panel(2), &title, "Saved b.mp4"), &want);
