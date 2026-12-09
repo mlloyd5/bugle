@@ -215,6 +215,113 @@ static BuglePanelButton *make_button(NSString *title, NSString *symbol, int32_t 
     return b;
 }
 
+static CGFloat text_width(NSString *s, NSDictionary *attrs) { return ceil([s sizeWithAttributes:attrs].width); }
+
+/// The ranges of `s`'s composed characters, so a cut never splits one.
+static NSArray<NSValue *> *composed_ranges(NSString *s) {
+    NSMutableArray<NSValue *> *out = [NSMutableArray array];
+    for (NSUInteger i = 0; i < s.length;) {
+        NSRange r = [s rangeOfComposedCharacterSequenceAtIndex:i];
+        [out addObject:[NSValue valueWithRange:r]];
+        i = NSMaxRange(r);
+    }
+    return out;
+}
+
+/// `s` cut in the middle with an ellipsis to fit `w` (whole when it fits),
+/// so a file name keeps its extension and a URL its last part.
+static NSString *truncate_middle(NSString *s, NSDictionary *attrs, CGFloat w) {
+    if (text_width(s, attrs) <= w) return s;
+    NSArray<NSValue *> *cs = composed_ranges(s);
+    for (NSUInteger keep = cs.count; keep-- > 0;) {
+        NSUInteger head = (keep + 1) / 2, tail = keep - head;
+        NSString *h = head ? [s substringToIndex:NSMaxRange(cs[head - 1].rangeValue)] : @"";
+        NSString *t = tail ? [s substringFromIndex:cs[cs.count - tail].rangeValue.location] : @"";
+        NSString *c = [NSString stringWithFormat:@"%@…%@", h, t];
+        if (text_width(c, attrs) <= w) return c;
+    }
+    return @"…";
+}
+
+/// `s` cut at the end with an ellipsis to fit `w` (whole when it fits).
+static NSString *truncate_tail(NSString *s, NSDictionary *attrs, CGFloat w) {
+    if (text_width(s, attrs) <= w) return s;
+    NSArray<NSValue *> *cs = composed_ranges(s);
+    for (NSUInteger keep = cs.count; keep-- > 0;) {
+        NSString *h = keep ? [s substringToIndex:NSMaxRange(cs[keep - 1].rangeValue)] : @"";
+        h = [h stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSString *c = [h stringByAppendingString:@"…"];
+        if (text_width(c, attrs) <= w) return c;
+    }
+    return @"…";
+}
+
+/// Split `s` where a line `w` wide has to end: at a line-break opportunity
+/// (between words, after a `/` in a URL), else between characters. `first`
+/// gets the line, `rest` what is left (both trimmed).
+static void wrap_line(NSString *s, NSDictionary *attrs, CGFloat w, NSString **first, NSString **rest) {
+    NSArray<NSValue *> *cs = composed_ranges(s);
+    // The first character that does not fit (at least one goes on the line).
+    NSUInteger fit = 0;
+    for (NSUInteger i = 1; i <= cs.count; i++) {
+        if (text_width([s substringToIndex:NSMaxRange(cs[i - 1].rangeValue)], attrs) > w) break;
+        fit = NSMaxRange(cs[i - 1].rangeValue);
+    }
+    if (fit == 0 && cs.count) fit = NSMaxRange(cs[0].rangeValue);
+    NSUInteger cut = fit;
+    if (fit < s.length) {
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:s attributes:attrs];
+        NSUInteger b = [as lineBreakBeforeIndex:fit withinRange:NSMakeRange(0, s.length)];
+        if (b != NSNotFound && b > 0 && b <= fit) cut = b;
+    }
+    NSCharacterSet *ws = [NSCharacterSet whitespaceCharacterSet];
+    *first = [[s substringToIndex:cut] stringByTrimmingCharactersInSet:ws];
+    *rest = [[s substringFromIndex:cut] stringByTrimmingCharactersInSet:ws];
+}
+
+/// The subtitle as the one or two lines it is drawn on, each fitting `w`.
+///
+/// A plain subtitle (a file name, a URL) is one line when it fits; else it
+/// wraps once and the second line is cut in the middle, so a long file name
+/// still shows its extension.
+///
+/// A subtitle with a line break is a message and a detail ("{Reason}.\nSaved
+/// {file}"): the message is never cut in the middle. It wraps onto the
+/// second line when it has to, the detail follows it on the same line
+/// (itself cut in the middle) while there is room, and when there is not,
+/// the detail goes and the message is cut at its end. The tooltip has it all.
+static NSArray<NSString *> *subtitle_lines(NSString *text, NSDictionary *attrs, CGFloat w) {
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSRange nl = [text rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]];
+    NSString *msg = text, *detail = @"";
+    if (nl.location != NSNotFound) {
+        msg = [[text substringToIndex:nl.location] stringByTrimmingCharactersInSet:ws];
+        NSArray *words = [[text substringFromIndex:NSMaxRange(nl)] componentsSeparatedByCharactersInSet:ws];
+        detail = [[words filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]]
+            componentsJoinedByString:@" "];
+    }
+    if (!msg.length || !detail.length) {
+        // Only one part: a plain subtitle.
+        NSString *only = msg.length ? msg : detail;
+        if (text_width(only, attrs) <= w) return @[ only ];
+        NSString *first, *rest;
+        wrap_line(only, attrs, w, &first, &rest);
+        return rest.length ? @[ first, truncate_middle(rest, attrs, w) ] : @[ first ];
+    }
+    NSString *joined = [NSString stringWithFormat:@"%@ %@", msg, detail];
+    if (text_width(joined, attrs) <= w) return @[ joined ];
+    if (text_width(msg, attrs) <= w) return @[ msg, truncate_middle(detail, attrs, w) ];
+    NSString *first, *rest;
+    wrap_line(msg, attrs, w, &first, &rest);
+    NSString *lead = [rest stringByAppendingString:@" "];
+    // Room for a few characters of the detail at both ends, or none of it.
+    CGFloat room = w - text_width(lead, attrs);
+    if (room >= text_width(@"Saved ab…cd.mp4", attrs)) {
+        return @[ first, [lead stringByAppendingString:truncate_middle(detail, attrs, room)] ];
+    }
+    return @[ first, truncate_tail(rest, attrs, w) ];
+}
+
 /// Show panel `ident` (non-zero) in front of the stack, replacing a panel
 /// with the same id. Returns 1, or 0 without taking `ctx` when the
 /// arguments are unusable. While the stack is hidden, the new panel joins it
@@ -305,13 +412,21 @@ int32_t bugle_panel_show(uint64_t ident, const uint8_t *png, size_t len, const c
         t.lineBreakMode = NSLineBreakByTruncatingTail;
         t.frame = NSMakeRect(tx, height - pad - 18, textW, 18);
         [root addSubview:t];
-        NSTextField *s = [NSTextField labelWithString:subtitle ? [NSString stringWithUTF8String:subtitle] : @""];
-        s.font = [NSFont systemFontOfSize:11];
+        // The subtitle: one line, or two when it does not fit (in the room
+        // between the title and the buttons), laid out by `subtitle_lines`.
+        NSString *sub = subtitle ? ([NSString stringWithUTF8String:subtitle] ?: @"") : @"";
+        NSFont *subFont = [NSFont systemFontOfSize:11];
+        CGFloat subW = textW + 20;
+        NSArray<NSString *> *lines = subtitle_lines(sub, @{NSFontAttributeName : subFont}, subW - 4);
+        NSTextField *s = [NSTextField labelWithString:[lines componentsJoinedByString:@"\n"]];
+        s.font = subFont;
         s.textColor = [NSColor colorWithWhite:1 alpha:0.75];
-        s.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        s.frame = NSMakeRect(tx, height - pad - 36, textW + 20, 16);
-        // The whole line on hover, when it is cut short.
-        s.toolTip = s.stringValue;
+        s.lineBreakMode = NSLineBreakByClipping;
+        s.maximumNumberOfLines = 2;
+        CGFloat lineH = 14;
+        s.frame = NSMakeRect(tx, height - pad - 36 - lineH * (lines.count - 1), subW, 16 + lineH * (lines.count - 1));
+        // The whole subtitle on hover, when it is cut short.
+        s.toolTip = sub;
         [root addSubview:s];
 
         CGFloat bx = tx;
