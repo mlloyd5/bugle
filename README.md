@@ -329,8 +329,14 @@ starts, the guest script records far-future approvals for the agent and for
 Bugle in the guest's
 `~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist`
 and restarts `replayd`, on guests from macOS 26 (the format is not known for
-older ones); `--prepare` does the same. What it did is in `share/approve.log`,
-and its warnings are repeated at the end of the run.
+older ones); `--prepare` does the same. The base image was also shut down
+with a Terminal window open, which macOS reopens at every login of the golden
+image, over more than half of the display; so the script then waits for
+Finder (about 30 s at most; Terminal has started before Finder in every boot
+looked at) and ends Terminal with SIGTERM if it is running (no AppleScript
+`quit`, whose Automation prompt could land in the pictures). What both steps
+did is in `share/approve.log`, Terminal not running included, and their
+warnings are repeated at the end of the run.
 
 Every `tart clone` runs with `TART_NO_AUTO_PRUNE`: on a disk with less free
 space than the source's full size, Tart otherwise deletes pulled images from

@@ -22,7 +22,8 @@
 //!   smoke test through the Tart guest agent (`tart exec`) with the
 //!   throwaway config from [`crate::smoke_config`] (after recording the
 //!   screen-capture approval macOS would otherwise ask for in a dialog over
-//!   the screenshots: [`approve_capture_lines`]), streams its output,
+//!   the screenshots: [`approve_capture_lines`], and quitting the Terminal
+//!   macOS reopens at login: [`quit_restored_apps_lines`]), streams its output,
 //!   copies the guest's run directory back (with the app's screenshots of
 //!   its menu-bar UI, listed at the end: [`report_screenshots`]) and deletes
 //!   the VM. Clones never let Tart prune its image cache ([`clone_command`]).
@@ -58,8 +59,10 @@ const GUEST_SHARES: &str = "/Volumes/My Shared Files";
 /// The folder of the guest run directory the app saves its screenshots in
 /// (`BUGLE_SMOKE_SCREENSHOTS`); it comes back with the rest of it.
 const SCREENSHOTS: &str = "screenshots";
-/// The record of the screen-capture approval step ([`approve_capture_lines`])
-/// in the run share, next to `smoke.log`.
+/// The record of the guest steps before the app starts (the screen-capture
+/// approvals, [`approve_capture_lines`], and quitting the apps macOS reopened
+/// at login, [`quit_restored_apps_lines`]) in the run share, next to
+/// `smoke.log`.
 const APPROVE_LOG: &str = "approve.log";
 /// The guest copy of the bundle and the run directory live here, at a fixed
 /// path so the path-based TCC grants written by `--prepare` match it.
@@ -67,7 +70,9 @@ const GUEST_DIR: &str = "/Users/admin/bugle-smoke";
 /// How long a booting VM gets before its guest agent and shares must answer,
 /// unless `BUGLE_SMOKE_VM_BOOT_TIMEOUT` (whole seconds) says otherwise.
 const BOOT_TIMEOUT_DEFAULT: Duration = Duration::from_secs(300);
-/// Added to the smoke-test limit for copying the bundle in and the results out.
+/// Added to the smoke-test limit for copying the bundle in and the results
+/// out, and for the guest steps before the app starts (waiting for Finder in
+/// [`quit_restored_apps_lines`] alone may take about 35 s).
 const COPY_MARGIN: Duration = Duration::from_secs(60);
 /// The services `--prepare` grants Bugle in the guest.
 const TCC_SERVICES: [&str; 4] =
@@ -348,7 +353,8 @@ fn missing_grant(log: &str) -> Option<&str> {
 /// the read-only share to `Bugle.app` in [`GUEST_DIR`] (the path the TCC
 /// grants name), keep macOS's screen-capture alert for the guest agent off
 /// the screen ([`approve_capture_lines`], its output also in [`APPROVE_LOG`]
-/// in the run share), run the smoke test
+/// in the run share), quit the Terminal macOS reopened at login
+/// ([`quit_restored_apps_lines`], logged there too), run the smoke test
 /// with the throwaway config, tee its output to the run share and copy the
 /// guest run directory (captures, history, kept temp files, the screenshots
 /// of the menu-bar UI in [`SCREENSHOTS`]) back.
@@ -371,6 +377,7 @@ cp {shared_config} {config} || exit 92
 cd {run} || exit 93
 {{
 {approve}
+{quit_restored}
 }} 2>&1 | tee {approve_log}
 env -u BUGLE_CONFIG TMPDIR={tmp} BUGLE_SMOKE_SCREENSHOTS={screenshots} \
   BUGLE_SMOKE_KEEP=1 BUGLE_SMOKE_CLIPBOARD=1 BUGLE_SMOKE_SAVE=1 \
@@ -390,6 +397,7 @@ exit "$status"
         exe = q(&format!("{app}/Contents/MacOS/{APP_EXECUTABLE}")),
         approve = approve_capture_lines(&format!("{app}/Contents/MacOS/{APP_EXECUTABLE}")),
         approve_log = q(&format!("{shared_run}/{APPROVE_LOG}")),
+        quit_restored = quit_restored_apps_lines(&RESTORED_APPS),
         log = q(&format!("{shared_run}/smoke.log")),
         artifacts = q(&format!("{shared_run}/artifacts")),
         run = q(&run),
@@ -819,7 +827,45 @@ fi"#,
     )
 }
 
-/// The `warning:` lines of the approval step's log ([`APPROVE_LOG`]).
+/// The apps the run script quits ([`quit_restored_apps_lines`]). The Cirrus
+/// Labs base image was shut down with a Terminal window open, and macOS
+/// reopens it at every login of the golden image and its clones, over more
+/// than half of the display (877×499 of 1024×768 points). Ending it with
+/// SIGTERM before a clean `tart stop`, with or without loginwindow's
+/// `TALLogoutSavesState` set to false, did not stop that (tried on a clone of
+/// the macOS 26 golden image), so each run ends it instead.
+const RESTORED_APPS: [&str; 1] = ["Terminal"];
+
+/// Guest script lines that quit `apps` (process names) if macOS reopened them
+/// at login, so their windows stay out of the screenshots. They wait about
+/// 30 s at most for Finder (in every boot looked at, Terminal had started
+/// before Finder), then send each running app SIGTERM: an AppKit app ends on
+/// it at once, without a "terminate running processes?" sheet, and unlike
+/// AppleScript's `quit` it needs no Automation permission, whose prompt could
+/// land in the pictures. Each app gets a line: quit, not running, or a
+/// `warning:` if it is still running about 3 s later; never a failure.
+fn quit_restored_apps_lines(apps: &[&str]) -> String {
+    let apps: Vec<String> = apps.iter().map(|a| sh_quote(a)).collect();
+    format!(
+        r#"# Quit apps macOS reopened at login, so their windows stay out of the screenshots.
+end=$((SECONDS + 30)); while ! pgrep -x -u "$(id -u)" Finder >/dev/null && [ "$SECONDS" -lt "$end" ]; do sleep 0.2; done
+for app in {apps}; do
+  pids=$(pgrep -x -u "$(id -u)" "$app" || true)
+  if [ -z "$pids" ]; then echo "$app not running; nothing to quit"; continue; fi
+  kill -TERM $pids 2>/dev/null || true
+  end=$((SECONDS + 3)); while pgrep -x -u "$(id -u)" "$app" >/dev/null && [ "$SECONDS" -lt "$end" ]; do sleep 0.1; done
+  if pgrep -x -u "$(id -u)" "$app" >/dev/null; then
+    echo "warning: $app (reopened at login) is still running; its window may be in the screenshots" >&2
+  else
+    echo "quit $app (reopened at login)"
+  fi
+done"#,
+        apps = apps.join(" "),
+    )
+}
+
+/// The `warning:` lines of the log of the steps before the app starts
+/// ([`APPROVE_LOG`]).
 fn approval_warnings(log: &str) -> Vec<&str> {
     log.lines().map(str::trim).filter(|l| l.starts_with("warning:")).collect()
 }
@@ -1726,6 +1772,99 @@ mod tests {
         let (out, err, launchctl, approved) = run("15.5", agent);
         assert!(out.contains("known from macOS 26, this guest runs 15.5"), "{out}");
         assert!(err.is_empty() && launchctl.is_empty() && approved.is_none(), "{err}");
+    }
+
+    #[test]
+    fn scripts_quit_restored_apps() {
+        let exe = "'/Users/admin/bugle-smoke/Bugle.app/Contents/MacOS/bugle-app'";
+        let run = guest_run_script("Bugle.app");
+        // After the approvals, in the logged block, before the app starts.
+        let approve = run.find("# Keep replayd's periodic screen-capture alert").expect(&run);
+        let quit = run.find("# Quit apps macOS reopened at login").expect(&run);
+        let tee = run.find("} 2>&1 | tee '/Volumes/My Shared Files/run/approve.log'\n").expect(&run);
+        let launch = run.find(&format!("{exe} --smoke-test")).expect(&run);
+        assert!(approve < quit && quit < tee && tee < launch, "{run}");
+        assert!(run[quit..tee].contains("for app in 'Terminal'; do"), "{run}");
+        // Signals only: an AppleScript `quit` could raise an Automation prompt.
+        assert!(!run.contains("osascript") && !run.contains("killall"), "{run}");
+    }
+
+    /// A process of this test, killed and reaped when the test ends, failed
+    /// asserts included.
+    struct Reaped(std::process::Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Runs the quit step for an app name no real process has, with `pgrep`
+    /// stubbed to report a process of this test's own under that name (and
+    /// Finder as running). So `kill` only ever reaches that process, and even
+    /// a real `pgrep` reached by mistake would find nothing to kill.
+    #[test]
+    fn quit_step_runs_with_stubs() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        const FAKE: &str = "bugle xtask fake app";
+        let scratch = Scratch::new("quit-step");
+        let bin = scratch.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert!(!bin.to_string_lossy().contains(':'), "a ':' would split PATH before the stub: {}", bin.display());
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin.join("pgrep");
+            let body = r#"#!/bin/bash
+for name; do :; done
+[ "$name" = Finder ] && exit 0
+[ "$name" = "$FAKE_APP" ] && [ -n "${FAKE_PID:-}" ] || exit 1
+case $(ps -o stat= -p "$FAKE_PID" 2>/dev/null) in ""|Z*) exit 1;; esac
+[ "${1:-}" = -x ] && echo "$FAKE_PID""#;
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = quit_restored_apps_lines(&[FAKE]);
+        for word in ["pkill", "killall", "/pgrep", "/kill"] {
+            assert!(!script.contains(word), "the stub must be what finds the processes: {script}");
+        }
+        assert!(script.contains("for app in 'bugle xtask fake app'; do"), "{script}");
+        let run = |pid: Option<u32>| {
+            let mut cmd = Command::new("/bin/bash");
+            cmd.args(["-euo", "pipefail", "-c", &script])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("FAKE_APP", FAKE);
+            if let Some(pid) = pid {
+                cmd.env("FAKE_PID", pid.to_string());
+            }
+            let o = cmd.output().unwrap();
+            assert!(o.status.success(), "the step never fails the script (also under set -e)");
+            (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+        };
+        // Not running: said so.
+        let (out, err) = run(None);
+        assert!(out == format!("{FAKE} not running; nothing to quit\n") && err.is_empty(), "{out}{err}");
+        // Running: ended with SIGTERM and reported.
+        let mut app = Reaped(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        let (out, err) = run(Some(app.0.id()));
+        let status = app.0.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert!(out == format!("quit {FAKE} (reopened at login)\n") && err.is_empty(), "{out}{err}");
+        // Ignoring SIGTERM (set before exec, so there is no window in which
+        // it still ends on it): a warning, no failure.
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("10");
+        // SAFETY: only async-signal-safe `signal` runs between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let mut stubborn = Reaped(cmd.spawn().unwrap());
+        let (out, err) = run(Some(stubborn.0.id()));
+        assert!(out.is_empty() && matches!(stubborn.0.try_wait(), Ok(None)), "{out}");
+        assert!(approval_warnings(&err)[0].contains(&format!("{FAKE} (reopened at login) is still running")), "{err}");
     }
 
     #[test]
