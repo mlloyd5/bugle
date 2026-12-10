@@ -616,11 +616,20 @@ as soon as the file is written or failed.
 recording stopped from the menu: a *Recording stopped early* notice (the
 reason and the file name; clicking opens the file) when `MediaItem::failure`
 is set; otherwise the usual *Recording saved* notice for a recording the
-app's own worker started (the app remembers its output path from the
-Record action's `Done` until it is stopped or reaped: a menu GIF at its cap,
-or a system-recorder video that exited), and nothing for an Agent API
-caller's recording that stopped at its `max_seconds` (that caller collects
-it). Both go to the quick-access panel or a toast, as a Stop's notice does.
+app's own worker started (a menu GIF at its cap, or a system-recorder video
+that exited), and nothing for an Agent API caller's recording that stopped
+at its `max_seconds` (that caller collects it). Both go to the quick-access
+panel or a toast, as a Stop's notice does. With `AppEvent::RecordStarted`,
+sent before the Record action's `Done`, the worker tells the app which
+recording it started: its file and start time
+(`recording_view::OwnRecording`, from the status the start returned). The
+app keeps it while the engine's status shows that same file and start
+(`recording_view::still_own`, checked on each recording change and tick and
+when a reap begins, before the reap, so a `[sync]` that moves the saved file
+does not matter), and forgets it once the engine no longer holds it (the
+app's own Stop or an Agent API `record_stop` took it, or a `record_start`
+finalised it and started another, even one to the same file), when it
+begins to reap it, and in any case when its Stop action finishes.
 A reap that could not finalise the recording gets an error toast
 (`recording_view::reap_failed`: *Recording failed: <why>*, unless the error
 already says "recording failed"). The
