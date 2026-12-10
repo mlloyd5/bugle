@@ -132,6 +132,13 @@ int32_t bugle_pin_close_all(void);
 void bugle_toast_show(const uint8_t *png, size_t len, const char *title, const char *subtitle, const char *open_path,
                       double seconds);
 void bugle_toast_set_capturable(int32_t on);
+// Note a toast's or quick-access panel's window number; the window numbers
+// of all of them so far (up to `cap` into `out`; returns how many there are).
+// Any thread.
+#ifdef __OBJC__
+void bugle_notice_window_note(NSInteger window_number);
+#endif
+int32_t bugle_notice_windows(uint32_t *out, int32_t cap);
 
 int32_t bugle_export_audio_m4a(const char *in_path, const char *out_path);
 int32_t bugle_export_mp4(const char *in_path, const char *out_path);

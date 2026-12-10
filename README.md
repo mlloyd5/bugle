@@ -97,7 +97,7 @@ cargo xtask dmg                    # also dist/Bugle-<version>.dmg (= bundle --d
 cargo xtask bundle --universal     # arm64 + x86_64 in one bundle
 cargo xtask bundle --smoke-vm      # then smoke-test that bundle in a throwaway macOS VM (see Testing in a VM)
 cargo xtask verify --smoke-vm      # re-check a bundle, then smoke-test it in a VM
-cargo xtask verify --smoke-test    # the same smoke test on this Mac (takes over the screen ~40 s)
+cargo xtask verify --smoke-test    # the same smoke test on this Mac (takes over the screen; timing under Testing in a VM)
 cargo xtask smoke-vm               # build and smoke-test in a VM (see Testing in a VM)
 ```
 
@@ -332,18 +332,22 @@ the quick-access panel saying *Recording saved* for the app's own recording,
 the one saying *Recording stopped early* for a recording whose capture
 failed, and the error toast *Recording failed: no frames were captured*; last,
 the open menu with *Open at Login* checked once registered, and unchecked once
-unregistered. The two *Open at Login* pictures also show, behind the menu, the
-*Login Item Added* notification macOS puts up; it is not the app's, and
-nothing checks it. Each is the
+unregistered. Each is the
 whole guest display, `-bar` (the rightmost 400 points of the menu bar, the
 same strip of the display in every shot, so the timer's width can be compared)
-and, while a menu or toast is
-up, `-crop` around it. The status item's position is printed with each shot.
+and, while a menu, toast or quick-access panel of the app is
+up, `-crop` around it and the status item (where last found). The status item's position is printed with each shot.
 They are taken in the app with ScreenCaptureKit while the menu stays open; the
 toasts and quick-access panels, which keep themselves out of screen captures,
 are let in while shots are on.
 They add about five seconds to a run. A shot that fails is a warning, not a
-failed run. The guest's display is 1024×768 at 1×, and its appearance is light:
+failed run; a toast or quick-access panel in a shot that is not about it does
+fail it (`smoke-vm` names the shot after the run). The steps that save or
+export close their panels when they end, and the reap-notice step waits for
+its last toast to go, so each picture shows only what it is about. The two
+*Open at Login* pictures also show, behind the menu, the *Login Item Added*
+notification macOS puts up; it is not the app's, and nothing checks it. The
+guest's display is 1024×768 at 1×, and its appearance is light:
 switching a running guest to dark mode needs System Events (an Automation
 grant the guest agent lacks) or a new login, so dark mode is not shown.
 macOS would ask whether `tart-guest-agent` (the process the smoke test runs
@@ -353,8 +357,14 @@ starts, the guest script records far-future approvals for the agent and for
 Bugle in the guest's
 `~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist`
 and restarts `replayd`, on guests from macOS 26 (the format is not known for
-older ones); `--prepare` does the same. What it did is in `share/approve.log`,
-and its warnings are repeated at the end of the run.
+older ones); `--prepare` does the same. The base image was also shut down
+with a Terminal window open, which macOS reopens at every login of the golden
+image, over more than half of the display; so the script then waits for
+Finder (about 30 s at most; Terminal has started before Finder in every boot
+looked at) and ends Terminal with SIGTERM if it is running (no AppleScript
+`quit`, whose Automation prompt could land in the pictures). What both steps
+did is in `share/approve.log`, Terminal not running included, and their
+warnings are repeated at the end of the run.
 
 Every `tart clone` runs with `TART_NO_AUTO_PRUNE`: on a disk with less free
 space than the source's full size, Tart otherwise deletes pulled images from

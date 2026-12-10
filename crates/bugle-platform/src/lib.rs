@@ -19,6 +19,9 @@ pub use panel::{
     panel_show_all, reveal_path, Corner, Opened, PanelChoice,
 };
 #[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use panel::{subtitle_lines, subtitle_width};
+#[cfg(target_os = "macos")]
 pub mod login_item;
 #[cfg(target_os = "macos")]
 pub mod notify;
@@ -600,6 +603,23 @@ pub fn toast_show(png: Option<&[u8]>, title: &str, subtitle: &str, open_path: Op
 /// Any thread.
 pub fn toast_set_capturable(on: bool) {
     unsafe { ffi::bugle_toast_set_capturable(on as i32) }
+}
+
+/// The window numbers (as [`windows`] lists them) of every toast and
+/// quick-access panel this process has shown so far, whether still up or
+/// not: intersect them with the windows on screen to find the notices up.
+/// Any thread.
+pub fn notice_window_ids() -> Vec<u32> {
+    loop {
+        let n = unsafe { ffi::bugle_notice_windows(std::ptr::null_mut(), 0) }.max(0);
+        let mut ids = vec![0u32; n as usize];
+        let got = unsafe { ffi::bugle_notice_windows(ids.as_mut_ptr(), n) }.max(0);
+        // Another thread may have noted one in between: ask again.
+        if got <= n {
+            ids.truncate(got as usize);
+            return ids;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,6 +1442,11 @@ impl Drop for SckRecorder {
         let _ = self.stop_inner();
     }
 }
+
+/// How [`SckStopProbe::failure`] begins when the capture stream stopped with
+/// an error: this, then the system's description of the error (the shim's
+/// `stream:didStopWithError:` writes it; a test here checks they agree).
+pub const STREAM_STOPPED_PREFIX: &str = "the capture stream stopped: ";
 
 /// Whether an [`SckRecorder`] has stopped capturing without being stopped:
 /// its `max_seconds` passed, the capture stream stopped with an error
@@ -2293,7 +2318,7 @@ mod tests {
         rec.fixture_stream_failed("The user declined TCCs for application, window, display capture");
         assert!(probe.stopped());
         let why = probe.failure().unwrap();
-        assert!(why.starts_with("the capture stream stopped: ") && why.contains("declined"), "{why}");
+        assert_eq!(why, format!("{STREAM_STOPPED_PREFIX}The user declined TCCs for application, window, display capture"));
         assert!(rec.warnings().unwrap().contains("capture stream stopped early"));
         // A second failure does not replace the first reason.
         rec.fixture_stream_failed("display removed");

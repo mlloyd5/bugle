@@ -1503,7 +1503,7 @@ fn smoke_other_recording_ui(proxy: &Proxy, pid: u32) -> Result<()> {
     if smoke_shots::enabled() {
         // Let the window server draw it.
         std::thread::sleep(Duration::from_millis(500));
-        smoke_shots::shoot("other-recording-stop-toast");
+        smoke_shots::shoot_notices("other-recording-stop-toast", &[toast]);
         // Gone (4 s) before the next step, so it is not in that step's shots.
         let t = Instant::now();
         while smoke_shots::toast_ids().contains(&toast) && t.elapsed() < Duration::from_secs(6) {
