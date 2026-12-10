@@ -43,7 +43,8 @@ static BOOL g_probe_running = NO;
 //  probe's own timer firings while open, "sample": {"t": s after opening,
 //  "mode": run-loop mode, "title": status item title, "digits_monospaced":
 //  whether the status item's font draws every digit at one advance, "items":
-//  [menu item titles], "enabled": [whether each item is enabled], "width":
+//  [menu item titles], "enabled": [whether each item is enabled], "checked":
+//  [whether each item shows a check mark], "width":
 //  menu width in points} or null}.
 // The sample is taken `sample_at` seconds after the menu opens; it closes
 // after `seconds`. Returns 0 without calling `cb` when a probe is running,
@@ -70,9 +71,11 @@ int32_t bugle_status_menu_probe(void *status_item, void *menu, double seconds, d
             firings++;
             NSMutableArray *titles = [NSMutableArray array];
             NSMutableArray *enabled = [NSMutableArray array];
+            NSMutableArray *checked = [NSMutableArray array];
             for (NSMenuItem *mi in m.itemArray) {
                 [titles addObject:mi.title ?: @""];
                 [enabled addObject:@(mi.enabled)];
+                [checked addObject:@((BOOL)(mi.state == NSControlStateValueOn))];
             }
             sample = @{
                 @"t" : @(opened ? CFAbsoluteTimeGetCurrent() - openedAt : -1),
@@ -81,6 +84,7 @@ int32_t bugle_status_menu_probe(void *status_item, void *menu, double seconds, d
                 @"digits_monospaced" : @(font_digits_monospaced(item.button.font)),
                 @"items" : titles,
                 @"enabled" : enabled,
+                @"checked" : checked,
                 @"width" : @(m.size.width),
             };
         }];

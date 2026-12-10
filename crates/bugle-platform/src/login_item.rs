@@ -48,6 +48,19 @@ impl LoginItemStatus {
     }
 }
 
+/// Whether this Mac is a virtual machine: `sysctl kern.hv_vmm_present`
+/// (1 in a guest of a hypervisor, 0 on a physical Mac); `None` when it
+/// cannot be read.
+pub fn virtual_machine() -> Option<bool> {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated and `v`/`len` describe a c_int.
+    let rc = unsafe {
+        libc::sysctlbyname(c"kern.hv_vmm_present".as_ptr(), (&mut v as *mut libc::c_int).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    (rc == 0 && len == std::mem::size_of::<libc::c_int>()).then_some(v == 1)
+}
+
 /// Whether this process runs from an app bundle (`Bugle.app`).
 pub fn in_app_bundle() -> bool {
     unsafe { bugle_running_in_app_bundle() != 0 }
@@ -98,5 +111,6 @@ mod tests {
         // Read-only queries; registering is never attempted in tests.
         assert!(!in_app_bundle());
         let _ = status();
+        assert!(virtual_machine().is_some(), "kern.hv_vmm_present should be readable");
     }
 }

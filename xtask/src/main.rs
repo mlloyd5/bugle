@@ -930,10 +930,10 @@ fn rosetta_available() -> bool {
 /// Mac ([`smoke`]) and in the VM (where `smoke_vm.rs` adds a minute for the
 /// copies), unless `BUGLE_SMOKE_TIMEOUT` (whole seconds) says otherwise.
 /// A run from a release bundle took about 40 s on an M-series host before
-/// the reap-notice step was added (not timed there since) and about 75 s in
-/// the VM with it, most of it the editors, the level meter's 2 s recording
+/// the reap-notice step was added (not timed there since) and about 90 s in
+/// the VM with it and the *Open at Login* step, most of it the editors, the level meter's 2 s recording
 /// (with its encode and waveform) and the short recordings of the saving and
-/// reap-notice steps. 180 s is well over twice the slower of those, enough
+/// reap-notice steps. 180 s is twice the slower of those, enough
 /// for a debug bundle, a busy machine or a first launch that waits on a
 /// permission check, while a hung run still fails within a few minutes.
 const SMOKE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(180);
@@ -1091,7 +1091,9 @@ fn smoke_wait_error(e: anyhow::Error, limit: Duration) -> anyhow::Error {
 /// SIGKILL), and the directory is removed on the way out either way.
 /// The app's own opt-ins pass through from the environment on purpose:
 /// `BUGLE_SMOKE_CLIPBOARD=1` pastes through the real clipboard,
-/// `BUGLE_SMOKE_MICROPHONE=1` records the microphone, `BUGLE_SMOKE_SAVE`
+/// `BUGLE_SMOKE_MICROPHONE=1` records the microphone,
+/// `BUGLE_SMOKE_LOGIN_ITEM=1` registers Bugle as a login item of the user's
+/// account and unregisters it again (never set here), `BUGLE_SMOKE_SAVE`
 /// saves and exports (into the throwaway `save_dir`), `BUGLE_SMOKE_KEEP`
 /// keeps the files, `BUGLE_SMOKE_SCREENSHOTS` names a folder for pictures.
 fn smoke(app: &Path, limit: Duration) -> Result<()> {

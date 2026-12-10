@@ -12,6 +12,7 @@ mod editor_window;
 mod icon;
 mod level_meter;
 mod login;
+mod login_smoke;
 mod markup_editor;
 mod meter_smoke;
 mod notifications;
@@ -139,6 +140,9 @@ enum AppEvent {
     AudioPrompt(audio_menu::Field, Option<String>),
     /// Open the status menu and sample it (`--smoke-test`).
     MeterProbe(meter_smoke::ProbeRequest),
+    /// Toggle or re-read *Open at Login* and report what it shows
+    /// (`--smoke-test`).
+    LoginItem(login_smoke::Request),
     Quit,
 }
 
@@ -1239,6 +1243,7 @@ fn main() -> Result<()> {
                     app.update_recording_ui();
                     meter_smoke::open_probe(&app.tray, &app.items.menu, req)
                 }
+                AppEvent::LoginItem(req) => login_smoke::answer(app.items.login.as_mut(), req),
                 AppEvent::Quit => app.quit(control_flow),
             },
             Event::LoopDestroyed => {
@@ -1247,6 +1252,9 @@ fn main() -> Result<()> {
                 }
                 if let Some(d) = &smoke_dir {
                     let _ = std::fs::remove_dir_all(d);
+                }
+                if smoke_started.is_some() {
+                    login_smoke::on_exit();
                 }
                 if SMOKE_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
                     eprintln!("smoke test: FAILED");
@@ -1307,6 +1315,11 @@ fn smoke_test(engine: Arc<Engine>, proxy: Proxy) -> Instant {
         }
         if let Err(e) = reap_smoke::smoke(&engine, &proxy) {
             smoke_fail("reap notices", e);
+        }
+        // Must stay last: registering makes macOS show a notification of
+        // its own (still up seconds later), which the app cannot wait for.
+        if let Err(e) = login_smoke::smoke(&proxy) {
+            smoke_fail("open at login", e);
         }
         std::thread::sleep(Duration::from_millis(1500));
         proxy.send(AppEvent::Quit);

@@ -297,6 +297,9 @@ impl VmSmoke {
                 self.image
             );
         }
+        if let Some(problem) = login_item_unexercised(&log) {
+            bail!("smoke test passed in the VM but {problem}; log and artefacts in {}", share.display());
+        }
         outln!(
             "smoke test passed in the VM in {:.1}s; artefacts in {}",
             t0.elapsed().as_secs_f32(),
@@ -361,6 +364,19 @@ fn missing_grant(log: &str) -> Option<&str> {
     log.lines().map(str::trim).find(|l| l.contains("Screen Recording access is not granted"))
 }
 
+/// Why the log shows the *Open at Login* step did not register in the VM
+/// (the guest script opts in, so a skip there means the opt-in, the VM
+/// check or the bundle check broke); `None` when it did.
+fn login_item_unexercised(log: &str) -> Option<String> {
+    if let Some(l) = log.lines().map(str::trim).find(|l| l.contains("open at login: skipped")) {
+        return Some(format!("the Open at Login step was skipped: {l:?}"));
+    }
+    if !log.contains("open at login: registered:") {
+        return Some("the Open at Login step did not report registering".into());
+    }
+    None
+}
+
 /// The shell script run in the guest: copy the bundle `shared_name` out of
 /// the read-only share to `Bugle.app` in [`GUEST_DIR`] (the path the TCC
 /// grants name), keep macOS's screen-capture alert for the guest agent off
@@ -372,7 +388,9 @@ fn missing_grant(log: &str) -> Option<&str> {
 /// of the menu-bar UI in [`SCREENSHOTS`]) back.
 ///
 /// The guest's clipboard is its own (`--no-clipboard`), so the ⌘V step runs,
-/// and saving is on, since nothing it writes leaves the VM.
+/// saving is on, since nothing it writes leaves the VM, and so is the *Open
+/// at Login* step, since the login item it registers (and removes) is the
+/// throwaway guest's.
 fn guest_run_script(shared_name: &str) -> String {
     let run = format!("{GUEST_DIR}/run");
     let app = format!("{GUEST_DIR}/{APP_NAME}.app");
@@ -392,7 +410,7 @@ cd {run} || exit 93
 {quit_restored}
 }} 2>&1 | tee {approve_log}
 env -u BUGLE_CONFIG TMPDIR={tmp} BUGLE_SMOKE_SCREENSHOTS={screenshots} \
-  BUGLE_SMOKE_KEEP=1 BUGLE_SMOKE_CLIPBOARD=1 BUGLE_SMOKE_SAVE=1 \
+  BUGLE_SMOKE_KEEP=1 BUGLE_SMOKE_CLIPBOARD=1 BUGLE_SMOKE_LOGIN_ITEM=1 BUGLE_SMOKE_SAVE=1 \
   {exe} --smoke-test --config {config} 2>&1 | tee {log}
 status=${{PIPESTATUS[0]}}
 ditto {run} {artifacts} || echo "copying the artefacts back failed" >&2
@@ -1953,6 +1971,7 @@ case $(ps -o stat= -p "$FAKE_PID" 2>/dev/null) in ""|Z*) exit 1;; esac
             assert!(ok, "bash -n rejected:\n{script}");
         }
         assert!(guest_run_script("Bugle.app").contains("BUGLE_SMOKE_SAVE=1 \\\n  '/Users/admin"));
+        assert!(guest_run_script("Bugle.app").contains(" BUGLE_SMOKE_LOGIN_ITEM=1 "));
         assert!(guest_run_script("Bugle.app").contains("BUGLE_SMOKE_SCREENSHOTS='/Users/admin/bugle-smoke/run/screenshots' "));
     }
 
@@ -1977,6 +1996,15 @@ case $(ps -o stat= -p "$FAKE_PID" 2>/dev/null) in ""|Z*) exit 1;; esac
         assert!(w[0].contains("02-b") && w[1].contains("c:"), "{w:?}");
         assert_eq!(f.len(), 2, "{f:?}");
         assert!(f[0].contains("03-d: on screen") && f[1].starts_with("smoke test: screenshots FAILED"), "{f:?}");
+    }
+
+    #[test]
+    fn an_unexercised_login_item_step_is_found() {
+        let ran = "smoke test: open at login: registered: status Enabled after 0.0s\n";
+        assert_eq!(login_item_unexercised(ran), None);
+        let skipped = "smoke test: open at login: skipped (not running from an app bundle)\n";
+        assert!(login_item_unexercised(skipped).unwrap().contains("not running from an app bundle"));
+        assert!(login_item_unexercised("smoke test: saving: ok\n").unwrap().contains("did not report"));
     }
 
     #[test]

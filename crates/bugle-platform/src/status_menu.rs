@@ -28,9 +28,10 @@ unsafe extern "C" fn call(ctx: *mut c_void, json: *const c_char) {
 /// later main-loop turn, read it once `sample_at` seconds after it opens,
 /// close it after `seconds`, and pass the report (JSON: `opened`,
 /// `opened_at` and `closed_at` in Unix seconds, `firings` of the probe's own
-/// timers, `sample` with `t`, `mode`, `title`, `items`, `enabled`, `width`) to `done`
-/// on the main thread. Returns `false` without taking `done` when a probe is
-/// running, a pointer is null, or off the main thread.
+/// timers, `sample` with `t`, `mode`, `title`, `items`, `enabled`,
+/// `checked`, `width`) to `done` on the main thread. Returns `false`
+/// without taking `done` when a probe is running, a pointer is null, or off
+/// the main thread.
 ///
 /// # Safety
 /// `status_item` and `menu` must point to live objects of those classes.
