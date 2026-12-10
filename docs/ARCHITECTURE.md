@@ -663,9 +663,20 @@ running stream and hands the recorder the error, as ScreenCaptureKit does
 when the display goes away), with what was captured kept as a readable movie;
 and the *Recording failed: no frames were captured* error toast for a GIF
 with a `max_seconds` of 0, which stops before its first frame (also what
-`record_stop` then returns). Quick-access panels, like toasts, are let into
-screen captures while the smoke test takes screenshots. The notices are noted
-for the step only while it runs.
+`record_stop` then returns). The notices are noted for the step only while
+it runs.
+Quick-access panels, like toasts, are let into screen captures while the
+smoke test takes screenshots (`smoke_shots.rs`). Each shot lists this app's
+toasts and panels on screen as it is taken, told by the window numbers the
+shim noted when it showed them (`bugle_notice_windows`; level and size
+would also match the status item's own window on macOS 15 and earlier), and
+one that is not the notice the shot is about fails the run. The markup
+editor, video editor and input steps save or export (and so show a panel)
+only with `BUGLE_SMOKE_SAVE`; in every smoke run, with or without
+screenshots, each of them ends with `quick_panel::smoke_clear`, which closes
+the panels left up (again every half second while anything is up) and waits
+until no toast or panel of the app is on screen, failing the run if one is
+still there after 7 s, rather than leaving them up for their timeout.
 When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a

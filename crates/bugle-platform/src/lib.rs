@@ -605,6 +605,23 @@ pub fn toast_set_capturable(on: bool) {
     unsafe { ffi::bugle_toast_set_capturable(on as i32) }
 }
 
+/// The window numbers (as [`windows`] lists them) of every toast and
+/// quick-access panel this process has shown so far, whether still up or
+/// not: intersect them with the windows on screen to find the notices up.
+/// Any thread.
+pub fn notice_window_ids() -> Vec<u32> {
+    loop {
+        let n = unsafe { ffi::bugle_notice_windows(std::ptr::null_mut(), 0) }.max(0);
+        let mut ids = vec![0u32; n as usize];
+        let got = unsafe { ffi::bugle_notice_windows(ids.as_mut_ptr(), n) }.max(0);
+        // Another thread may have noted one in between: ask again.
+        if got <= n {
+            ids.truncate(got as usize);
+            return ids;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MediaItem
 // ---------------------------------------------------------------------------

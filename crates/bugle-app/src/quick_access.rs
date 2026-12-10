@@ -171,6 +171,9 @@ pub enum QuickEvent {
     /// Smoke test: how many panels are up, as the state machine and as the
     /// window layer count them.
     Count(std::sync::mpsc::Sender<(usize, usize)>),
+    /// Smoke test: close every panel up, as its close button would; answers
+    /// how many were closed.
+    CloseAll(std::sync::mpsc::Sender<usize>),
 }
 
 /// Something to toast after an action.
@@ -252,6 +255,10 @@ impl QuickAccess {
         self.shown.len()
     }
 
+    /// The generations of the panels up, oldest first.
+    pub fn generations(&self) -> Vec<u64> {
+        self.shown.iter().map(|s| s.generation).collect()
+    }
 
     /// Map a click to the action and its target and end that panel; the
     /// others stay. Clicks on a panel that has ended are ignored.
@@ -518,6 +525,7 @@ mod tests {
         assert_eq!(out, vec![gens[0]]);
         assert_eq!(q.count(), MAX_PANELS);
         assert!(!q.is_current(gens[0]) && q.is_current(gens[1]) && q.is_current(newest));
+        assert_eq!(q.generations(), [&gens[1..], &[newest]].concat(), "the panels up, oldest first");
         assert_eq!(q.on_choice(gens[0], PanelChoice::Close), None, "a pushed-out panel takes no clicks");
     }
 

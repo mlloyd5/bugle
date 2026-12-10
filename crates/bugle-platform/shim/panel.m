@@ -26,6 +26,8 @@ enum { BUGLE_PANEL_CLOSE = -1, BUGLE_PANEL_THUMBNAIL = -2 };
 
 // Set by bugle_toast_set_capturable (shim.m).
 extern _Atomic int32_t g_toast_capturable;
+// Notes a notice window's number (shim.m).
+void bugle_notice_window_note(NSInteger window_number);
 
 static const CGFloat kPanelHeight = 104;
 // Distance from the screen edges, and between stacked panels.
@@ -566,6 +568,13 @@ void bugle_panel_show_all(void) {
             [e.panel orderFrontRegardless];
         }
     }
+}
+
+/// Note panel `ident`'s window as a notice's (`bugle_notice_windows`, shim.m),
+/// once it is shown. A no-op when no such panel is up.
+void bugle_panel_note_window(uint64_t ident) {
+    BuglePanelEntry *e = panel_by_id(ident);
+    if (e.panel) bugle_notice_window_note(e.panel.windowNumber);
 }
 
 /// How many panels are up (hidden ones included).

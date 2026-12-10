@@ -307,15 +307,18 @@ impl VmSmoke {
 }
 
 /// Lists the screenshots the app took in the guest (copied back to `dir`)
-/// for a person to look at, and says which shots failed. Never an error:
-/// the pictures are for review, the smoke test's checks are elsewhere.
+/// for a person to look at, warns about shots that could not be taken or may
+/// miss what they were for, and names the shots that showed a toast or
+/// quick-access panel they are not about. Never an error itself: a shot
+/// that could not be taken does not fail the run, and one that showed a
+/// stray notice already failed it in the app (its exit status).
 fn report_screenshots(dir: &Path, log: &str) {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
     names.retain(|n| n.ends_with(".png"));
     names.sort();
-    let failed = failed_screenshots(log);
+    let (warnings, failures) = failed_screenshots(log);
     if names.is_empty() {
         errln!("warning: the smoke test saved no screenshots of the menu-bar UI (expected in {})", dir.display());
     } else {
@@ -324,18 +327,27 @@ fn report_screenshots(dir: &Path, log: &str) {
             outln!("  {n}");
         }
     }
-    for f in failed {
-        errln!("warning: {f}");
+    for w in warnings {
+        errln!("warning: {w}");
+    }
+    for f in failures {
+        errln!("screenshot check failed: {f}");
     }
 }
 
-/// The smoke log's lines about screenshots that failed or may miss what
-/// they were for.
-fn failed_screenshots(log: &str) -> Vec<&str> {
-    log.lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("smoke test: screenshot") && (l.contains("FAILED") || l.contains("may be missing") || l.contains("no menu")))
-        .collect()
+/// The smoke log's lines about screenshots: those that could not be taken or
+/// may miss what they were for (warnings), and those that showed a toast or
+/// quick-access panel they are not about, with the run's `screenshots
+/// FAILED` line (failures).
+fn failed_screenshots(log: &str) -> (Vec<&str>, Vec<&str>) {
+    let lines = log.lines().map(str::trim);
+    let failure = |l: &str| l.starts_with("smoke test: screenshots FAILED") || (l.starts_with("smoke test: screenshot ") && l.contains("not what the shot is about"));
+    let failures = lines.clone().filter(|l| failure(l)).collect();
+    let warnings = lines
+        .filter(|l| !failure(l))
+        .filter(|l| l.starts_with("smoke test: screenshot ") && (l.contains("FAILED") || l.contains("may be missing") || l.contains("no menu")))
+        .collect();
+    (warnings, failures)
 }
 
 /// The run directory of the VM called `name` (the same name).
@@ -1957,10 +1969,14 @@ case $(ps -o stat= -p "$FAKE_PID" 2>/dev/null) in ""|Z*) exit 1;; esac
         let log = "smoke test: screenshot 01-a: 2048×1536 px at 2× (status item at x 900, 60×24 pt; 1 window(s) of this app shown)\n\
                    smoke test: screenshot 02-b FAILED (no display); not a smoke-test failure\n\
                    smoke test: screenshot c: the menu closed before the capture finished, so it may be missing from the picture\n\
-                   smoke test: level meter: ok\n";
-        let f = failed_screenshots(log);
+                   smoke test: level meter: ok\n\
+                   smoke test: screenshot 03-d: on screen and not what the shot is about: window 110 at 648,588 360×104\n\
+                   smoke test: screenshots FAILED (03-d shows a toast or quick-access panel it is not about)\n";
+        let (w, f) = failed_screenshots(log);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("02-b") && w[1].contains("c:"), "{w:?}");
         assert_eq!(f.len(), 2, "{f:?}");
-        assert!(f[0].contains("02-b") && f[1].contains("c:"), "{f:?}");
+        assert!(f[0].contains("03-d: on screen") && f[1].starts_with("smoke test: screenshots FAILED"), "{f:?}");
     }
 
     #[test]

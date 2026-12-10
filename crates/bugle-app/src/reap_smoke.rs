@@ -205,7 +205,7 @@ fn on_screen(proxy: &Proxy, case: &str, told: &Told, before: &HashSet<u32>, shot
     if new.is_empty() {
         failures.push(format!("{case}: no {} on screen", told.shown.kind()));
     }
-    smoke_shots::shoot(shot);
+    smoke_shots::shoot_notices(shot, &new);
     match told.shown {
         Shown::Panel(generation) => {
             say(format!("{case}: quick-access panels (state, on screen) {:?}, panel {generation}", panel_count(proxy)));

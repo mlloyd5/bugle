@@ -37,6 +37,7 @@ extern "C" {
     fn bugle_panel_hide_all();
     fn bugle_panel_show_all();
     fn bugle_panel_count() -> i32;
+    fn bugle_panel_note_window(id: u64);
     fn bugle_panel_hovered() -> i32;
     fn bugle_reveal_path(path: *const c_char);
     fn bugle_open_with(path: *const c_char, bundle_id: *const c_char, err: *mut c_char, err_len: usize) -> i32;
@@ -135,6 +136,8 @@ pub fn panel_show(
         drop(unsafe { Box::from_raw(ctx as *mut Handler) });
         bail!("could not show the quick-access panel");
     }
+    // So the smoke test can tell this window is a notice's.
+    unsafe { bugle_panel_note_window(id) };
     Ok(())
 }
 

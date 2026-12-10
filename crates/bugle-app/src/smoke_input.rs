@@ -305,6 +305,8 @@ fn video_editor(proxy: &Proxy, c: &mut Checks) {
         c.check(&format!("⌘W closes the window (key route {route:?})"), closed, format!("after {:.1}s", t0.elapsed().as_secs_f64()));
     }
     cleanup();
+    // The export's quick-access panel goes with the step.
+    crate::quick_panel::smoke_clear(proxy, "input", usize::from(std::env::var_os("BUGLE_SMOKE_SAVE").is_some()));
 }
 
 /// The markup editor on a synthetic image: pick the rectangle tool with its
