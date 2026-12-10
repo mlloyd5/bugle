@@ -140,7 +140,7 @@ enum AppEvent {
     AudioPrompt(audio_menu::Field, Option<String>),
     /// Open the status menu and sample it (`--smoke-test`).
     MeterProbe(meter_smoke::ProbeRequest),
-    /// Click or re-read *Open at Login* and report what it shows
+    /// Toggle or re-read *Open at Login* and report what it shows
     /// (`--smoke-test`).
     LoginItem(login_smoke::Request),
     Quit,

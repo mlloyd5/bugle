@@ -193,9 +193,10 @@ fn panel_count(proxy: &Proxy) -> Option<(usize, usize)> {
 /// Check that the notice `told` is on screen (a window of this app's at the
 /// toast level, which a quick-access panel is too, that was not in
 /// `before`: a hidden panel or toast is not listed), take shot `shot` of it,
-/// and take it down: the panel is closed, a toast waited out (gone in 5 s)
-/// unless `last`, so it is not in the next case's pictures.
-fn on_screen(proxy: &Proxy, case: &str, told: &Told, before: &HashSet<u32>, shot: &str, last: bool) -> Vec<String> {
+/// and take it down: the panel is closed, a toast waited out (gone in 5 s),
+/// so it is not in the next case's pictures, nor in those of the step after
+/// this one.
+fn on_screen(proxy: &Proxy, case: &str, told: &Told, before: &HashSet<u32>, shot: &str) -> Vec<String> {
     let mut failures = Vec::new();
     // Let it fade in and draw.
     std::thread::sleep(Duration::from_millis(500));
@@ -214,13 +215,12 @@ fn on_screen(proxy: &Proxy, case: &str, told: &Told, before: &HashSet<u32>, shot
                 failures.push(format!("{case}: the panel did not close (panels {:?})", panel_count(proxy)));
             }
         }
-        Shown::Toast | Shown::ErrorToast if !last => {
+        Shown::Toast | Shown::ErrorToast => {
             let t = Instant::now();
             while new.iter().any(|id| smoke_shots::toast_ids().contains(id)) && t.elapsed() < Duration::from_secs(7) {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        Shown::Toast | Shown::ErrorToast => {}
     }
     failures
 }
@@ -404,7 +404,7 @@ fn saved_case(engine: &Engine, proxy: &Proxy, quick: bool, out: &Path) -> Result
     if m.failure.is_some() {
         failures.push(format!("{CASE}: the recording has a failure: {:?}", m.failure));
     }
-    failures.extend(on_screen(proxy, CASE, &told, &before, "reap-saved", false));
+    failures.extend(on_screen(proxy, CASE, &told, &before, "reap-saved"));
     Ok(failures)
 }
 
@@ -438,7 +438,7 @@ fn stopped_early_case(engine: &Engine, proxy: &Proxy, quick: bool, out: &Path) -
         Ok(i) => say(format!("{CASE}: kept {} {}×{} {:.1}s", out.display(), i.width, i.height, i.duration)),
         Err(e) => failures.push(format!("{CASE}: what was captured is not a readable movie: {e:#}")),
     }
-    failures.extend(on_screen(proxy, CASE, &told, &toasts, "reap-stopped-early", false));
+    failures.extend(on_screen(proxy, CASE, &told, &toasts, "reap-stopped-early"));
     Ok(failures)
 }
 
@@ -465,7 +465,7 @@ fn failed_case(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<Vec<String>
     if saved(engine, out).is_some() || out.exists() {
         failures.push(format!("{CASE}: {} was saved", out.display()));
     }
-    failures.extend(on_screen(proxy, CASE, &told, &toasts, "reap-failed", true));
+    failures.extend(on_screen(proxy, CASE, &told, &toasts, "reap-failed"));
     Ok(failures)
 }
 

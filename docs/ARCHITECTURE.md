@@ -655,7 +655,9 @@ and the *Recording failed: no frames were captured* error toast for a GIF
 with a `max_seconds` of 0, which stops before its first frame (also what
 `record_stop` then returns). Quick-access panels, like toasts, are let into
 screen captures while the smoke test takes screenshots. The notices are noted
-for the step only while it runs.
+for the step only while it runs. The reap-notice step takes its own notices
+down (each panel closed, each toast waited out, the last one too), so the
+pictures of the *Open at Login* step after it show none.
 When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a
