@@ -1,10 +1,11 @@
 // Bugle quick-access panels.
 //
 // Non-activating floating panels shown by the menu-bar app after a capture:
-// the thumbnail, two lines of text, a row of buttons and a close button. A
-// panel owns no policy: every click is reported to Rust through a callback and
-// the panel closes. Which buttons exist, what they do and when a panel times
-// out are decided by `bugle-app` (`quick_access.rs`).
+// the thumbnail, a title, a subtitle on one or two lines, a row of buttons
+// and a close button. A panel owns no policy: every click is reported to
+// Rust through a callback and the panel closes. Which buttons exist, what
+// they do and when a panel times out are decided by `bugle-app`
+// (`quick_access.rs`).
 //
 // Several panels stack up: the newest sits in the corner and the older ones
 // move away from it (up from a bottom corner, down from a top one), sliding
@@ -215,6 +216,170 @@ static BuglePanelButton *make_button(NSString *title, NSString *symbol, int32_t 
     return b;
 }
 
+static CGFloat text_width(NSString *s, NSDictionary *attrs) { return ceil([s sizeWithAttributes:attrs].width); }
+
+/// The ranges of `s`'s composed characters, so a cut never splits one.
+static NSArray<NSValue *> *composed_ranges(NSString *s) {
+    NSMutableArray<NSValue *> *out = [NSMutableArray array];
+    for (NSUInteger i = 0; i < s.length;) {
+        NSRange r = [s rangeOfComposedCharacterSequenceAtIndex:i];
+        [out addObject:[NSValue valueWithRange:r]];
+        i = NSMaxRange(r);
+    }
+    return out;
+}
+
+/// The largest `n` in 0...`max` for which `fits(n)` holds, taking `fits` to
+/// hold up to some `n` and not past it (`fits(0)` is assumed). A binary
+/// search, so a long subtitle is measured a few times, not once per
+/// character.
+static NSUInteger largest_fitting(NSUInteger max, BOOL (^fits)(NSUInteger)) {
+    NSUInteger lo = 0, hi = max;
+    while (lo < hi) {
+        NSUInteger mid = lo + (hi - lo + 1) / 2;
+        if (fits(mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+/// `s` cut in the middle with an ellipsis to fit `w` (whole when it fits),
+/// so a file name keeps its extension and a URL its last part.
+static NSString *truncate_middle(NSString *s, NSDictionary *attrs, CGFloat w) {
+    if (text_width(s, attrs) <= w) return s;
+    NSArray<NSValue *> *cs = composed_ranges(s);
+    NSString * (^cut)(NSUInteger) = ^NSString *(NSUInteger keep) {
+        NSUInteger head = (keep + 1) / 2, tail = keep - head;
+        NSString *h = head ? [s substringToIndex:NSMaxRange(cs[head - 1].rangeValue)] : @"";
+        NSString *t = tail ? [s substringFromIndex:cs[cs.count - tail].rangeValue.location] : @"";
+        return [NSString stringWithFormat:@"%@…%@", h, t];
+    };
+    NSUInteger keep = largest_fitting(cs.count - 1, ^BOOL(NSUInteger k) { return text_width(cut(k), attrs) <= w; });
+    return cut(keep);
+}
+
+/// `s` cut at the end with an ellipsis to fit `w` (whole when it fits).
+static NSString *truncate_tail(NSString *s, NSDictionary *attrs, CGFloat w) {
+    if (text_width(s, attrs) <= w) return s;
+    NSArray<NSValue *> *cs = composed_ranges(s);
+    NSString * (^cut)(NSUInteger) = ^NSString *(NSUInteger keep) {
+        NSString *h = keep ? [s substringToIndex:NSMaxRange(cs[keep - 1].rangeValue)] : @"";
+        h = [h stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        return [h stringByAppendingString:@"…"];
+    };
+    NSUInteger keep = largest_fitting(cs.count - 1, ^BOOL(NSUInteger k) { return text_width(cut(k), attrs) <= w; });
+    return cut(keep);
+}
+
+/// Split `s` (trimmed) where a line `w` wide has to end: at a line-break
+/// opportunity (between words, after a `/` in a URL), else between
+/// characters. With `fill`, a break that would leave the line less than
+/// 60% full is not taken and the line is filled to the character instead
+/// (for a file name or URL, which is cut anyway). `first` gets the line,
+/// `rest` what is left (both trimmed).
+static void wrap_line(NSString *s, NSDictionary *attrs, CGFloat w, BOOL fill, NSString **first, NSString **rest) {
+    NSCharacterSet *ws = [NSCharacterSet whitespaceCharacterSet];
+    NSArray<NSValue *> *cs = composed_ranges(s);
+    // How many characters fit (at least one goes on the line), and the
+    // index of the first that does not.
+    NSUInteger n = largest_fitting(cs.count, ^BOOL(NSUInteger k) {
+      return !k || text_width([s substringToIndex:NSMaxRange(cs[k - 1].rangeValue)], attrs) <= w;
+    });
+    if (n == 0 && cs.count) n = 1;
+    NSUInteger fit = n ? NSMaxRange(cs[n - 1].rangeValue) : 0;
+    NSUInteger cut = fit;
+    if (fit < s.length && ![ws characterIsMember:[s characterAtIndex:fit]] &&
+        !(fit > 0 && [ws characterIsMember:[s characterAtIndex:fit - 1]])) {
+        // Inside a word. `lineBreakBeforeIndex:` gives a break strictly
+        // before its index, so ask past the first character that does not
+        // fit: a break right before it (after a `/` or `-`) counts too.
+        NSAttributedString *as = [[NSAttributedString alloc] initWithString:s attributes:attrs];
+        NSUInteger b = [as lineBreakBeforeIndex:NSMaxRange(cs[n].rangeValue) withinRange:NSMakeRange(0, s.length)];
+        if (b != NSNotFound && b > 0 && b <= fit) cut = b;
+        if (fill && cut < fit) {
+            NSString *line = [[s substringToIndex:cut] stringByTrimmingCharactersInSet:ws];
+            if (text_width(line, attrs) < 0.6 * w) cut = fit;
+        }
+    }
+    *first = [[s substringToIndex:cut] stringByTrimmingCharactersInSet:ws];
+    *rest = [[s substringFromIndex:cut] stringByTrimmingCharactersInSet:ws];
+}
+
+/// The subtitle as the one or two lines it is drawn on, each fitting `w`.
+///
+/// A plain subtitle (a file name, a URL) is one line when it fits; else it
+/// wraps once and the second line is cut in the middle, so a long file name
+/// still shows its extension.
+///
+/// A subtitle with a line break is a message and a detail ("{Reason}.\nSaved
+/// {file}"). The message is never cut in the middle: it wraps onto the
+/// second line when it has to and is cut at its end when two lines are not
+/// enough. The detail follows it, on the same line when both fit, else on
+/// the second line or after the message's end there, cut in the middle when
+/// it must; when too little room is left for it, it is dropped. The
+/// tooltip has it all.
+static NSArray<NSString *> *subtitle_lines(NSString *text, NSDictionary *attrs, CGFloat w) {
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSPredicate *nonEmpty = [NSPredicate predicateWithFormat:@"length > 0"];
+    NSString * (^squeeze)(NSString *) = ^NSString *(NSString *t) {
+      return [[[t componentsSeparatedByCharactersInSet:ws] filteredArrayUsingPredicate:nonEmpty] componentsJoinedByString:@" "];
+    };
+    NSRange nl = [text rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]];
+    NSString *msg = text, *detail = @"";
+    if (nl.location != NSNotFound) {
+        msg = [[text substringToIndex:nl.location] stringByTrimmingCharactersInSet:ws];
+        detail = squeeze([text substringFromIndex:NSMaxRange(nl)]);
+    } else {
+        msg = [text stringByTrimmingCharactersInSet:ws];
+    }
+    if (!msg.length || !detail.length) {
+        // Only one part: a plain subtitle.
+        NSString *only = msg.length ? msg : detail;
+        if (text_width(only, attrs) <= w) return @[ only ];
+        NSString *first, *rest;
+        wrap_line(only, attrs, w, YES, &first, &rest);
+        return rest.length ? @[ first, truncate_middle(rest, attrs, w) ] : @[ first ];
+    }
+    NSString *joined = [NSString stringWithFormat:@"%@ %@", msg, detail];
+    if (text_width(joined, attrs) <= w) return @[ joined ];
+    if (text_width(msg, attrs) <= w) return @[ msg, truncate_middle(detail, attrs, w) ];
+    NSString *first, *rest;
+    wrap_line(msg, attrs, w, NO, &first, &rest);
+    NSString *lead = [rest stringByAppendingString:@" "];
+    NSString *line2 = [lead stringByAppendingString:detail];
+    if (text_width(line2, attrs) <= w) return @[ first, line2 ];
+    // The detail cut in the middle when a good part of the line is left for
+    // it, else none of it.
+    CGFloat room = w - text_width(lead, attrs);
+    if (room >= 0.4 * w) return @[ first, [lead stringByAppendingString:truncate_middle(detail, attrs, room)] ];
+    return @[ first, truncate_tail(rest, attrs, w) ];
+}
+
+/// The subtitle's font.
+static NSDictionary *subtitle_attrs(void) { return @{NSFontAttributeName : [NSFont systemFontOfSize:11]}; }
+
+/// For `bugle-platform`'s tests: the lines `subtitle` is drawn on when they
+/// may be `width` points wide (joined by line breaks; free with
+/// `bugle_free`), and the width of `text` in the subtitle's font. Text
+/// measuring only: no window, any thread.
+char *bugle_panel_subtitle_lines(const char *subtitle, double width) {
+    @autoreleasepool {
+        NSString *s = subtitle ? ([NSString stringWithUTF8String:subtitle] ?: @"") : @"";
+        NSString *out = [subtitle_lines(s, subtitle_attrs(), width) componentsJoinedByString:@"\n"];
+        return strdup(out.UTF8String ?: "");
+    }
+}
+
+double bugle_panel_subtitle_width(const char *text) {
+    @autoreleasepool {
+        NSString *s = text ? ([NSString stringWithUTF8String:text] ?: @"") : @"";
+        return text_width(s, subtitle_attrs());
+    }
+}
+
 /// Show panel `ident` (non-zero) in front of the stack, replacing a panel
 /// with the same id. Returns 1, or 0 without taking `ctx` when the
 /// arguments are unusable. While the stack is hidden, the new panel joins it
@@ -305,13 +470,24 @@ int32_t bugle_panel_show(uint64_t ident, const uint8_t *png, size_t len, const c
         t.lineBreakMode = NSLineBreakByTruncatingTail;
         t.frame = NSMakeRect(tx, height - pad - 18, textW, 18);
         [root addSubview:t];
-        NSTextField *s = [NSTextField labelWithString:subtitle ? [NSString stringWithUTF8String:subtitle] : @""];
-        s.font = [NSFont systemFontOfSize:11];
+        // The subtitle: one line, or two when it does not fit (in the room
+        // between the title and the buttons), laid out by `subtitle_lines`.
+        NSString *sub = subtitle ? ([NSString stringWithUTF8String:subtitle] ?: @"") : @"";
+        NSDictionary *subAttrs = subtitle_attrs();
+        CGFloat subW = textW + 20;
+        // The label's own padding takes 2 points on each side.
+        NSArray<NSString *> *lines = subtitle_lines(sub, subAttrs, subW - 4);
+        NSTextField *s = [NSTextField labelWithString:[lines componentsJoinedByString:@"\n"]];
+        s.font = subAttrs[NSFontAttributeName];
         s.textColor = [NSColor colorWithWhite:1 alpha:0.75];
-        s.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        s.frame = NSMakeRect(tx, height - pad - 36, textW + 20, 16);
-        // The whole line on hover, when it is cut short.
-        s.toolTip = s.stringValue;
+        s.lineBreakMode = NSLineBreakByClipping;
+        s.maximumNumberOfLines = 2;
+        CGFloat lineH = 14;
+        s.frame = NSMakeRect(tx, height - pad - 36 - lineH * (lines.count - 1), subW, 16 + lineH * (lines.count - 1));
+        // The whole subtitle on hover, when it is cut short, and for
+        // VoiceOver.
+        s.toolTip = sub;
+        [s setAccessibilityValue:sub];
         [root addSubview:s];
 
         CGFloat bx = tx;
