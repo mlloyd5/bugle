@@ -617,11 +617,20 @@ recording stopped from the menu: a *Recording stopped early* notice (the
 reason without the title's "the capture stream stopped", then the file name,
 which the panel leaves out when the reason needs both lines; clicking opens the file) when `MediaItem::failure`
 is set; otherwise the usual *Recording saved* notice for a recording the
-app's own worker started (the app remembers its output path from the
-Record action's `Done` until it is stopped or reaped: a menu GIF at its cap,
-or a system-recorder video that exited), and nothing for an Agent API
-caller's recording that stopped at its `max_seconds` (that caller collects
-it). Both go to the quick-access panel or a toast, as a Stop's notice does.
+app's own worker started (a menu GIF at its cap, or a system-recorder video
+that exited), and nothing for an Agent API caller's recording that stopped
+at its `max_seconds` (that caller collects it). Both go to the quick-access
+panel or a toast, as a Stop's notice does. With `AppEvent::RecordStarted`,
+sent before the Record action's `Done`, the worker tells the app which
+recording it started: its file and start time
+(`recording_view::OwnRecording`, from the status the start returned). The
+app keeps it while the engine's status shows that same file and start
+(`recording_view::still_own`, checked on each recording change and tick and
+when a reap begins, before the reap, so a `[sync]` that moves the saved file
+does not matter), and forgets it once the engine no longer holds it (the
+app's own Stop or an Agent API `record_stop` took it, or a `record_start`
+finalised it and started another, even one to the same file), when it
+begins to reap it, and in any case when its Stop action finishes.
 A reap that could not finalise the recording gets an error toast
 (`recording_view::reap_failed`: *Recording failed: <why>*, unless the error
 already says "recording failed"). The
@@ -825,9 +834,10 @@ still a device to record while nothing plays on the host and the host
 microphone is not attached. Readiness is `tart exec <vm> test -e
 "/Volumes/My Shared Files/run/run.sh"` (agent up, user logged in, shares
 mounted). The script copies the bundle off the share, records the
-screen-capture approvals, runs the app, tees the log into the share and
-`ditto`s the run directory back; the host enforces the time limit and a `Vm`
-guard stops and deletes the clone on every exit path. The approvals
+screen-capture approvals, quits apps macOS reopened at login, runs the app,
+tees the log into the share and `ditto`s the run directory back; the host
+enforces the time limit and a `Vm` guard stops and deletes the clone on every
+exit path. The approvals
 (`approve_capture_lines`, in the run script and in `--prepare`): a process
 `tart exec` starts has the guest agent as its responsible process, so
 `replayd` attributes Bugle's captures to `tart-guest-agent` and, with no
@@ -841,8 +851,22 @@ ignores one it cannot parse), and restarts `replayd` with `launchctl
 kickstart -k` (it keeps the approvals in memory and writes them back, and a
 SIGTERM waits for its open transactions). It runs only on guests from macOS
 26, the format checked; failures print `warning:` lines and never stop the
-run. The run script tees the step's output to `approve.log` in the share, and
-the host repeats its warnings.
+run. Next, in the run script only and on any guest version (it has been run
+on macOS 26 only), `quit_restored_apps_lines` ends the apps in
+`RESTORED_APPS` (Terminal) that macOS reopened at login: the base image was
+shut down with a Terminal window open, and every login of the golden image
+reopens it. It waits about 30 s at most for Finder (in every boot looked at,
+Terminal's pid preceded Finder's and launchd was its parent), sends each
+running app SIGTERM (no AppleScript `quit`: the guest agent has no Automation
+grant, and its prompt could land in the pictures), prints a line per app
+(quit, or not running) and warns if one is still running about 3 s later.
+`--prepare` does not try to stop the reopening: on a clone, ending Terminal
+with SIGTERM before a clean `tart stop`, with or without loginwindow's
+`TALLogoutSavesState` set to false, did not stop it. Terminal's saved state
+is in `~/Library/Daemon Containers/<uuid>/Data/Library/Saved Application
+State/` (`ApplicationMapping.plist` there names it); removing that entry in
+`--prepare` has not been tried. The run script tees both steps' output to
+`approve.log` in the share, and the host repeats their warnings.
 
 Signals (`interrupt.rs`): commands that own a VM or run the host smoke test
 install SIGINT, SIGTERM, SIGHUP and SIGQUIT handlers that only record the
