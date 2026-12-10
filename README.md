@@ -132,7 +132,7 @@ when the run fails, times out or is stopped with Ctrl-C (kept with
 `BUGLE_SMOKE_KEEP=1`). The app's opt-ins pass through from your environment:
 `BUGLE_SMOKE_CLIPBOARD=1` pastes through the real clipboard,
 `BUGLE_SMOKE_MICROPHONE=1` records the microphone, `BUGLE_SMOKE_SAVE=1` saves
-and exports (into the throwaway folder), `BUGLE_SMOKE_SCREENSHOTS=<folder>`
+and exports (into the throwaway folder) and `BUGLE_SMOKE_SCREENSHOTS=<folder>`
 saves pictures of the menu-bar UI. `BUGLE_SMOKE_LOGIN_ITEM=1` turns on the
 *Open at Login* step, which registers the bundle under test as a login item of
 the account and unregisters it again; it runs only in a virtual machine
@@ -142,7 +142,7 @@ the VM, registering makes macOS show its own *Login Item Added*
 notification, a registration that waits for approval opens System Settings,
 and the status ends `NotRegistered` (it starts as `NotFound`). From the release bundle the run took about
 40 s on a Mac before the reap-notice step was added (which adds about 10 s
-in the VM, where the whole run now takes about 80 s with the *Open at Login*
+in the VM, where the whole run now takes about 90 s with the *Open at Login*
 step); after 180 s the app and
 anything it started are stopped and the run fails with a "timed out" error
 (`BUGLE_SMOKE_TIMEOUT=<seconds>` changes the limit, and a bad value fails
@@ -332,7 +332,9 @@ the quick-access panel saying *Recording saved* for the app's own recording,
 the one saying *Recording stopped early* for a recording whose capture
 failed, and the error toast *Recording failed: no frames were captured*; last,
 the open menu with *Open at Login* checked once registered, and unchecked once
-unregistered. Each is the
+unregistered. The two *Open at Login* pictures also show, behind the menu, the
+*Login Item Added* notification macOS puts up; it is not the app's, and
+nothing checks it. Each is the
 whole guest display, `-bar` (the rightmost 400 points of the menu bar, the
 same strip of the display in every shot, so the timer's width can be compared)
 and, while a menu or toast is
@@ -389,11 +391,12 @@ untouched) and `verify --smoke-vm` have run end to end with an ad-hoc
 host-architecture bundle; with `--universal`, `--dmg` or `--notarize` they
 have not. The run fails if the app fails, if it takes
 longer than `BUGLE_SMOKE_TIMEOUT` plus a minute for the copies, if the VM is not
-ready within `BUGLE_SMOKE_VM_BOOT_TIMEOUT` (300 s), or if the recording step
-was skipped for lack of Screen Recording access. Nothing is downloaded on its
+ready within `BUGLE_SMOKE_VM_BOOT_TIMEOUT` (300 s), if the recording step
+was skipped for lack of Screen Recording access, or if the *Open at Login*
+step was skipped. Nothing is downloaded on its
 own: a missing `tart` or image is an error naming the command to run. With the
-build cached, a run takes about 100–120 s on an M-series Mac: the VM is ready
-after 25–45 s and the smoke test takes about 80 s.
+build cached, a run takes about two minutes on an M-series Mac: the VM is ready
+after 20–45 s and the smoke test takes about 90 s.
 
 ## Permissions
 
