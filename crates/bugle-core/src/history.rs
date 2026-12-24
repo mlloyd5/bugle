@@ -49,7 +49,7 @@ use crate::BugleError;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -207,8 +207,24 @@ impl History {
     fn append(&self, line: &[u8]) -> Result<()> {
         let _g = self.lock.lock().unwrap();
         let _fl = self.lock_exclusive()?;
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        f.write_all(line)?;
+        self.append_locked(line)
+    }
+
+    /// [`History::append`] for a caller that holds both locks. A last line
+    /// that was cut short (a full disk, a crash) is ended first, so it does
+    /// not swallow this one.
+    fn append_locked(&self, line: &[u8]) -> Result<()> {
+        let mut f = OpenOptions::new().create(true).read(true).append(true).open(&self.path)?;
+        let mut last = [b'\n'];
+        if f.metadata()?.len() > 0 {
+            f.seek(SeekFrom::End(-1))?;
+            f.read_exact(&mut last)?;
+        }
+        if last == [b'\n'] {
+            f.write_all(line)?;
+        } else {
+            f.write_all(&[b"\n", line].concat())?;
+        }
         Ok(())
     }
 
@@ -244,8 +260,11 @@ impl History {
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut deleted: HashMap<String, UserDelete> = HashMap::new();
         let mut lines = 0;
-        for line in BufReader::new(f).lines() {
+        // Bytes, not `lines()`: a line cut inside a character is then one
+        // bad line to skip rather than the end of the whole history.
+        for line in BufReader::new(f).split(b'\n') {
             let line = line?;
+            let line = String::from_utf8_lossy(&line);
             if line.trim().is_empty() {
                 continue;
             }
@@ -406,8 +425,7 @@ impl History {
             return Ok(candidates);
         }
         let buf: String = candidates.iter().map(|m| format!("{TOMBSTONE}{}\n", m.id)).collect();
-        let mut f = OpenOptions::new().append(true).open(&self.path)?;
-        f.write_all(buf.as_bytes())?;
+        self.append_locked(buf.as_bytes())?;
         Ok(candidates)
     }
 
@@ -440,12 +458,21 @@ impl History {
         }
     }
 
+    /// The newest item whose file is still there, so `latest` keeps working
+    /// after the newest capture went to the Trash. When no item has its file,
+    /// the newest one, for the caller to report as missing.
     pub fn latest(&self) -> Result<Option<MediaItem>> {
-        Ok(self.all()?.into_iter().last())
+        let mut items = self.all()?;
+        let i = items.iter().rposition(|m| !matches!(m.path.try_exists(), Ok(false))).or(items.len().checked_sub(1));
+        Ok(i.map(|i| items.swap_remove(i)))
     }
 
     /// Remove from history and optionally delete the file on disk (and its
-    /// cursor event track). The id is resolved like [`History::get`].
+    /// cursor event track). The id is resolved like [`History::get`]; the
+    /// `latest` and `last` that name a source elsewhere are refused, since
+    /// what they mean can change before the delete runs. So is removing the
+    /// file of an entry with a relative path (written by older builds): from
+    /// another directory it would name some other file.
     ///
     /// Writes a tombstone and a marker (see the module docs), so a sync
     /// moving the file meanwhile leaves the entry deleted. The entry is read
@@ -454,16 +481,27 @@ impl History {
     /// removed here, one that records later sees the marker and removes the
     /// moved file itself ([`SyncRecord::Deleted`]).
     pub fn delete(&self, id: &str, remove_file: bool) -> Result<bool> {
+        if matches!(id.trim(), "latest" | "last") {
+            return Err(BugleError::Invalid(format!("delete needs an explicit media id, not '{}'", id.trim())).into());
+        }
         let item = match self.get(id)? {
             Some(m) => m,
             None => return Ok(false),
         };
+        if remove_file && !item.path.is_absolute() {
+            return Err(BugleError::Invalid(format!(
+                "{} was recorded with the relative path {}, which may name another file here; delete the entry alone and remove the file yourself",
+                item.id,
+                item.path.display()
+            ))
+            .into());
+        }
         let item = self.tombstone_by_user(item, remove_file)?;
         if remove_file {
             // The cursor event track belongs to the file. A file already
             // gone is fine: removed by hand, or moved by a sync that will see
             // the marker and remove it there.
-            for p in std::iter::once(&item.path).chain(item.events.as_ref()) {
+            for p in std::iter::once(&item.path).chain(item.events.as_ref()).filter(|p| p.is_absolute()) {
                 match std::fs::remove_file(p) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                         return Err(e).with_context(|| format!("removing {}", p.display()))
@@ -484,8 +522,7 @@ impl History {
         let item = self.read_unlocked()?.items.into_iter().find(|m| m.id == found.id).unwrap_or(found);
         let marker = UserDelete { remove_file, at: Some(chrono::Utc::now()) };
         let buf = format!("{TOMBSTONE}{}\n{}", item.id, marker.line(&item.id));
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        f.write_all(buf.as_bytes())?;
+        self.append_locked(buf.as_bytes())?;
         Ok(item)
     }
 
@@ -517,8 +554,7 @@ impl History {
         };
         let mut buf = serde_json::to_vec(item)?;
         buf.push(b'\n');
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
-        f.write_all(&buf)?;
+        self.append_locked(&buf)?;
         Ok(outcome)
     }
 }
@@ -629,6 +665,105 @@ mod tests {
         assert_eq!(text.lines().count(), 3);
         assert_eq!(text.lines().nth(1), Some("DELETE aaaa00000001"));
         assert!(text.lines().nth(2).unwrap().starts_with("DELETE aaaa00000001 user 20"), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A line cut short (full disk, power loss) swallowed the record after
+    /// it, and one cut inside a character failed every later read.
+    #[test]
+    fn a_torn_last_line_costs_only_itself() {
+        let dir = temp_dir();
+        let path = dir.join("history.jsonl");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut whole = item("aaaa00000001");
+        whole.source = Some("window 1 — App".into());
+        let whole = serde_json::to_vec(&whole).unwrap();
+        // Inside the three-byte dash.
+        let inside = whole.windows(3).position(|w| w == "—".as_bytes()).unwrap() + 1;
+        // A live record first, so that opening does not compact the torn one away.
+        let mut first = serde_json::to_vec(&item("ffff00000000")).unwrap();
+        first.push(b'\n');
+        for cut in [1, 20, inside, whole.len()] {
+            std::fs::write(&path, [&first, &whole[..cut]].concat()).unwrap();
+            let h = History::open(&path).unwrap();
+            let kept: &[&str] = if cut == whole.len() { &["ffff00000000", "aaaa00000001"] } else { &["ffff00000000"] };
+            assert_eq!(ids(&h.all().unwrap()), kept, "cut at {cut}");
+            h.push(&item("bbbb00000002")).unwrap();
+            assert_eq!(ids(&h.all().unwrap()), [kept, &["bbbb00000002"]].concat(), "cut at {cut}");
+            let text = std::fs::read(&path).unwrap();
+            assert_eq!(text.iter().filter(|b| **b == b'\n').count(), 3, "one line ended, one added");
+
+            // Every other writer ends a torn line too.
+            let tear = || std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"id\":\"\xe2\x80").unwrap();
+            tear();
+            h.delete("bbbb00000002", false).unwrap();
+            assert_eq!(ids(&h.all().unwrap()), kept);
+            h.push(&old_item("cccc00000003", &dir.join("gone.png"))).unwrap();
+            tear();
+            assert_eq!(ids(&h.prune_missing(false).unwrap()), ["cccc00000003"]);
+            assert_eq!(ids(&h.all().unwrap()), kept);
+            let mut synced = item("dddd00000004");
+            h.push(&synced).unwrap();
+            tear();
+            synced.url = Some("https://example.invalid/x".into());
+            assert_eq!(h.record_synced(&synced, false).unwrap(), SyncRecord::Updated);
+            assert_eq!(h.get("dddd00000004").unwrap().unwrap().url, synced.url);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn latest_skips_items_whose_file_is_gone() {
+        let dir = temp_dir();
+        let h = History::open(dir.join("history.jsonl")).unwrap();
+        assert!(h.latest().unwrap().is_none());
+        let (a, b, c) = (dir.join("a.png"), dir.join("b.png"), dir.join("c.png"));
+        for (id, p) in [("aaaa00000001", &a), ("bbbb00000002", &b), ("cccc00000003", &c)] {
+            std::fs::write(p, b"x").unwrap();
+            h.push(&item_at(id, p)).unwrap();
+        }
+        let latest = || h.latest().unwrap().unwrap().id;
+        assert_eq!(latest(), "cccc00000003");
+        // At once, without the grace period of `recent`: it cannot be used.
+        std::fs::remove_file(&c).unwrap();
+        assert_eq!(latest(), "bbbb00000002");
+        std::fs::remove_file(&b).unwrap();
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(latest(), "cccc00000003", "with no file left, the newest is reported missing");
+        std::fs::write(&b, b"x").unwrap();
+        assert_eq!(latest(), "bbbb00000002", "put back from the Trash");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_wants_an_explicit_id() {
+        let dir = temp_dir();
+        let h = History::open(dir.join("history.jsonl")).unwrap();
+        h.push(&item("aaaa00000001")).unwrap();
+        for id in ["latest", "last", " latest "] {
+            let e = h.delete(id, true).unwrap_err();
+            assert!(is_invalid(&e) && e.to_string().contains("explicit media id"), "{e}");
+        }
+        assert_eq!(h.all().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `delete --file` run elsewhere removed whatever had the same relative
+    /// path there.
+    #[test]
+    fn delete_never_removes_a_relative_path() {
+        let dir = temp_dir();
+        let h = History::open(dir.join("history.jsonl")).unwrap();
+        // Relative to the test's working directory, and present there.
+        let local = tempfile::Builder::new().prefix("bugle-delete-test-").tempfile_in(".").unwrap();
+        let name = Path::new(local.path().file_name().unwrap());
+        assert!(name.is_relative() && name.exists());
+        h.push(&item_at("aaaa00000001", name)).unwrap();
+        let e = h.delete("aaaa00000001", true).unwrap_err();
+        assert!(is_invalid(&e) && e.to_string().contains("relative path"), "{e}");
+        assert!(name.exists() && h.all().unwrap().len() == 1, "nothing was touched");
+        assert!(h.delete("aaaa00000001", false).unwrap(), "the entry alone can go");
+        assert!(name.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
