@@ -544,7 +544,7 @@ pub struct MarkupArgs {
     #[arg(long, value_name = "X,Y,W,H")]
     pub crop: Option<String>,
     /// Background around the image: sunset, ocean, forest, candy, mono, midnight, peach, mint,
-    /// a colour like `#336699`, `gradient:#a,#b[,angle]`, or none.
+    /// a colour like `#336699`, `gradient:#a,#b[,angle]`, none, or auto (`[markup] background` in the config).
     #[arg(long, value_name = "BACKGROUND", value_parser = parse_background)]
     pub canvas: Option<String>,
     /// Space between the image and the edge of the background, in pixels [default: 48 with --canvas].
@@ -575,7 +575,7 @@ pub struct PinArgs {
     /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
     #[arg(default_value = "latest")]
     pub source: String,
-    /// Where to put it, in screen points; a width and height of 0 keep the image's own size [default: top right].
+    /// Where to put it, in screen points; a negative X or Y means the top right corner, a width and height of 0 the image's own size [default: top right].
     #[arg(long, value_name = "X,Y,W,H", allow_hyphen_values = true)]
     pub at: Option<String>,
     /// How opaque it is, from 0 to 1.
@@ -635,9 +635,13 @@ fn load_config(given: Option<&Path>) -> Result<Config> {
 /// the background out.
 fn parse_background(s: &str) -> Result<String> {
     let name = s.trim();
+    // Resolved by the engine, which knows the config; it matches lower case.
+    if name.eq_ignore_ascii_case("auto") {
+        return Ok("auto".into());
+    }
     let none = name.is_empty() || name.eq_ignore_ascii_case("none");
     if !none && bugle_markup::Background::Named(name.into()).resolve().is_none() {
-        bail!("unknown background '{s}'; use a preset name, a colour like #336699, gradient:#a,#b or none (see --help)");
+        bail!("unknown background '{s}'; use a preset name, a colour like #336699, gradient:#a,#b, none or auto (see --help)");
     }
     Ok(name.to_string())
 }
@@ -657,6 +661,12 @@ fn warn_odd_image_extension(output: Option<&str>) {
     if let Some(w) = odd_image_extension(output) {
         eprintln!("{w}");
     }
+}
+
+/// The token `bugle serve` requires. An empty one, such as a BUGLE_TOKEN left
+/// blank in a script, does not switch off the token in the config.
+fn api_token(given: Option<String>, config: Option<&str>) -> Option<String> {
+    given.filter(|t| !t.is_empty()).or_else(|| config.map(str::to_string))
 }
 
 /// What `bugle serve` says when it starts without a token.
@@ -1204,7 +1214,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Config { .. } => unreachable!("handled before the engine starts"),
         Cmd::Serve { bind, token } => {
             let bind = bind.unwrap_or_else(|| engine.config.api.bind.clone());
-            let token = token.or_else(|| engine.config.api.token.clone());
+            let token = api_token(token, engine.config.api.token.as_deref());
             let cors = engine.config.api.cors;
             if let Some(w) = open_api_warning(token.as_deref()) {
                 eprintln!("{w}");
@@ -1434,12 +1444,13 @@ mod tests {
 
     #[test]
     fn unknown_backgrounds_are_refused() {
-        for ok in ["sunset", "Mint", "#336699", "gradient:#fff,#000", "gradient:#fff,#000,90", "none", ""] {
+        for ok in ["sunset", "Mint", "#336699", "gradient:#fff,#000", "gradient:#fff,#000,90", "none", "", "auto"] {
             assert!(parse_background(ok).is_ok(), "{ok}");
         }
         for bad in ["zzz", "sunst", "gradient:#fff", "#12"] {
             assert!(parse_background(bad).is_err(), "{bad}");
         }
+        assert_eq!(parse_background(" Auto ").unwrap(), "auto");
         assert!(Cli::try_parse_from(["bugle", "annotate", "--canvas", "zzz"]).is_err());
     }
 
@@ -1450,6 +1461,14 @@ mod tests {
         }
         assert_eq!(odd_image_extension(None), None);
         assert!(odd_image_extension(Some("o.pdf")).unwrap().contains(".pdf"));
+    }
+
+    #[test]
+    fn an_empty_token_does_not_replace_the_configured_one() {
+        assert_eq!(api_token(Some("".into()), Some("cfg")).as_deref(), Some("cfg"));
+        assert_eq!(api_token(None, Some("cfg")).as_deref(), Some("cfg"));
+        assert_eq!(api_token(Some("given".into()), Some("cfg")).as_deref(), Some("given"));
+        assert_eq!(api_token(Some("".into()), None), None);
     }
 
     #[test]
