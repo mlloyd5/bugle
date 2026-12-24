@@ -434,6 +434,9 @@ fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Nam
             unique_in_dir(dir, file_name(&item.path)?)
         }
     };
+    // A move records it, and a relative `folder` would name another file from
+    // another directory.
+    let dest = crate::absolute(&dest)?;
     if is_same_file(&item.path, &dest) {
         item.synced_as = Some(file_name(&dest)?.to_string());
         return Ok(SyncReport::new("already there", label, item.path.clone(), None));
@@ -1356,6 +1359,21 @@ mod tests {
         copied.synced_as = Some("shot.png".into());
         engine.record_sync(&copied, Some(&copied.path.clone()));
         assert!(engine.history.get(&copied.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_move_to_a_relative_folder_records_an_absolute_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(tmp.path(), SyncMode::Move);
+        let local = tempfile::Builder::new().prefix("bugle-sync-test-").tempdir_in(".").unwrap();
+        let name = local.path().file_name().unwrap();
+        engine.config.sync.folder = Some(name.to_str().unwrap().into());
+        let src = engine.config.save_dir().join("shot.png");
+        std::fs::write(&src, b"png").unwrap();
+        let mut item = MediaItem::new(MediaKind::Screenshot, &src);
+        engine.sync_item(&mut item).unwrap().unwrap();
+        assert_eq!(item.path, std::env::current_dir().unwrap().join(name).join("shot.png"));
+        assert!(item.path.is_file());
     }
 
     /// A `bugle delete` (or `DELETE /v1/media/{id}`) that lands while a sync
