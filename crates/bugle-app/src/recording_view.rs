@@ -181,9 +181,11 @@ pub fn command(action: Action, shown: &RecordingView) -> Step {
 
 /// What to say to a command that is dropped because the worker has been at
 /// `running` for `elapsed`. Nothing for a second press right after the first,
-/// nor during a scrolling capture, which would have the toast in its frames.
+/// nor during a scrolling capture or the start of a recording, which would
+/// have the toast in the picture.
 pub fn busy_note(running: Action, elapsed: std::time::Duration) -> Option<&'static str> {
-    let quiet = running == Action::ScrollCapture || elapsed < std::time::Duration::from_millis(600);
+    let filming = matches!(running, Action::ScrollCapture | Action::RecordVideo | Action::RecordGif | Action::RecordWindow);
+    let quiet = filming || elapsed < std::time::Duration::from_millis(600);
     (!quiet).then_some("Still finishing the last action")
 }
 
@@ -400,7 +402,9 @@ mod tests {
         let ms = std::time::Duration::from_millis;
         assert!(busy_note(Action::OcrLatest, ms(2000)).is_some());
         assert_eq!(busy_note(Action::CaptureArea, ms(100)), None, "a double press");
-        assert_eq!(busy_note(Action::ScrollCapture, ms(5000)), None, "it would be in the capture");
+        for filming in [Action::ScrollCapture, Action::RecordVideo, Action::RecordGif, Action::RecordWindow] {
+            assert_eq!(busy_note(filming, ms(5000)), None, "{filming:?}: it would be in the picture");
+        }
     }
 
     #[test]
