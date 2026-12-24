@@ -404,7 +404,8 @@ fn draw_arrow(img: &mut RgbaImage, from: Point, to: Point, style: ArrowStyle, wi
     }
     let (ux, uy) = (dx / len, dy / len);
     let (nx, ny) = (-uy, ux);
-    let head_len = (w * 4.0).clamp(10.0, len * 0.5);
+    // Not `clamp`: it panics when half a short arrow is less than 10 px.
+    let head_len = (w * 4.0).max(10.0).min(len * 0.5);
     let head_w = match style {
         ArrowStyle::Slim => w * 2.5,
         ArrowStyle::Fancy => w * 4.0,
@@ -989,6 +990,24 @@ mod tests {
         assert!(inked(&slim, shaft) < inked(&standard, shaft));
         assert!(inked(&fancy, (25, 50, 20, 20)) < inked(&standard, (25, 50, 20, 20)));
         assert_ne!(standard, fancy);
+    }
+
+    /// Arrows shorter than 20 px panicked, which failed every render of the
+    /// document they were in.
+    #[test]
+    fn short_arrows_render() {
+        for style in ["standard", "fancy", "slim", "double"] {
+            for len in 1..=25 {
+                for (dx, dy) in [(len, 0), (0, -len), (len, len)] {
+                    let doc: Annotation = serde_json::from_value(serde_json::json!({
+                        "shapes": [{"type":"arrow","from":{"x":60,"y":60},"to":{"x":60 + dx,"y":60 + dy},"arrow":style}]
+                    }))
+                    .unwrap();
+                    let out = render(&base(), &doc).unwrap();
+                    assert!(inked(&out, (0, 0, 200, 120)) > 0, "{style} arrow {dx},{dy} drew nothing");
+                }
+            }
+        }
     }
 
     #[test]
