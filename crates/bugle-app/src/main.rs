@@ -6,6 +6,7 @@
 //! so the menu stays responsive, and the worker asks the main thread to show
 //! the selection overlay or pin windows through [`UiHost`].
 
+mod applog;
 mod audio_menu;
 mod commands;
 mod config_edit;
@@ -1065,12 +1066,7 @@ fn chrono_local() -> chrono::Local {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let filter = if cli.verbose { "debug" } else { "info" };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()))
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .init();
+    applog::init(cli.verbose, cli.smoke_test);
 
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
     let mut config = Config::load_from(&config_path)?;
