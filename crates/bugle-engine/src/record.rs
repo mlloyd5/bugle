@@ -1613,6 +1613,7 @@ mod tests {
         wait_until(|| engine.record_status().state == RecordingState::Finishing);
         drop(engine.idle_recorder().unwrap());
         assert_eq!(*watcher.seen.lock().unwrap(), vec![RecordingState::Idle, RecordingState::Idle]);
+        assert_eq!(*watcher.finishing.lock().unwrap(), [true, false]);
     }
 
     #[test]
@@ -1636,6 +1637,7 @@ mod tests {
         assert_eq!(m.path, out);
         assert_eq!(engine.record_status().state, RecordingState::Idle);
         assert_eq!(*watcher.seen.lock().unwrap(), vec![RecordingState::Active, RecordingState::Idle, RecordingState::Idle]);
+        assert_eq!(*watcher.finishing.lock().unwrap(), [false, true, false]);
         assert_eq!(engine.history.all().unwrap().len(), 1);
         assert!(engine.record_reap().is_none());
 

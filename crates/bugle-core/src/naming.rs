@@ -4,8 +4,9 @@
 //! `{day}`, `{hour}`, `{minute}`, `{second}`, `{id}`, plus whatever the
 //! caller passes in `vars` (the engine supplies `{kind}`, `{label}`, `{app}`
 //! (window owner) and `{title}` (window title) where they apply). Unknown
-//! tokens are dropped. A `/` makes subfolders ([`render_relative`]). Name clashes are numbered by [`unique_path`], which
-//! appends ` 2`, ` 3`, … to the stem.
+//! tokens are dropped. A `/` makes subfolders ([`render_relative`]). Name
+//! clashes are numbered by [`unique_path`], which appends ` 2`, ` 3`, … to the
+//! stem.
 
 use crate::BugleError;
 use chrono::Local;
