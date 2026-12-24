@@ -165,13 +165,15 @@ async fn handle_single(engine: &Arc<Engine>, msg: Value) -> Option<Value> {
             match actions::run(engine, name, args).await {
                 Ok(out) => {
                     // Compact text: `structuredContent` already carries the
-                    // same JSON for clients that read it.
+                    // same JSON for clients that read it. The schema wants an
+                    // object there, and clients reject the whole result
+                    // otherwise.
                     let text = serde_json::to_string(&out.json).unwrap_or_default();
                     let mut content = vec![json!({"type": "text", "text": text})];
                     if let Some(img) = out.image {
                         content.push(json!({"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(img), "mimeType": "image/png"}));
                     }
-                    result_response(id, json!({"content": content, "structuredContent": out.json, "isError": false}))
+                    result_response(id, json!({"content": content, "structuredContent": actions::into_object(out.json), "isError": false}))
                 }
                 Err(e) => result_response(id, json!({"content": [{"type": "text", "text": format!("error: {e:#}")}], "isError": true})),
             }
@@ -293,7 +295,83 @@ mod tests {
         assert_eq!(result["isError"], false);
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains('\n'));
-        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), result["structuredContent"]);
+        // `providers` is a list: bare in the text, wrapped where MCP needs an object.
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), result["structuredContent"]["result"]);
+        assert!(result["structuredContent"]["result"].is_array());
+    }
+
+    /// The parts of the 2025-11-25 `CallToolResult` schema that clients
+    /// validate before they hand a result on.
+    fn assert_call_tool_result(name: &str, r: &Value) {
+        let result = r["result"].as_object().unwrap_or_else(|| panic!("{name}: {r}"));
+        assert!(result["isError"].is_boolean(), "{name}: {r}");
+        if let Some(s) = result.get("structuredContent") {
+            assert!(s.is_object(), "{name}: structuredContent must be an object: {r}");
+        } else {
+            assert_eq!(result["isError"], true, "{name}: {r}");
+        }
+        let content = result["content"].as_array().unwrap();
+        assert!(!content.is_empty(), "{name}: {r}");
+        for block in content {
+            match block["type"].as_str() {
+                Some("text") => assert!(block["text"].is_string(), "{name}: {r}"),
+                Some("image") => assert!(block["data"].is_string() && block["mimeType"] == "image/png", "{name}"),
+                other => panic!("{name}: unexpected content block {other:?}"),
+            }
+        }
+    }
+
+    /// Calls every tool. Those that would show an overlay, capture, record
+    /// or touch the clipboard are given arguments they refuse first.
+    #[tokio::test]
+    async fn every_tool_result_fits_the_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = engine(tmp.path());
+        let gif = tmp.path().join("in.gif");
+        crate::actions::tests::fixture_gif(&gif);
+        let png = tmp.path().join("in.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 30, 255])).save(&png).unwrap();
+        // (tool, arguments, whether it must succeed; None = depends on the Mac)
+        let calls = [
+            ("edit_video", json!({"source": gif, "end": 0.3, "preset": "gif"}), Some(true)),
+            ("annotate", json!({"source": png, "annotation": {"canvas": {"padding": 4}}}), Some(true)),
+            ("annotate_schema", json!({}), Some(true)),
+            ("get_media", json!({"source": png}), Some(true)),
+            ("get_media", json!({}), Some(true)),
+            ("history", json!({}), Some(true)),
+            ("history_prune", json!({"dry_run": true}), Some(true)),
+            ("delete_media", json!({"id": "nosuchid"}), Some(true)),
+            ("record_status", json!({}), Some(true)),
+            ("providers", json!({}), Some(true)),
+            ("permissions", json!({}), Some(true)),
+            ("list_displays", json!({}), None),
+            ("list_windows", json!({}), None),
+            ("record_stop", json!({}), Some(false)),
+            ("capture", json!({"target": {"kind": "pick_window"}}), Some(false)),
+            ("record_start", json!({"target": {"kind": "pick_window"}}), Some(false)),
+            ("scroll_capture", json!({}), Some(false)),
+            ("ocr", json!({"source": "nosuchid"}), Some(false)),
+            ("describe", json!({"source": "nosuchid"}), Some(false)),
+            ("transcribe", json!({"source": "nosuchid"}), Some(false)),
+            ("subtitles", json!({"source": "nosuchid"}), Some(false)),
+            ("complete", json!({}), Some(false)),
+            ("pin", json!({"source": "nosuchid"}), Some(false)),
+            ("copy", json!({"source": "nosuchid"}), Some(false)),
+            ("sync", json!({"source": png}), Some(false)),
+        ];
+        for (name, args, ok) in &calls {
+            let msg = json!({"jsonrpc": "2.0", "id": name, "method": "tools/call", "params": {"name": name, "arguments": args}});
+            let r = handle_message(&e, msg).await.unwrap();
+            assert_call_tool_result(name, &r);
+            if let Some(ok) = ok {
+                assert_eq!(r["result"]["isError"], !ok, "{name}: {}", r["result"]["content"][0]["text"]);
+            }
+        }
+        // `select_area` has no refusal to test: it always asks the user. Its
+        // result is an object literal in `actions::run`.
+        let mut missed: Vec<_> = catalog().iter().map(|t| t.name).filter(|n| !calls.iter().any(|(c, ..)| c == n)).collect();
+        missed.retain(|n| *n != "select_area");
+        assert!(missed.is_empty(), "tools without a schema check: {missed:?}");
     }
 
     #[tokio::test]
