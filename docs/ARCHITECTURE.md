@@ -606,8 +606,10 @@ the app finalises it on a short-lived thread with `Engine::record_reap`,
 which announces it like a stop, and the next `record_stop` still returns
 its media record, or its finalisation error unchanged (typed, so the API
 maps it as for a failed stop), until another recording starts, for up to
-10 minutes. Quitting while a reap is still writing the file waits for it;
-an API `record_start` meanwhile fails at once with `BugleError::Busy`
+10 minutes. Quitting while a reap is still writing the file waits for it.
+(`Engine::recording_finishing` is true for any recording that has left the
+recorder but is not saved, added to history and synced yet, however it was
+stopped.) An API `record_start` meanwhile fails at once with `BugleError::Busy`
 (HTTP 409) rather than waiting or capturing alongside the save. The menu's
 own Record items instead wait for the save before opening the picker
 (`Engine::wait_for_recording_save`) and start with
