@@ -562,6 +562,16 @@ pub fn select_rect_switch() {
     unsafe { ffi::bugle_select_rect_switch() }
 }
 
+/// Tests only: the frame a selection or picker overlay for a screen whose
+/// `-[NSScreen frame]` is `screen` gets (global Cocoa coordinates, bottom-left
+/// origin). The window is made but never shown. Main thread only.
+#[doc(hidden)]
+pub fn fixture_overlay_frame(screen: Rect) -> Rect {
+    let mut f = [0.0; 4];
+    unsafe { ffi::bugle_fixture_overlay_frame(screen.x, screen.y, screen.w, screen.h, f.as_mut_ptr()) };
+    Rect::new(f[0], f[1], f[2], f[3])
+}
+
 /// Show a pin window and return immediately; it stays until the user closes
 /// it. Main thread only, needs a running AppKit loop. See `pin_image_blocking`
 /// for the frame conventions.

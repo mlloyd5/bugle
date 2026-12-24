@@ -745,6 +745,25 @@ static BugleSelectSession *g_select_session = nil;
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
+NSWindow *bugle_overlay_window(Class cls, NSRect frame) {
+    // `frame` is global, as -[NSScreen frame] is. The initializer with a
+    // `screen:` argument would take it relative to that screen and add the
+    // screen's origin again: off every display but the primary.
+    NSWindow *win = [[cls alloc] initWithContentRect:frame
+                                           styleMask:NSWindowStyleMaskBorderless
+                                             backing:NSBackingStoreBuffered
+                                               defer:NO];
+    win.releasedWhenClosed = NO;
+    win.level = NSScreenSaverWindowLevel;
+    win.backgroundColor = [NSColor clearColor];
+    win.opaque = NO;
+    win.hasShadow = NO;
+    win.ignoresMouseEvents = NO;
+    win.acceptsMouseMovedEvents = YES;
+    win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    return win;
+}
+
 @implementation BugleSelectSession
 /// Cancel after `seconds`, but never in the middle of a drag: a drag in
 /// progress pushes the timeout back a few seconds at a time.
@@ -797,19 +816,7 @@ static BOOL select_begin(BugleSelectCompletion completion, BOOL allowSwitch, dou
     session.completion = completion;
     session.allowSwitch = allowSwitch;
     for (NSScreen *screen in [NSScreen screens]) {
-        BugleOverlayWindow *win = [[BugleOverlayWindow alloc] initWithContentRect:screen.frame
-                                                                        styleMask:NSWindowStyleMaskBorderless
-                                                                          backing:NSBackingStoreBuffered
-                                                                            defer:NO
-                                                                           screen:screen];
-        win.releasedWhenClosed = NO;
-        win.level = NSScreenSaverWindowLevel;
-        win.backgroundColor = [NSColor clearColor];
-        win.opaque = NO;
-        win.hasShadow = NO;
-        win.ignoresMouseEvents = NO;
-        win.acceptsMouseMovedEvents = YES;
-        win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        NSWindow *win = bugle_overlay_window([BugleOverlayWindow class], screen.frame);
         BugleSelectView *v = [[BugleSelectView alloc] initWithFrame:win.contentView.bounds];
         v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         v.session = session;

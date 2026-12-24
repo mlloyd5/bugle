@@ -198,6 +198,7 @@ extern "C" {
         rate: f64,
         out: *mut f64,
     ) -> i32;
+    pub fn bugle_fixture_overlay_frame(x: f64, y: f64, w: f64, h: f64, out: *mut f64);
     pub fn bugle_fixture_sck_recorder() -> *mut c_void;
     pub fn bugle_fixture_sck_stream_failed(handle: *mut c_void, message: *const c_char, user_stopped: i32);
     pub fn bugle_fixture_sck_writer_failed(handle: *mut c_void) -> *mut c_char;

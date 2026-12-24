@@ -107,6 +107,9 @@ int32_t bugle_is_main_thread(void);
 #ifdef __OBJC__
 #import <AppKit/AppKit.h>
 void bugle_draw_overlay_hint(NSRect bounds, NSString *text);
+// A new, not yet shown overlay window of class `cls` (selection overlay or
+// window picker) covering `frame`, in global Cocoa coordinates.
+NSWindow *bugle_overlay_window(Class cls, NSRect frame);
 // The newest open markup editor's window, and the video editor's, or nil.
 NSWindow *bugle_markup_editor_front_window(void);
 NSWindow *bugle_video_editor_window(void);
@@ -178,6 +181,10 @@ char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double sec
 // peak, RMS and duration in seconds in `out[3]`; -1 when it cannot be measured.
 int32_t bugle_fixture_audio_level(int32_t format, int32_t channels, int32_t interleaved, const float *samples,
                                   int32_t frames, double rate, double *out);
+// The frame (x, y, w, h, global Cocoa coordinates) a selection or picker
+// overlay for a screen with this frame gets; the window is never shown. Main
+// thread only.
+void bugle_fixture_overlay_frame(double x, double y, double w, double h, double *out);
 // A ScreenCaptureKit recorder handle (as bugle_sck_record_start returns)
 // with no stream and no writer, so tests can drive its delegate without
 // screen recording access. Stopping it fails with "no frames were captured".
