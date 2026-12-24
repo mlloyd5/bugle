@@ -62,7 +62,7 @@ A C ABI over an Objective-C shim (`shim/shim.m`, compiled by `build.rs` with the
 | Function | Framework call |
 |---|---|
 | `capture_display/area/window` | `SCShareableContent` + `SCScreenshotManager`, fallback `CGDisplayCreateImage` / `CGWindowListCreateImage` |
-| `windows`, `displays` | `CGWindowListCopyWindowInfo`, `CGGetActiveDisplayList` |
+| `windows`, `displays` | `CGWindowListCopyWindowInfo`, `CGGetActiveDisplayList`; a display's scale is its mode's pixel width over its point width (`CGDisplayModeGetPixelWidth`, `CGDisplayModeGetWidth`) |
 | `ocr` | `VNRecognizeTextRequest` (accurate, `usesLanguageCorrection`, `recognitionLanguages`, auto-detect) |
 | `register_translation` | `VNTranslationalImageRegistrationRequest` via `VNSequenceRequestHandler` |
 | `post_scroll`, `cursor_position` | `CGEventCreateScrollWheelEvent`, `CGEventPost` |

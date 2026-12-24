@@ -151,6 +151,18 @@ int32_t bugle_microphone_access(void) {
 // Displays & windows
 // ---------------------------------------------------------------------------
 
+/// Pixels per point of a display's current mode. Not CGDisplayPixelsWide over
+/// the bounds: that reads the width in points in a HiDPI mode, so 1.0 on
+/// Retina. Both numbers come from the mode, which a rotated display's bounds
+/// (width and height swapped) need not match.
+static double display_scale(CGDirectDisplayID display) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (!mode) return 1.0;
+    size_t points = CGDisplayModeGetWidth(mode), pixels = CGDisplayModeGetPixelWidth(mode);
+    CGDisplayModeRelease(mode);
+    return points > 0 && pixels > 0 ? (double)pixels / (double)points : 1.0;
+}
+
 int32_t bugle_list_displays(bugle_display_t *out, int32_t max) {
     CGDirectDisplayID ids[32];
     uint32_t n = 0;
@@ -162,7 +174,7 @@ int32_t bugle_list_displays(bugle_display_t *out, int32_t max) {
         bugle_display_t d;
         d.id = ids[i];
         d.x = b.origin.x; d.y = b.origin.y; d.w = b.size.width; d.h = b.size.height;
-        d.scale = b.size.width > 0 ? (double)px / b.size.width : 1.0;
+        d.scale = display_scale(ids[i]);
         d.is_main = CGDisplayIsMain(ids[i]) ? 1 : 0;
         out[count++] = d;
     }
