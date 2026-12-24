@@ -574,6 +574,11 @@ struct App {
     /// yet), which first waits for a save in progress: shown as
     /// [`recording_view::Saving::RecordWaits`].
     record_running: bool,
+    /// The action last handed to the worker, and when.
+    last_action: Option<(Action, Instant)>,
+    /// Quit was chosen while a recording was being saved: it goes on once
+    /// the file is finished ([`App::quit_once_saved`]).
+    quit_when_saved: bool,
     api: Option<ApiHandle>,
     /// Numbers the Agent API's starts.
     api_generation: u64,
@@ -648,12 +653,21 @@ impl App {
             }
             recording_view::Step::Ignore => return,
         };
-        if self.busy || bugle_platform::select_rect_active() || bugle_platform::window_pick_active() {
+        let overlay = bugle_platform::select_rect_active() || bugle_platform::window_pick_active();
+        if self.busy || overlay {
             tracing::debug!("ignoring {action:?}: busy");
+            let note = shown.saving_note().or_else(|| {
+                let (running, since) = self.last_action?;
+                recording_view::busy_note(running, since.elapsed())
+            });
+            if let (Some(note), false) = (note, overlay) {
+                bugle_platform::toast_show(None, "Bugle", note, None, 3.0);
+            }
             return;
         }
         self.quick_before_action(action);
         self.busy = true;
+        self.last_action = Some((action, Instant::now()));
         self.record_running = record;
         if self.worker_tx.send(action).is_err() {
             self.busy = false;
@@ -790,7 +804,11 @@ impl App {
         let st = self.engine.record_status();
         // Every recording change (the Agent API's too) and tick comes here.
         self.own_recording = recording_view::still_own(self.own_recording.take(), &st);
-        let saving = recording_view::Saving::of(self.engine.recording_saving(), self.record_running);
+        let saving = recording_view::Saving::of(
+            self.engine.recording_saving(),
+            self.engine.recording_finishing(),
+            self.record_running,
+        );
         let shown = recording_view::view(&st, saving, &self.other_recordings, chrono::Utc::now());
         if self.recording_shown.as_ref() != Some(&shown) {
             let before = self.recording_shown.as_ref();
@@ -842,6 +860,7 @@ impl App {
         // recording joins the recent list (a no-op while busy or recording).
         self.quick_after_action();
         self.refresh_recent();
+        self.quit_once_saved();
     }
 
     /// A recording that stopped by itself (an Agent API request's
@@ -1032,19 +1051,56 @@ impl App {
             bugle_platform::video_editor_focus();
             return self.toast_error("Edit Video: an export is running; quit once it has finished");
         }
-        // A reap in progress has already freed the slot (the status reads
-        // idle) but is still writing the file: `record_stop` waits for it
-        // rather than exiting mid-export.
+        // Closing that window would ask; quitting must not discard more.
+        if let Some(window) = editor_window::unsaved() {
+            bugle_platform::editor_focus(window);
+            return self.toast_error("Annotate: save or close the open editor first, then quit");
+        }
+        // A stopped recording has left the slot (the status reads idle) but
+        // its file is still being written, which for a long GIF takes a
+        // while: exiting now would lose it.
+        if self.saving_recording() {
+            self.quit_when_saved = true;
+            bugle_platform::toast_show(None, "Bugle", "Saving the recording, then quitting", None, 5.0);
+            return;
+        }
+        self.finish_recordings();
+        if let Some(api) = self.api.take() {
+            api.stop();
+        }
+        *control_flow = ControlFlow::Exit;
+    }
+
+    /// Whether a recording that is no longer capturing is not saved yet,
+    /// whoever stopped it.
+    fn saving_recording(&self) -> bool {
+        self.engine.recording_finishing() || self.engine.recording_saving()
+    }
+
+    /// Go on with a Quit that waited for a save, from the top: something
+    /// else may stand in its way by now.
+    fn quit_once_saved(&mut self) {
+        if self.quit_when_saved && !self.saving_recording() {
+            self.quit_when_saved = false;
+            self.proxy.send(AppEvent::Quit);
+        }
+    }
+
+    /// Stop and save this app's recording, and wait for saves already going
+    /// on, because the process is about to end (Quit, a logout or restart).
+    /// Does nothing the second time.
+    fn finish_recordings(&self) {
         if self.is_recording() || self.reaping.load(std::sync::atomic::Ordering::SeqCst) {
             match self.engine.record_stop() {
                 Ok(m) => tracing::info!("recording saved to {}", m.path.display()),
                 Err(e) => tracing::warn!("stopping recording on quit: {e:#}"),
             }
         }
-        if let Some(api) = self.api.take() {
-            api.stop();
+        // Not for ever: a stuck upload must not hold up a logout.
+        let t = Instant::now();
+        while self.saving_recording() && t.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
         }
-        *control_flow = ControlFlow::Exit;
     }
 
     /// Periodic housekeeping: recording timer and level meter in the status
@@ -1062,6 +1118,7 @@ impl App {
             return;
         }
         self.last_tick = Instant::now();
+        self.quit_once_saved();
         self.reap_auto_stopped();
         if !self.busy {
             // Panels hidden for a recording that ended without a Done
@@ -1190,6 +1247,8 @@ fn main() -> Result<()> {
         worker_tx,
         busy: false,
         record_running: false,
+        last_action: None,
+        quit_when_saved: false,
         api: None,
         api_generation: 0,
         hotkeys,
@@ -1274,11 +1333,17 @@ fn main() -> Result<()> {
                 if let Some(api) = app.api.take() {
                     api.stop();
                 }
-                if let Some(d) = &smoke_dir {
-                    let _ = std::fs::remove_dir_all(d);
-                }
+                // Also reached without App::quit: a logout, a restart, or
+                // another app asking this one to quit.
+                app.finish_recordings();
                 if smoke_started.is_some() {
                     login_smoke::on_exit();
+                    if let Err(e) = saving_smoke::on_exit(&app.engine) {
+                        smoke_fail("quit while saving", e);
+                    }
+                }
+                if let Some(d) = &smoke_dir {
+                    let _ = std::fs::remove_dir_all(d);
                 }
                 if SMOKE_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
                     eprintln!("smoke test: FAILED");
@@ -1340,12 +1405,18 @@ fn smoke_test(engine: Arc<Engine>, proxy: Proxy) -> Instant {
         if let Err(e) = reap_smoke::smoke(&engine, &proxy) {
             smoke_fail("reap notices", e);
         }
-        // Must stay last: registering makes macOS show a notification of
+        // Must stay the last step before quitting: registering makes macOS show a notification of
         // its own (still up seconds later), which the app cannot wait for.
         if let Err(e) = login_smoke::smoke(&proxy) {
             smoke_fail("open at login", e);
         }
         std::thread::sleep(Duration::from_millis(1500));
+        // Quits the app itself when it runs.
+        match saving_smoke::quit_while_saving(&engine, &proxy) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => smoke_fail("quit while saving", e),
+        }
         proxy.send(AppEvent::Quit);
     });
     t0

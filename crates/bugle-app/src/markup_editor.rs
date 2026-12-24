@@ -367,6 +367,12 @@ impl Editor {
         self.snapshot() != self.saved
     }
 
+    /// Whether closing now would lose something: [`Editor::is_dirty`], or a
+    /// label still being typed (its text is in the window until it is done).
+    pub fn has_unsaved(&self) -> bool {
+        self.is_dirty() || self.text.is_some()
+    }
+
     pub fn state(&self) -> EditorState {
         EditorState {
             tool: self.tool.index(),
@@ -1330,6 +1336,24 @@ mod tests {
         assert!(e.state().dirty);
         cmd(&mut e, EditorCommand::Undo);
         assert!(!e.state().dirty, "undoing back to the saved document is clean");
+    }
+
+    #[test]
+    fn a_label_being_typed_is_unsaved_work() {
+        let mut e = editor();
+        assert!(!e.has_unsaved());
+        pick(&mut e, Tool::Text);
+        e.handle(EditorEvent::MouseDown { at: pt(50.0, 50.0), shift: false, clicks: 1 });
+        e.handle(EditorEvent::MouseUp { at: pt(50.0, 50.0), shift: false });
+        assert!(e.has_unsaved() && !e.is_dirty());
+        // Left empty: nothing was added.
+        e.handle(EditorEvent::Text(String::new()));
+        assert!(!e.has_unsaved());
+        pick(&mut e, Tool::Arrow);
+        drag(&mut e, pt(10.0, 10.0), pt(110.0, 60.0));
+        assert!(e.has_unsaved());
+        e.mark_saved();
+        assert!(!e.has_unsaved());
     }
 
     #[test]

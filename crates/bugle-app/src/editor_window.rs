@@ -93,6 +93,19 @@ fn open_window_for(source: &str) -> Option<EditorId> {
     })
 }
 
+/// The newest open window with annotations that are not saved yet, or whose
+/// save is still running.
+pub(crate) fn unsaved() -> Option<EditorId> {
+    SESSIONS.with(|r| {
+        r.borrow()
+            .newest_first()
+            .filter(|(w, _)| bugle_platform::editor_is_open(*w))
+            // One that is being changed right now counts.
+            .find(|(_, s)| s.try_borrow().map_or(true, |s| s.saving.load(Ordering::SeqCst) || s.editor.has_unsaved()))
+            .map(|(w, _)| w)
+    })
+}
+
 /// Smoke test: the shapes of the newest editor's document. Main thread only.
 pub(crate) fn smoke_shapes() -> Option<Vec<bugle_markup::Shape>> {
     SESSIONS.with(|r| r.borrow().newest_first().next().and_then(|(_, s)| s.try_borrow().ok().map(|s| s.editor.final_document().shapes)))

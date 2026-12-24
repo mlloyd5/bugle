@@ -591,14 +591,21 @@ the app finalises it on a short-lived thread with `Engine::record_reap`,
 which announces it like a stop, and the next `record_stop` still returns
 its media record, or its finalisation error unchanged (typed, so the API
 maps it as for a failed stop), until another recording starts, for up to
-10 minutes. Quitting while a reap is still writing the file waits for it;
-an API `record_start` meanwhile fails at once with `BugleError::Busy`
+10 minutes. Quitting while any stopped recording is still being written
+(`Engine::recording_finishing`, or a reap's `recording_saving`) says so in a
+toast and goes on once it is saved (`App::quit_once_saved`), and a logout,
+restart or quit from outside, which reaches only `LoopDestroyed`, stops and
+saves a running recording there and waits up to a minute for a save under
+way (`App::finish_recordings`). Quit is refused while a markup editor has
+unsaved annotations or a video export runs; an
+API `record_start` meanwhile fails at once with `BugleError::Busy`
 (HTTP 409) rather than waiting or capturing alongside the save. The menu's
 own Record items instead wait for the save before opening the picker
 (`Engine::wait_for_recording_save`) and start with
 `Engine::record_start_after_save`, so a selection is never discarded.
-While the engine saves (`Engine::recording_saving`; its status reads idle
-meanwhile) `recording_view::view` shows *Saving…* as the status item's title
+While the engine saves a recording, stopped by the user or by itself
+(`Engine::recording_finishing`, `Engine::recording_saving`; its status reads
+idle meanwhile) `recording_view::view` shows *Saving…* as the status item's title
 and *Saving the previous recording…* in the disabled Stop entry; once a
 Record waits for that save (the app's `record_running`, set when it hands a
 Record to the worker and cleared on its `Done`, whether it started, failed or

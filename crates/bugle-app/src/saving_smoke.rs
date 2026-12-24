@@ -227,34 +227,29 @@ fn cleanup(engine: &Engine, proxy: &Proxy, out: &Path) {
     }
 }
 
-fn run(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<(), Vec<String>> {
-    let skip = |why: &str| {
-        say(format!("skipped ({why})"));
-        Ok(())
-    };
+/// The step's recording to `out`, or why it cannot be made here.
+fn request(engine: &Engine, out: &Path) -> Result<RecordRequest, String> {
+    let no = |why: &str| Err(why.to_string());
     // The stream recorder stops at `max_seconds` to the frame; the system
     // recorder's `-V` takes whole seconds and is not counted on here.
     if !bugle_platform::sck_record_available() {
-        return skip("the ScreenCaptureKit recorder needs macOS 14");
+        return no("the ScreenCaptureKit recorder needs macOS 14");
     }
     if engine.config.recordings.backend == bugle_core::config::RecordingBackend::SystemRecorder {
-        return skip("recordings.backend = \"system\"");
+        return no("recordings.backend = \"system\"");
     }
     if !bugle_platform::screen_access_preflight() {
-        return skip("Screen Recording access is not granted");
+        return no("Screen Recording access is not granted");
     }
     if engine.config.sync.applies_to(MediaKind::Video) {
-        return skip("[sync] would copy, move or upload the recording");
+        return no("[sync] would copy, move or upload the recording");
     }
     if engine.record_status().state != RecordingState::Idle || engine.recording_saving() {
-        return skip("a recording is already running or saving");
+        return no("a recording is already running or saving");
     }
-    let display = match bugle_platform::main_display() {
-        Ok(d) => d,
-        Err(e) => return skip(&format!("no display: {e:#}")),
-    };
+    let display = bugle_platform::main_display().map_err(|e| format!("no display: {e:#}"))?;
     let _ = std::fs::remove_file(out);
-    let req = RecordRequest {
+    Ok(RecordRequest {
         target: CaptureTarget::Area { rect: Rect::new(display.frame.x, display.frame.y, 320.0, 200.0) },
         format: RecordingFormat::Mp4,
         fps: None,
@@ -269,6 +264,75 @@ fn run(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<(), Vec<String>> {
         hide_cursor: true,
         output: Some(out.display().to_string()),
         label: None,
+    })
+}
+
+/// Where [`quit_while_saving`] is, for [`on_exit`]: 0 it did not run, 1 Quit
+/// was sent while the save is held, 2 the save was let go.
+static QUIT_STEP: AtomicU8 = AtomicU8::new(0);
+
+fn quit_recording_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("bugle-smoke-quit.mp4")
+}
+
+/// The end of the smoke test: quit while a recording is being saved. The app
+/// must wait for the file, then quit by itself; [`on_exit`] checks both.
+/// `Ok(false)` when the step was skipped and the app is still to be quit.
+pub fn quit_while_saving(engine: &Engine, proxy: &Proxy) -> Result<bool, String> {
+    let req = match request(engine, &quit_recording_path()) {
+        Ok(r) => r,
+        Err(why) => {
+            eprintln!("smoke test: quit while saving: skipped ({why})");
+            return Ok(false);
+        }
+    };
+    let hold = engine.hold_recording_save();
+    engine.record_start(&req).map_err(|e| format!("could not start the recording: {e:#}"))?;
+    if wait_for(Duration::from_secs_f64(RECORD_FOR_S) + SHOW_TIMEOUT, || engine.recording_saving()).is_none() {
+        return Err("the app did not start to save the recording".into());
+    }
+    QUIT_STEP.store(1, Ordering::SeqCst);
+    proxy.send(AppEvent::Quit);
+    std::thread::sleep(Duration::from_millis(1500));
+    // Still here: a Quit that does not wait has ended the process by now.
+    QUIT_STEP.store(2, Ordering::SeqCst);
+    drop(hold);
+    Ok(true)
+}
+
+/// Main thread, as the event loop ends: what [`quit_while_saving`] left
+/// must be a finished recording, and Quit must have waited for it.
+pub fn on_exit(engine: &Engine) -> Result<(), String> {
+    let step = QUIT_STEP.swap(0, Ordering::SeqCst);
+    if step == 0 {
+        return Ok(());
+    }
+    let out = quit_recording_path();
+    let item = engine.history.all().unwrap_or_default().into_iter().find(|m| m.path == out);
+    let saved = item.as_ref().map(|m| bugle_platform::video_info(&m.path).map(|i| i.duration).map_err(|e| format!("{e:#}")));
+    eprintln!("smoke test: quit while saving: waited for the save: {} (want true), saved recording {saved:?} (want Some(Ok(seconds)))", step == 2);
+    if let Some(m) = item {
+        let _ = engine.history.delete(&m.id, true);
+    }
+    for l in meter_smoke::leftovers_of(&out) {
+        let _ = std::fs::remove_file(out.with_file_name(l));
+    }
+    let _ = std::fs::remove_file(&out);
+    match (step, saved) {
+        (2, Some(Ok(_))) => Ok(()),
+        (2, _) => Err("the recording was not saved when the app quit".into()),
+        _ => Err("the app quit without waiting for the save".into()),
+    }
+}
+
+fn run(engine: &Engine, proxy: &Proxy, out: &Path) -> Result<(), Vec<String>> {
+    let skip = |why: &str| {
+        say(format!("skipped ({why})"));
+        Ok(())
+    };
+    let req = match request(engine, out) {
+        Ok(r) => r,
+        Err(why) => return skip(&why),
     };
     let mut failures = Vec::new();
     // Before the start, so the reap cannot slip through first.
