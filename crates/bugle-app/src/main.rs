@@ -8,6 +8,7 @@
 
 mod audio_menu;
 mod commands;
+mod config_edit;
 mod editor_window;
 mod icon;
 mod level_meter;
