@@ -1,5 +1,7 @@
-# Bugle configuration — copy to ~/.config/bugle/config.toml (or `bugle config init`).
-# Every key is optional; these are the defaults with comments.
+# Bugle configuration: ~/Library/Application Support/bugle/config.toml. Settings…
+# in the menu creates it from this file; so does copying it there by hand.
+# Every key is optional; these are the defaults with comments. The menu-bar app
+# picks up changes when the file is saved.
 
 [general]
 save_dir = "~/Desktop/Bugle"
@@ -81,7 +83,9 @@ background = "none"       # default for canvas.background = "auto"
 [api]
 bind = "127.0.0.1:4848"
 # Bearer token required on every request when set. Recommended; required
-# when `bind` is not a loopback address (the server refuses to start).
+# when `bind` is not a loopback address (the server refuses to start). The
+# menu-bar app never runs the API without one: with none set it makes a random
+# token and saves it here (Copy Agent API Token in the menu copies it).
 # token = "change-me"
 # Let browser pages call the API. Only takes effect when a token is set;
 # without a token, requests from web pages on other origins are refused.
@@ -142,8 +146,9 @@ mode = "copy"             # copy | move  (move: the history entry follows the fi
 kinds = ["screenshot", "scroll_capture", "annotated", "video", "gif"]
 # folder = "~/Library/Mobile Documents/com~apple~CloudDocs/Bugle"   # iCloud Drive
 # folder = "~/Dropbox/Bugle"
-sidecars = true           # .srt/.vtt subtitles follow their video, under its synced name;
-                          # a file Bugle did not write is never replaced (a unique name is used)
+# .srt/.vtt subtitles follow their video, under its synced name; a file Bugle
+# did not write is never replaced (a unique name is used)
+sidecars = true
 
 # [sync.s3]
 # endpoint = "https://s3.eu-west-1.amazonaws.com"   # or http://127.0.0.1:9000 (MinIO),

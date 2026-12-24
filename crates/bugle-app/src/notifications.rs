@@ -86,6 +86,18 @@ pub fn init(enabled: bool, smoke_test: bool) {
     }
 }
 
+/// The switch changed in the config while the app runs.
+pub fn reload(enabled: bool, smoke_test: bool) {
+    match plan(enabled, bugle_platform::login_item::in_app_bundle(), smoke_test) {
+        Start::Off => ENABLED.store(false, Ordering::Relaxed),
+        Start::QueryOnly => {}
+        Start::Request => {
+            notify::start(true);
+            ENABLED.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// From the app's periodic tick: re-read the setting while not authorized.
 pub fn tick() {
     if !ENABLED.load(Ordering::Relaxed) || !needs_refresh(notify::state()) {

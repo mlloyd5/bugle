@@ -6,6 +6,7 @@
 //! so the menu stays responsive, and the worker asks the main thread to show
 //! the selection overlay or pin windows through [`UiHost`].
 
+mod api_token;
 mod applog;
 mod audio_menu;
 mod commands;
@@ -24,7 +25,12 @@ mod quick_panel;
 mod recent_probe;
 mod reap_smoke;
 mod recording_view;
+mod relaunch;
 mod saving_smoke;
+mod settings;
+mod settings_smoke;
+mod settings_window;
+mod shortcuts;
 mod smoke_input;
 mod smoke_shots;
 mod video_editor;
@@ -38,7 +44,7 @@ use bugle_core::{
 use commands::{Command, Slot};
 use bugle_engine::{Engine, UiHost};
 use clap::Parser;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -53,7 +59,7 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 #[derive(Parser, Debug)]
 #[command(name = "bugle-app", version, about = "Bugle menu-bar app: status item, global hotkeys, in-app overlays.")]
 struct Cli {
-    /// Config file (default ~/.config/bugle/config.toml or $BUGLE_CONFIG).
+    /// Config file (default "~/Library/Application Support/bugle/config.toml" or $BUGLE_CONFIG).
     #[arg(long, env = "BUGLE_CONFIG")]
     config: Option<PathBuf>,
     /// Start the agent API (HTTP) at launch.
@@ -145,6 +151,13 @@ enum AppEvent {
     /// Toggle or re-read *Open at Login* and report what it shows
     /// (`--smoke-test`).
     LoginItem(login_smoke::Request),
+    /// A control of the Settings window was used: its id and new value
+    /// ([`App::on_settings`]).
+    Settings(String, String),
+    /// Something a background thread could not do, to tell the user.
+    Problem(String),
+    /// Open or change the Settings window (`--smoke-test`).
+    SettingsSmoke(settings_window::SmokeRequest),
     Quit,
 }
 
@@ -200,8 +213,10 @@ impl UiHost for AppUiHost {
 // Worker thread: runs engine actions one at a time
 // ---------------------------------------------------------------------------
 
-fn worker(engine: Arc<Engine>, rx: Receiver<Action>, proxy: Proxy) {
-    for action in rx {
+/// Each action comes with the engine to run it on: changed settings replace
+/// the app's ([`App::adopt`]).
+fn worker(rx: Receiver<(Arc<Engine>, Action)>, proxy: Proxy) {
+    for (engine, action) in rx {
         let result = run_action(&engine, action, &proxy).map_err(|e| format!("{e:#}"));
         proxy.send(AppEvent::Done(action, result));
     }
@@ -445,14 +460,13 @@ struct ApiHandle {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-fn start_api(engine: Arc<Engine>, proxy: Proxy) -> Result<ApiHandle> {
+fn start_api(engine: Arc<Engine>, token: String, proxy: Proxy) -> Result<ApiHandle> {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let bind = engine.config.api.bind.clone();
-    let token = engine.config.api.token.clone();
     let cors = engine.config.api.cors;
     std::thread::Builder::new().name("bugle-api".into()).spawn(move || {
         let res = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-            Ok(rt) => rt.block_on(bugle_api::http::serve_with_shutdown(engine, &bind, token, cors, async {
+            Ok(rt) => rt.block_on(bugle_api::http::serve_with_shutdown(engine, &bind, Some(token), cors, async {
                 let _ = rx.await;
             })),
             Err(e) => Err(e.into()),
@@ -509,7 +523,7 @@ fn build_menu(config: &Config, keys: &HashMap<&'static str, String>) -> Result<M
                 }
             }
             Slot::AudioLevels => menu.append(&audio.submenu)?,
-            Slot::Item(e) => {
+            Slot::Item(e) | Slot::Unbound(e) => {
                 let key = keys.get(e.name).map(String::as_str).or(e.menu_key);
                 let item = MenuItem::with_id(e.name, e.label, true, key.and_then(|k| k.parse::<Accelerator>().ok()));
                 menu.append(&item)?;
@@ -554,15 +568,16 @@ struct App {
     config_path: PathBuf,
     tray: TrayIcon,
     items: MenuItems,
-    worker_tx: Sender<Action>,
+    worker_tx: Sender<(Arc<Engine>, Action)>,
     busy: bool,
     /// The action with the worker is a Record (its `Done` not handled
     /// yet), which first waits for a save in progress: shown as
     /// [`recording_view::Saving::RecordWaits`].
     record_running: bool,
     api: Option<ApiHandle>,
-    hotkeys: HashMap<u32, Command>,
-    _hotkey_manager: GlobalHotKeyManager,
+    api_token: api_token::ApiToken,
+    hotkeys: shortcuts::Hotkeys,
+    settings: settings_window::SettingsState,
     history_mtime: Option<SystemTime>,
     /// Checks the files of the Recent rows on show off the main thread, so
     /// one deleted in Finder drops out (and a row's enabled state follows
@@ -632,6 +647,9 @@ impl App {
             }
             recording_view::Step::Ignore => return,
         };
+        if !self.permitted(action) {
+            return;
+        }
         if self.busy || bugle_platform::select_rect_active() || bugle_platform::window_pick_active() {
             tracing::debug!("ignoring {action:?}: busy");
             return;
@@ -639,7 +657,7 @@ impl App {
         self.quick_before_action(action);
         self.busy = true;
         self.record_running = record;
-        if self.worker_tx.send(action).is_err() {
+        if self.worker_tx.send((self.engine.clone(), action)).is_err() {
             self.busy = false;
             self.record_running = false;
             self.toast_error("worker thread is gone");
@@ -656,6 +674,9 @@ impl App {
         if id == login::MENU_ID {
             return self.toggle_login();
         }
+        if id == api_token::COPY_ID {
+            return self.copy_api_token();
+        }
         match self.items.audio.click(id) {
             Some(audio_menu::Step::Changed(change)) => return self.audio_changed(change),
             Some(audio_menu::Step::Ask(field, p)) => {
@@ -669,7 +690,7 @@ impl App {
             }
             None => {}
         }
-        match commands::find(id) {
+        match commands::by_id(id) {
             Some(e) => self.run_command(e.command, control_flow),
             None => tracing::warn!("unknown menu item {id}"),
         }
@@ -689,8 +710,9 @@ impl App {
     /// Hand the menu's new levels to the engine and save `change`.
     fn audio_changed(&mut self, change: audio_menu::Change) {
         self.engine.set_recording_levels(self.items.audio.levels());
-        if let Err(e) = audio_menu::persist(&self.config_path, change) {
-            self.toast_error(&format!("Audio Levels: the change applies until Bugle quits but was not saved: {e:#}"));
+        match audio_menu::persist(&self.config_path, change) {
+            Ok(cfg) => self.saved_config(cfg),
+            Err(e) => self.toast_error(&format!("Audio Levels: the change applies until Bugle quits but was not saved: {e:#}")),
         }
     }
 
@@ -717,7 +739,8 @@ impl App {
             Command::EditLatest => self.edit_latest_recording(),
             Command::OpenFolder => bugle_platform::open_path(&self.engine.config.save_dir()),
             Command::ToggleApi => self.toggle_api(),
-            Command::Preferences => self.open_preferences(),
+            Command::Preferences => self.show_settings(),
+            Command::About | Command::CheckForUpdates => self.run_info(command),
             Command::Quit => self.quit(control_flow),
         }
     }
@@ -763,7 +786,7 @@ impl App {
             }
             Ok(Some(n)) => self.toast(&n),
             Ok(None) => {}
-            Err(e) => self.toast_error(&format!("{action:?}: {e}")),
+            Err(e) => self.toast_error(&format!("{}: {e}", commands::label(action))),
         }
         self.quick_after_action();
         self.refresh_recent();
@@ -968,18 +991,24 @@ impl App {
         if let Some(api) = self.api.take() {
             api.stop();
             self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
+            self.api_ended();
             return;
         }
-        match start_api(self.engine.clone(), self.proxy.clone()) {
+        let (token, about_token) = match self.api_token() {
+            Ok(t) => t,
+            Err(e) => return self.toast_error(&format!("could not start API: {e:#}")),
+        };
+        match start_api(self.engine.clone(), token, self.proxy.clone()) {
             Ok(h) => {
                 self.api = Some(h);
                 self.items.api.set_text("Stop Agent API");
+                self.api_started();
                 bugle_platform::toast_show(
                     None,
                     "Agent API running",
-                    &format!("http://{}/v1", self.engine.config.api.bind),
+                    &format!("http://{}/v1\n{about_token}", self.engine.config.api.bind),
                     None,
-                    2.5,
+                    5.0,
                 );
             }
             Err(e) => self.toast_error(&format!("could not start API: {e:#}")),
@@ -988,20 +1017,11 @@ impl App {
 
     fn on_api_stopped(&mut self, err: Option<String>) {
         self.api = None;
+        self.api_ended();
         self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
         if let Some(e) = err {
             self.toast_error(&format!("Agent API stopped: {e}"));
         }
-    }
-
-    fn open_preferences(&self) {
-        if !self.config_path.exists() {
-            if let Err(e) = Config::default().save_to(&self.config_path) {
-                self.toast_error(&format!("could not write {}: {e}", self.config_path.display()));
-                return;
-            }
-        }
-        bugle_platform::open_path(&self.config_path);
     }
 
     fn quit(&mut self, control_flow: &mut ControlFlow) {
@@ -1051,6 +1071,7 @@ impl App {
         if let Some(l) = self.items.login.as_mut() {
             l.refresh();
         }
+        self.settings_tick();
         notifications::tick();
     }
 }
@@ -1068,8 +1089,24 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     applog::init(cli.verbose, cli.smoke_test);
 
+    // The event loop must exist before anything touches NSApplication, the
+    // alert about a broken config included.
+    let mut event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    event_loop.set_activate_ignoring_other_apps(false);
+    let proxy = Proxy(Arc::new(Mutex::new(event_loop.create_proxy())));
+
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
-    let mut config = Config::load_from(&config_path)?;
+    let mut config = match Config::load_from(&config_path) {
+        Err(e) if !cli.smoke_test => {
+            tracing::error!("{e:#}");
+            if !settings_window::use_defaults(&e, &config_path) {
+                return Ok(());
+            }
+            Config::default()
+        }
+        loaded => loaded?,
+    };
     // The smoke test never reads the user's history (a stale entry there hid
     // a failing step): unless the config names one, it gets an empty file in
     // a folder of its own, which also holds its recording-state folder (so
@@ -1082,13 +1119,15 @@ fn main() -> Result<()> {
         config.general.history_path = Some(d.join("history.jsonl").display().to_string());
     }
 
-    // The event loop must exist before anything touches NSApplication.
-    let mut event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
-    event_loop.set_activation_policy(ActivationPolicy::Accessory);
-    event_loop.set_activate_ignoring_other_apps(false);
-    let proxy = Proxy(Arc::new(Mutex::new(event_loop.create_proxy())));
-
-    let mut engine = Engine::new(config, false)?;
+    let first_launch = settings_window::first_launch(&config, &config_path);
+    let mut engine = match Engine::new(config, false) {
+        Err(e) if !cli.smoke_test => {
+            tracing::error!("{e:#}");
+            settings_window::cannot_start(&e);
+            return Ok(());
+        }
+        built => built?,
+    };
     engine.ui_host = Some(Arc::new(AppUiHost { proxy: proxy.clone() }));
     let engine = Arc::new(engine);
     // Clear what killed exports and edits left in the save folder (those
@@ -1096,32 +1135,10 @@ fn main() -> Result<()> {
     bugle_platform::staging::sweep_in_background(vec![engine.config.save_dir()]);
     notifications::init(engine.config.general.system_notifications, cli.smoke_test);
 
-    if !bugle_platform::screen_access_preflight() {
-        tracing::warn!("Screen Recording permission not granted; asking");
-        bugle_platform::screen_access_request();
-    }
-
     // Global hotkeys, resolved against the menu table. Bad bindings are
     // logged and skipped, never fatal.
-    let hotkey_manager = GlobalHotKeyManager::new().context("installing hotkey handler")?;
-    let mut hotkeys: HashMap<u32, Command> = HashMap::new();
-    let mut menu_keys: HashMap<&'static str, String> = HashMap::new();
-    let (pairs, mut hotkey_warnings) = commands::config_pairs(&engine.config.hotkeys);
-    let (plan, plan_warnings) = commands::plan(&pairs);
-    hotkey_warnings.extend(plan_warnings);
-    for b in plan {
-        match hotkey_manager.register(b.hotkey) {
-            Ok(()) => {
-                tracing::info!("hotkey {} → {}", b.combo, b.entry.name);
-                hotkeys.insert(b.hotkey.id(), b.entry.command);
-                menu_keys.insert(b.entry.name, b.combo);
-            }
-            Err(e) => hotkey_warnings.push(format!("[hotkeys] could not register {} for {}: {e}", b.combo, b.entry.name)),
-        }
-    }
-    for w in &hotkey_warnings {
-        tracing::warn!("{w}");
-    }
+    let mut hotkeys = shortcuts::Hotkeys::new().context("installing hotkey handler")?;
+    let hotkey_warnings = hotkeys.load(&engine.config.hotkeys);
     {
         let p = proxy.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
@@ -1132,7 +1149,7 @@ fn main() -> Result<()> {
     }
 
     // Menu + status item.
-    let items = build_menu(&engine.config, &menu_keys)?;
+    let items = build_menu(&engine.config, &hotkeys.menu_keys)?;
     let tray = TrayIconBuilder::new()
         .with_id("bugle")
         .with_menu(Box::new(items.menu.clone()))
@@ -1149,13 +1166,14 @@ fn main() -> Result<()> {
     }
 
     // Worker.
-    let (worker_tx, worker_rx) = mpsc::channel::<Action>();
+    let (worker_tx, worker_rx) = mpsc::channel::<(Arc<Engine>, Action)>();
     {
-        let engine = engine.clone();
         let p = proxy.clone();
-        std::thread::Builder::new().name("bugle-worker".into()).spawn(move || worker(engine, worker_rx, p))?;
+        std::thread::Builder::new().name("bugle-worker".into()).spawn(move || worker(worker_rx, p))?;
     }
 
+    let launch = settings_window::Launch { config: cli.config.clone(), serve: cli.serve };
+    let settings = settings_window::SettingsState::new(engine.config.clone(), &config_path, launch, cli.smoke_test);
     let mut app = App {
         engine: engine.clone(),
         config_path,
@@ -1165,8 +1183,9 @@ fn main() -> Result<()> {
         busy: false,
         record_running: false,
         api: None,
+        api_token: Default::default(),
         hotkeys,
-        _hotkey_manager: hotkey_manager,
+        settings,
         history_mtime: None,
         recent_probe: recent_probe::RecentProbe::start(recent_probe::INTERVAL),
         proxy: proxy.clone(),
@@ -1192,6 +1211,10 @@ fn main() -> Result<()> {
     if let Some(first) = hotkey_warnings.first() {
         let n = hotkey_warnings.len();
         app.toast_error(&format!("{n} hotkey binding{} skipped: {first}", if n == 1 { "" } else { "s" }));
+    }
+
+    if !cli.smoke_test {
+        app.welcome_at_launch(first_launch);
     }
 
     if let Some(source) = cli.annotate.clone() {
@@ -1222,7 +1245,7 @@ fn main() -> Result<()> {
             Event::UserEvent(e) => match e {
                 AppEvent::Menu(id) => app.on_menu(&id, control_flow),
                 AppEvent::HotKey(id) => {
-                    if let Some(command) = app.hotkeys.get(&id).copied() {
+                    if let Some(command) = app.hotkeys.command(id) {
                         app.run_command(command, control_flow);
                     }
                 }
@@ -1241,6 +1264,9 @@ fn main() -> Result<()> {
                     meter_smoke::open_probe(&app.tray, &app.items.menu, req)
                 }
                 AppEvent::LoginItem(req) => login_smoke::answer(app.items.login.as_mut(), req),
+                AppEvent::Settings(id, value) => app.on_settings(&id, &value, control_flow),
+                AppEvent::Problem(msg) => app.toast_error(&msg),
+                AppEvent::SettingsSmoke(req) => app.on_settings_smoke(req),
                 AppEvent::Quit => app.quit(control_flow),
             },
             Event::LoopDestroyed => {
