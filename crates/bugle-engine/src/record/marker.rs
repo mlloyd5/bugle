@@ -489,7 +489,7 @@ mod tests {
             output: out.to_path_buf(),
             label: None,
             source: "test".into(),
-            backend: super::super::Backend::Gif { stop, capture_done: done, handle: Some(handle) },
+            backend: super::super::Backend::Gif { stop, capture_done: done, capped: Default::default(), handle: Some(handle) },
             frames: Arc::new(AtomicU64::new(0)),
             max_seconds,
             finished_at: None,
