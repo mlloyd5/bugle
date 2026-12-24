@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(got("{nope}/shot"), (PathBuf::new(), "shot".into()));
         assert_eq!(got("a//./b / c"), (PathBuf::from("a/b"), "c".into()));
         let (dir, stem) = got("{year}/");
-        assert!(dir == PathBuf::from(&year) && stem.starts_with("Bugle "), "{stem}");
+        assert!(dir.as_os_str() == year.as_str() && stem.starts_with("Bugle "), "{stem}");
         // A value cannot climb out; the template must not.
         assert_eq!(got("{label}/shot"), (PathBuf::from("-"), "shot".into()));
         for bad in ["/tmp/x", " /x", "../x", "a/../../x", "a/ .. /x"] {

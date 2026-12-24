@@ -500,6 +500,8 @@ impl Default for S3Config {
 }
 
 /// Where synced files go, resolved from [`SyncConfig`].
+// One is made per sync, never a list: the size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SyncDestination {
     Folder(PathBuf),

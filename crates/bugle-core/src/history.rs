@@ -215,12 +215,12 @@ impl History {
     /// not swallow this one.
     fn append_locked(&self, line: &[u8]) -> Result<()> {
         let mut f = OpenOptions::new().create(true).read(true).append(true).open(&self.path)?;
-        let mut last = [b'\n'];
+        let mut last = *b"\n";
         if f.metadata()?.len() > 0 {
             f.seek(SeekFrom::End(-1))?;
             f.read_exact(&mut last)?;
         }
-        if last == [b'\n'] {
+        if last == *b"\n" {
             f.write_all(line)?;
         } else {
             f.write_all(&[b"\n", line].concat())?;
