@@ -1347,14 +1347,17 @@ pub(crate) fn smoke_fail(step: &str, err: impl std::fmt::Display) {
 /// `--smoke-test` step: pin a synthetic PNG (a temp file, not added to
 /// history, so the step does not depend on what the history holds) through
 /// `Engine::pin` and the UI host, check with the window server that one
-/// window of the image's size appeared, close it, and check it is gone. Any
+/// window of the image's on-screen size appeared, close it, and check it is gone. Any
 /// error fails the run.
 fn smoke_pin(engine: &Engine, proxy: &Proxy) {
-    const SIZE: (u32, u32) = (237, 151);
+    const SIZE: (u32, u32) = (236, 152);
+    // A pin shows the image at its on-screen size: half the pixels on Retina.
+    let scale = bugle_platform::main_display().map_or(1.0, |d| d.scale);
+    let (w0, h0) = (SIZE.0 as f64 / scale, SIZE.1 as f64 / scale);
     let pins = || -> Result<usize> {
         Ok(bugle_platform::windows(true)?
             .iter()
-            .filter(|w| w.pid == std::process::id() as i32 && w.frame.w == SIZE.0 as f64 && w.frame.h == SIZE.1 as f64)
+            .filter(|w| w.pid == std::process::id() as i32 && w.frame.w == w0 && w.frame.h == h0)
             .count())
     };
     // Poll until `want` such windows are on screen, for at most 2 s.

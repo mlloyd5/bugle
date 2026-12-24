@@ -1009,6 +1009,22 @@ static NSMutableArray<NSWindow *> *g_pins = nil;
 }
 @end
 
+/// The gap a pin placed by default keeps to the edges of the screen.
+static const CGFloat kPinMargin = 24;
+
+// The size in points a `px_w`×`px_h` image is pinned at when the caller gives
+// none: its size on a screen of `scale` pixels per point, made smaller in
+// proportion when that is more than `max_w`×`max_h`.
+void bugle_pin_default_size(double px_w, double px_h, double scale, double max_w, double max_h, double *w, double *h) {
+    if (!(scale > 0)) scale = 1;
+    *w = px_w / scale;
+    *h = px_h / scale;
+    if (!(*w > 0 && *h > 0 && max_w > 0 && max_h > 0)) return;
+    double fit = MIN(1.0, MIN(max_w / *w, max_h / *h));
+    *w *= fit;
+    *h *= fit;
+}
+
 static BuglePinView *pin_show(const uint8_t *png, size_t len, double x, double y, double w, double h, double opacity) {
     NSApplication *app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -1016,15 +1032,19 @@ static BuglePinView *pin_show(const uint8_t *png, size_t len, double x, double y
     if (!img) return nil;
     if (!g_pins) g_pins = [NSMutableArray array];
     CGFloat primaryH = [NSScreen screens].firstObject.frame.size.height;
+    NSScreen *screen = [NSScreen mainScreen];
+    NSRect vf = screen.visibleFrame;
     if (w <= 0 || h <= 0) {
-        NSSize s = img.size;
-        w = s.width;
-        h = s.height;
+        // Captures are saved in pixels, without a resolution, so the image's
+        // own size is twice what was on a Retina screen.
+        NSImageRep *rep = img.representations.firstObject;
+        NSSize s = rep.pixelsWide > 0 && rep.pixelsHigh > 0 ? NSMakeSize(rep.pixelsWide, rep.pixelsHigh) : img.size;
+        bugle_pin_default_size(s.width, s.height, screen.backingScaleFactor, vf.size.width - 2 * kPinMargin,
+                               vf.size.height - 2 * kPinMargin, &w, &h);
     }
     if (x < 0 || y < 0) {
-        NSRect vf = [NSScreen mainScreen].visibleFrame;
-        x = NSMaxX(vf) - w - 24;
-        y = primaryH - NSMaxY(vf) + 24;
+        x = NSMaxX(vf) - w - kPinMargin;
+        y = primaryH - NSMaxY(vf) + kPinMargin;
     }
     NSRect frame = NSMakeRect(x, primaryH - y - h, w, h);
     BugleOverlayWindow *win = [[BugleOverlayWindow alloc] initWithContentRect:frame

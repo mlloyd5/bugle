@@ -156,6 +156,8 @@ extern "C" {
     pub fn bugle_is_main_thread() -> i32;
     pub fn bugle_pin_image_show(png: *const u8, len: size_t, x: f64, y: f64, w: f64, h: f64, opacity: f64) -> i32;
     pub fn bugle_pin_close_all() -> i32;
+    #[cfg(test)]
+    pub fn bugle_pin_default_size(px_w: f64, px_h: f64, scale: f64, max_w: f64, max_h: f64, w: *mut f64, h: *mut f64);
     pub fn bugle_toast_show(
         png: *const u8,
         len: size_t,

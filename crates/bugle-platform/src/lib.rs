@@ -442,7 +442,8 @@ pub fn select_rect_blocking() -> Option<Rect> {
 
 /// Float an image above all windows until closed. Main thread only.
 /// Pass a negative origin to place it at the top-right of the main screen,
-/// and a zero size to use the image's natural point size.
+/// and a zero size for the image's size on that screen (its pixels over the
+/// screen's scale), smaller when it would not fit there.
 pub fn pin_image_blocking(png: &[u8], frame: Option<Rect>, opacity: f64) {
     let f = frame.unwrap_or(Rect::new(-1.0, -1.0, 0.0, 0.0));
     unsafe { ffi::bugle_pin_image_blocking(png.as_ptr(), png.len(), f.x, f.y, f.w, f.h, opacity) }
@@ -1512,6 +1513,28 @@ pub fn open_path(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_opens_at_its_on_screen_size_and_fits_the_screen() {
+        let size = |px: (f64, f64), scale: f64, room: (f64, f64)| {
+            let (mut w, mut h) = (0.0, 0.0);
+            unsafe { ffi::bugle_pin_default_size(px.0, px.1, scale, room.0, room.1, &mut w, &mut h) };
+            (w, h)
+        };
+        let room = (1464.0, 900.0);
+        assert_eq!(size((1000.0, 700.0), 1.0, room), (1000.0, 700.0));
+        // A 1000×700 pt capture on Retina is saved as 2000×1400 px.
+        assert_eq!(size((2000.0, 1400.0), 2.0, room), (1000.0, 700.0));
+        // A whole Retina screen, a wide strip, a tall page: shrunk to fit, in proportion.
+        for px in [(3024.0, 1964.0), (12000.0, 300.0), (800.0, 9000.0)] {
+            let (w, h) = size(px, 2.0, room);
+            assert!(w <= room.0 + 1e-9 && h <= room.1 + 1e-9, "{px:?} opens at {w}×{h}");
+            assert!((w / h - px.0 / px.1).abs() < 1e-6, "{px:?} is distorted: {w}×{h}");
+            assert!((w - room.0).abs() < 1e-9 || (h - room.1).abs() < 1e-9, "{px:?} is smaller than it need be: {w}×{h}");
+        }
+        // No screen to ask: the pixels.
+        assert_eq!(size((640.0, 480.0), 0.0, (-48.0, -48.0)), (640.0, 480.0));
+    }
 
     #[test]
     fn small_frames_keep_their_colour_through_write_and_read() {
