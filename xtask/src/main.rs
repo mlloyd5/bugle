@@ -13,7 +13,9 @@
 //! * `--smoke-vm` (on `bundle` and `verify`) runs the bundle's smoke test in
 //!   a throwaway VM through `smoke_vm.rs`; `--smoke-test` runs it on this Mac.
 //! * `icon` writes the `.icns` and a 1024 px PNG preview.
-//! * `check` runs clippy (warnings are errors) and the workspace tests.
+//! * `notices` writes `packaging/THIRD-PARTY-NOTICES.txt` (see `notices.rs`).
+//! * `check` runs clippy (warnings are errors), the workspace tests and
+//!   `notices --check`.
 //! * `smoke-vm` runs the bundle's `--smoke-test` in a throwaway Tart macOS
 //!   VM instead of on the host; `smoke-vm --prepare` makes its golden image
 //!   (see `smoke_vm.rs`).
@@ -40,6 +42,7 @@ macro_rules! errln {
 
 mod icns;
 mod interrupt;
+mod notices;
 mod plist;
 mod smoke_vm;
 
@@ -53,6 +56,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const APP_NAME: &str = "Bugle";
+const DMG_ATTEMPTS: u64 = 4;
 const APP_EXECUTABLE: &str = "bugle-app";
 const CLI_EXECUTABLE: &str = "bugle";
 const ICON_NAME: &str = "Bugle";
@@ -101,8 +105,16 @@ enum Cmd {
         out: Option<PathBuf>,
     },
     /// Run `cargo clippy --workspace --all-targets -- -D warnings` and
-    /// `cargo test --workspace`; fails if either does.
+    /// `cargo test --workspace`, and check that the third-party notices are
+    /// current; fails if any of them does.
     Check,
+    /// Write packaging/THIRD-PARTY-NOTICES.txt, the licences of every crate
+    /// in the shipped executables. Run it after changing Cargo.lock.
+    Notices {
+        /// Only fail if the file is out of date.
+        #[arg(long)]
+        check: bool,
+    },
     /// Build the bundle and run its `--smoke-test` in a throwaway Tart macOS
     /// VM (cloned from a golden image, deleted afterwards), so nothing shows
     /// on this Mac. `--prepare` makes the golden image once.
@@ -204,6 +216,7 @@ fn run_cli(cmd: Cmd) -> Result<()> {
             Ok(())
         }
         Cmd::Check => check(),
+        Cmd::Notices { check } => notices(check),
         Cmd::SmokeVm(args) => smoke_vm::smoke_vm(&args),
     }
 }
@@ -215,8 +228,9 @@ fn run_cli(cmd: Cmd) -> Result<()> {
 fn check() -> Result<()> {
     let clippy = run(cargo().args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]));
     let test = run(cargo().args(["test", "--workspace"]));
+    let notices = notices(true);
     let mut failed = Vec::new();
-    for (name, result) in [("clippy", clippy), ("tests", test)] {
+    for (name, result) in [("clippy", clippy), ("tests", test), ("third-party notices", notices)] {
         if let Err(e) = result {
             errln!("{name}: {e:#}");
             failed.push(name);
@@ -225,8 +239,43 @@ fn check() -> Result<()> {
     if !failed.is_empty() {
         bail!("check failed: {}", failed.join(" and "));
     }
-    outln!("check: clippy and tests passed");
+    outln!("check: clippy and tests passed, third-party notices are current");
     Ok(())
+}
+
+/// Writes the third-party notices, or (`check`) fails if they are stale.
+fn notices(check: bool) -> Result<()> {
+    // Both architectures, whichever one is built here: the file is the same
+    // for a host build and a universal one.
+    let docs = UNIVERSAL_TARGETS
+        .iter()
+        .map(|(target, _)| {
+            let args = ["metadata", "--format-version", "1", "--locked", "--filter-platform", target];
+            let out = interrupt::output(cargo().args(args).stderr(Stdio::inherit()), false, Wait::INTERRUPTIBLE)
+                .context("running cargo metadata")?;
+            if !out.status.success() {
+                bail!("cargo metadata failed ({})", out.status);
+            }
+            serde_json::from_slice(&out.stdout).context("parsing cargo metadata")
+        })
+        .collect::<Result<Vec<serde_json::Value>>>()?;
+    let text = notices::render(&docs)?;
+    let path = notices::path(&workspace_root());
+    if check {
+        if std::fs::read_to_string(&path).unwrap_or_default() != text {
+            bail!("{} is out of date; run `cargo xtask notices`", path.display());
+        }
+        return Ok(());
+    }
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    outln!("wrote {}", path.display());
+    Ok(())
+}
+
+/// The licence files every bundle carries in `Contents/Resources`, with
+/// their sources in the repository.
+fn license_files() -> [(&'static str, PathBuf); 2] {
+    [("LICENSE.txt", workspace_root().join("LICENSE")), (notices::FILE, notices::path(&workspace_root()))]
 }
 
 fn workspace_root() -> PathBuf {
@@ -367,6 +416,9 @@ fn bundle(args: &BundleArgs) -> Result<()> {
     std::fs::write(contents.join("Info.plist"), info)?;
     std::fs::write(contents.join("PkgInfo"), "APPL????")?;
     std::fs::write(resources.join(format!("{ICON_NAME}.icns")), icns::icns()?)?;
+    for (name, source) in license_files() {
+        std::fs::copy(&source, resources.join(name)).with_context(|| format!("copying {}", source.display()))?;
+    }
     outln!("assembled {}", app.display());
 
     // Sign inside-out: the nested CLI first, then the bundle (which seals the
@@ -725,8 +777,20 @@ fn make_dmg(app: &Path, dmg: &Path, ws: &Workspace) -> Result<()> {
     // ditto keeps the signature, extended attributes and the stapled ticket.
     run(Command::new("ditto").arg(app).arg(root.join(format!("{APP_NAME}.app"))))?;
     std::os::unix::fs::symlink("/Applications", root.join("Applications")).context("linking /Applications")?;
-    let _ = std::fs::remove_file(dmg);
-    run(Command::new("hdiutil").args(dmg_create_args(&root, &format!("{APP_NAME} {VERSION}"), dmg)))?;
+    // `hdiutil create` fails now and then with "Resource busy" on hosted CI
+    // runners; trying again is the known cure.
+    let mut attempt = 1;
+    loop {
+        let _ = std::fs::remove_file(dmg);
+        match run(Command::new("hdiutil").args(dmg_create_args(&root, &format!("{APP_NAME} {VERSION}"), dmg))) {
+            Ok(()) => break,
+            Err(e) if attempt == DMG_ATTEMPTS => return Err(e),
+            Err(e) => errln!("hdiutil create failed (attempt {attempt} of {DMG_ATTEMPTS}): {e:#}"),
+        }
+        interrupt::check()?;
+        std::thread::sleep(Duration::from_secs(2 * attempt));
+        attempt += 1;
+    }
     std::fs::remove_dir_all(&root)?;
     Ok(())
 }
@@ -863,6 +927,12 @@ fn verify(app: &Path, ws: &Workspace, archs: Option<&[&str]>) -> Result<()> {
         run(Command::new("plutil").arg("-lint").arg(&file))?;
         if !String::from_utf8_lossy(&ents.stdout).contains(ENTITLEMENT) {
             bail!("{} lacks the {ENTITLEMENT} entitlement", target.display());
+        }
+    }
+
+    for (name, _) in license_files() {
+        if !contents.join("Resources").join(name).is_file() {
+            bail!("Contents/Resources/{name} is missing");
         }
     }
 
