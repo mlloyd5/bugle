@@ -124,7 +124,7 @@ impl Engine {
             }
         }
         if p.exists() {
-            return Ok(media_from_file(&p));
+            return Ok(media_from_file(&absolute(&p)?));
         }
         Err(BugleError::MediaNotFound(source.to_string()).into())
     }
@@ -154,23 +154,28 @@ impl Engine {
         Ok((m, img))
     }
 
-    /// Where a new file should go, honouring an explicit output path.
-    pub fn output_path(&self, output: Option<&str>, ext: &str, vars: &HashMap<&str, String>) -> PathBuf {
-        if let Some(o) = output {
-            let p = bugle_core::config::expand_tilde(o);
-            if p.is_dir() {
-                let stem = naming::render(&self.config.general.filename_template, vars);
-                return naming::unique_path(&p, &stem, ext);
+    /// Where a new file should go, honouring an explicit output path; its
+    /// folder is created. Always absolute: the path is recorded in history,
+    /// where a relative one would name another file from another directory.
+    pub fn output_path(&self, output: Option<&str>, ext: &str, vars: &HashMap<&str, String>) -> Result<PathBuf> {
+        let create = |dir: &Path| std::fs::create_dir_all(dir).with_context(|| format!("could not create the folder {}", dir.display()));
+        let dir = match output {
+            Some(o) => {
+                let p = absolute(&bugle_core::config::expand_tilde(o))?;
+                if !p.is_dir() {
+                    if let Some(parent) = p.parent() {
+                        create(parent)?;
+                    }
+                    return Ok(p);
+                }
+                p
             }
-            if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-            return p;
-        }
-        let dir = self.config.save_dir();
-        std::fs::create_dir_all(&dir).ok();
-        let stem = naming::render(&self.config.general.filename_template, vars);
-        naming::unique_path(&dir, &stem, ext)
+            None => absolute(&self.config.save_dir())?,
+        };
+        let (sub, stem) = naming::render_relative(&self.config.general.filename_template, vars)?;
+        let dir = dir.join(sub);
+        create(&dir)?;
+        Ok(naming::unique_path(&dir, &stem, ext))
     }
 
     /// Encode and save an image, sync it (see `[sync]`), record it in history.
@@ -178,7 +183,8 @@ impl Engine {
     /// `format` is the format the request asked for (`None` = not given).
     /// Without one, a recognised image extension on `output` decides, then
     /// the configured default. An explicit format that disagrees with the
-    /// extension wins and the extension is corrected.
+    /// extension wins and the extension is corrected. An image larger than
+    /// the format allows is saved as PNG.
     // Three internal callers, each passing different values; a struct would only rename these positions.
     #[allow(clippy::too_many_arguments)]
     pub fn save_image(
@@ -194,15 +200,23 @@ impl Engine {
         parent: Option<String>,
     ) -> Result<MediaItem> {
         let format = choose_image_format(format.into(), self.config.screenshots.format, output);
-        let path = match_extension(self.output_path(output, format.extension(), vars), format);
-        encode_to_path(img, format, quality, &path)?;
+        let format = format_that_fits(format, img.width(), img.height());
+        let path = match_extension(self.output_path(output, format.extension(), vars)?, format);
+        encode_to_path(img, format, quality, &path).with_context(|| format!("could not save to {}", path.display()))?;
         let mut m = MediaItem::new(kind, &path).with_size(img.width(), img.height());
         m.label = label;
         m.source = source;
         m.parent = parent;
-        self.history.push(&m)?;
+        self.history.push(&m).with_context(|| NotRecorded(path))?;
         self.sync_after_save(&mut m);
         Ok(m)
+    }
+
+    /// The error to report for a capture that [`Engine::save_image`] could
+    /// not save: the image exists nowhere else, so it is put on the clipboard
+    /// (unless the request said not to copy) and the error says so.
+    fn rescue_unsaved(&self, e: anyhow::Error, img: &RgbaImage, copy: Option<bool>) -> anyhow::Error {
+        rescue_unsaved_with(e, copy, || self.copy_to_clipboard(Path::new(""), Some(img)))
     }
 
     pub fn copy_to_clipboard(&self, path: &Path, img: Option<&RgbaImage>) -> Result<()> {
@@ -451,8 +465,8 @@ impl Engine {
         };
         let path = match output {
             Some(o) => {
-                let p = bugle_core::config::expand_tilde(o);
-                if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                let p = absolute(&bugle_core::config::expand_tilde(o))?;
+                if let Some(dir) = p.parent() {
                     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
                 }
                 p
@@ -635,6 +649,31 @@ fn is_explicit_path(source: &str) -> bool {
     source.starts_with('/') || source.starts_with('~') || source.contains('/')
 }
 
+/// `p` from the working directory, without touching the file system.
+fn absolute(p: &Path) -> Result<PathBuf> {
+    std::path::absolute(p).map_err(|e| BugleError::Invalid(format!("bad path {:?}: {e}", p.display().to_string())).into())
+}
+
+/// The context of an error met after the file was written: nothing is lost.
+#[derive(Debug)]
+struct NotRecorded(PathBuf);
+
+impl std::fmt::Display for NotRecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "saved to {}, but not added to the history", self.0.display())
+    }
+}
+
+fn rescue_unsaved_with(e: anyhow::Error, copy: Option<bool>, put: impl FnOnce() -> Result<()>) -> anyhow::Error {
+    if copy == Some(false) || e.downcast_ref::<NotRecorded>().is_some() {
+        return e;
+    }
+    match put() {
+        Ok(()) => e.context("not saved, but copied to the clipboard"),
+        Err(c) => e.context(format!("not saved, nor copied to the clipboard ({c:#})")),
+    }
+}
+
 fn media_from_file(p: &Path) -> MediaItem {
     let mut m = MediaItem::new(kind_from_path(p), p);
     if m.is_image() {
@@ -661,8 +700,8 @@ pub fn choose_image_format(explicit: Option<ImageFormat>, default: ImageFormat, 
 }
 
 /// Make a recognised image extension agree with `format` (an explicit
-/// `--format png` with `-o shot.jpg` writes `shot.png`). Unrecognised or
-/// missing extensions are left alone.
+/// `--format png` with `-o shot.jpg` writes `shot.png`). A missing extension
+/// is left alone, and so is an unrecognised one, with a warning.
 pub fn match_extension(path: PathBuf, format: ImageFormat) -> PathBuf {
     match format_from_extension(&path) {
         Some(f) if f != format => {
@@ -670,8 +709,27 @@ pub fn match_extension(path: PathBuf, format: ImageFormat) -> PathBuf {
             tracing::warn!("output {} does not match format {}; writing {}", path.display(), format.extension(), fixed.display());
             fixed
         }
+        None if path.extension().is_some() => {
+            tracing::warn!("{} is not an image extension Bugle writes; the file is {} data", path.display(), format.extension());
+            path
+        }
         _ => path,
     }
+}
+
+/// `format`, or PNG when a side of the image is longer than `format` can
+/// store (a long scrolling capture).
+pub fn format_that_fits(format: ImageFormat, width: u32, height: u32) -> ImageFormat {
+    let limit = match format {
+        ImageFormat::Webp => 16_383,
+        ImageFormat::Jpeg => 65_535,
+        ImageFormat::Png | ImageFormat::Tiff => return format,
+    };
+    if width.max(height) <= limit {
+        return format;
+    }
+    tracing::warn!("{width}x{height} is too large for {} (at most {limit} pixels per side); saving a PNG", format.extension());
+    ImageFormat::Png
 }
 
 /// Smallest and largest long edge [`encode_png_bounded`] accepts; requests
@@ -703,19 +761,47 @@ pub fn kind_from_path(p: &Path) -> MediaKind {
     }
 }
 
+/// Encode `img` into the file at `path`. It is written beside it and renamed
+/// into place once whole, so a full disk or a failed encode leaves neither a
+/// cut-off file nor a damaged original (annotating a file onto itself). A
+/// symlink stays, with the file it points to replaced, and an existing file
+/// keeps its permissions.
 pub fn encode_to_path(img: &RgbaImage, format: ImageFormat, quality: u8, path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let old = std::fs::metadata(&target).ok();
+    if old.as_ref().is_some_and(|m| !m.is_file()) {
+        // A device or a pipe: nothing to replace.
+        return encode_into(img, format, quality, &mut std::fs::File::create(&target)?);
+    }
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".bugle-save-")
+        // Less the umask, as for any new file (tempfile's own are 0600).
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(dir)?;
+    encode_into(img, format, quality, tmp.as_file_mut())?;
+    if let Some(old) = old {
+        tmp.as_file().set_permissions(old.permissions())?;
+    }
+    tmp.persist(&target).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn encode_into(img: &RgbaImage, format: ImageFormat, quality: u8, file: &mut std::fs::File) -> Result<()> {
     let dynimg = DynamicImage::ImageRgba8(img.clone());
+    let mut w = std::io::BufWriter::new(file);
     match format {
-        ImageFormat::Png => dynimg.save_with_format(path, image::ImageFormat::Png)?,
+        ImageFormat::Png => dynimg.write_to(&mut w, image::ImageFormat::Png)?,
         ImageFormat::Jpeg => {
-            let f = std::fs::File::create(path)?;
-            let mut w = std::io::BufWriter::new(f);
             let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality.clamp(1, 100));
             dynimg.to_rgb8().write_with_encoder(enc)?;
         }
-        ImageFormat::Webp => dynimg.save_with_format(path, image::ImageFormat::WebP)?,
-        ImageFormat::Tiff => dynimg.save_with_format(path, image::ImageFormat::Tiff)?,
+        ImageFormat::Webp => dynimg.write_to(&mut w, image::ImageFormat::WebP)?,
+        ImageFormat::Tiff => dynimg.write_to(&mut w, image::ImageFormat::Tiff)?,
     }
+    // A buffer that is only dropped hides an error in the last write.
+    std::io::Write::flush(&mut w)?;
     Ok(())
 }
 
@@ -806,6 +892,149 @@ mod tests {
         assert_eq!(match_extension(PathBuf::from("/t/shot.TIF"), Tiff), PathBuf::from("/t/shot.TIF"));
         assert_eq!(match_extension(PathBuf::from("/t/shot"), Png), PathBuf::from("/t/shot"));
         assert_eq!(match_extension(PathBuf::from("/t/shot.dat"), Png), PathBuf::from("/t/shot.dat"));
+    }
+
+    #[test]
+    fn oversized_images_fall_back_to_png() {
+        use ImageFormat::*;
+        assert_eq!(format_that_fits(Webp, 16_383, 16_383), Webp);
+        assert_eq!(format_that_fits(Webp, 400, 16_384), Png);
+        assert_eq!(format_that_fits(Jpeg, 65_535, 10), Jpeg);
+        assert_eq!(format_that_fits(Jpeg, 65_536, 10), Png);
+        assert_eq!(format_that_fits(Tiff, 100_000, 10), Tiff);
+
+        let (dir, mut engine) = temp_engine();
+        engine.config.screenshots.format = Webp;
+        let tall = RgbaImage::new(2, 17_000);
+        let save = |output: Option<&str>| save_plain(&engine, &tall, output).unwrap();
+        let m = save(None);
+        assert_eq!(m.path.extension().unwrap(), "png");
+        assert_eq!(image::image_dimensions(&m.path).unwrap(), (2, 17_000));
+        let asked = dir.path().join("asked.webp");
+        assert_eq!(save(asked.to_str()).path, dir.path().join("asked.png"));
+        assert!(!asked.exists(), "no empty file left behind");
+    }
+
+    fn save_plain(engine: &Engine, img: &RgbaImage, output: Option<&str>) -> Result<MediaItem> {
+        engine.save_image(img, MediaKind::Screenshot, None, 90, output, &HashMap::new(), None, None, None)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn encoding_replaces_the_file_whole_or_not_at_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let img = RgbaImage::from_pixel(36, 36, image::Rgba([1, 2, 3, 255]));
+        for f in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Webp, ImageFormat::Tiff] {
+            let p = at(&format!("a.{}", f.extension()));
+            encode_to_path(&img, f, 90, &p).unwrap();
+            assert_eq!(image::open(&p).unwrap().to_rgba8().dimensions(), (36, 36), "{f:?}");
+            std::fs::remove_file(&p).unwrap();
+        }
+        // The permissions any new file gets.
+        std::fs::write(at("plain"), b"").unwrap();
+        encode_to_path(&img, ImageFormat::Png, 90, &at("a.png")).unwrap();
+        assert_eq!(mode(&at("a.png")), mode(&at("plain")));
+
+        // A failed encode leaves the original, and nothing else.
+        let before = std::fs::read(at("a.png")).unwrap();
+        assert!(encode_to_path(&RgbaImage::new(1, 17_000), ImageFormat::Webp, 90, &at("a.png")).is_err());
+        assert_eq!(std::fs::read(at("a.png")).unwrap(), before);
+        assert!(encode_to_path(&RgbaImage::new(1, 17_000), ImageFormat::Webp, 90, &at("new.webp")).is_err());
+        assert_eq!(names(dir.path()), ["a.png", "plain"]);
+
+        // Through a symlink, keeping the link and the file's own mode.
+        std::fs::set_permissions(at("a.png"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("a.png", at("link.png")).unwrap();
+        encode_to_path(&RgbaImage::new(5, 5), ImageFormat::Png, 90, &at("link.png")).unwrap();
+        assert!(std::fs::symlink_metadata(at("link.png")).unwrap().is_symlink());
+        assert_eq!((image::image_dimensions(at("a.png")).unwrap(), mode(&at("a.png"))), ((5, 5), 0o640));
+    }
+
+    #[test]
+    fn output_paths_are_absolute_and_their_folders_exist() {
+        let (dir, mut engine) = temp_engine();
+        let vars = HashMap::new();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(engine.output_path(Some("rel.png"), "png", &vars).unwrap(), cwd.join("rel.png"));
+        assert_eq!(engine.output_path(Some("./rel.png"), "png", &vars).unwrap(), cwd.join("rel.png"));
+        assert!(engine.output_path(Some(""), "png", &vars).is_err());
+
+        engine.config.general.filename_template = "{year}/{nope}/shot".into();
+        let year = chrono::Local::now().format("%Y").to_string();
+        let out = dir.path().join("out");
+        assert_eq!(engine.output_path(None, "png", &vars).unwrap(), out.join(&year).join("shot.png"));
+        assert!(out.join(&year).is_dir());
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        assert_eq!(engine.output_path(other.to_str(), "png", &vars).unwrap(), other.join(&year).join("shot.png"));
+        let m = save_plain(&engine, &RgbaImage::new(2, 2), None).unwrap();
+        assert_eq!(m.path, out.join(&year).join("shot.png"));
+
+        engine.config.general.filename_template = "../shot".into();
+        let e = save_plain(&engine, &RgbaImage::new(2, 2), None).unwrap_err();
+        assert!(matches!(e.downcast_ref::<BugleError>(), Some(BugleError::Invalid(_))), "{e:#}");
+    }
+
+    #[test]
+    fn save_errors_name_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut engine) = temp_engine();
+        let out = engine.config.save_dir();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = format!("{:#}", save_plain(&engine, &RgbaImage::new(2, 2), None).unwrap_err());
+        assert!(e.contains("could not save to") && e.contains(out.to_str().unwrap()) && e.contains("denied"), "{e}");
+        engine.config.general.save_dir = out.join("sub").display().to_string();
+        let e = format!("{:#}", save_plain(&engine, &RgbaImage::new(2, 2), None).unwrap_err());
+        assert!(e.contains("could not create the folder") && e.contains("denied"), "{e}");
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Written but not recorded: the error says where the file is.
+        engine.history = History::open(dir.path().join("gone/history.jsonl")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("gone")).unwrap();
+        let shot = dir.path().join("shot.png");
+        let e = save_plain(&engine, &RgbaImage::new(2, 2), shot.to_str()).unwrap_err();
+        assert!(format!("{e:#}").contains("shot.png, but not added to the history") && shot.exists(), "{e:#}");
+        let e = rescue_unsaved_with(e, None, || panic!("the file is there; the clipboard is left alone"));
+        assert!(!format!("{e:#}").contains("clipboard"), "{e:#}");
+    }
+
+    #[test]
+    fn a_capture_that_cannot_be_saved_goes_to_the_clipboard() {
+        let unsaved = || anyhow::Error::new(BugleError::Invalid("bad template".into())).context("could not save to /x.png");
+        for copy in [None, Some(true)] {
+            let mut copied = false;
+            let e = rescue_unsaved_with(unsaved(), copy, || {
+                copied = true;
+                Ok(())
+            });
+            assert!(copied);
+            let msg = format!("{e:#}");
+            assert!(msg.starts_with("not saved, but copied to the clipboard: could not save to /x.png"), "{msg}");
+            assert!(matches!(e.downcast_ref::<BugleError>(), Some(BugleError::Invalid(_))), "the type survives");
+        }
+        let e = rescue_unsaved_with(unsaved(), Some(false), || panic!("asked not to copy"));
+        assert!(format!("{e:#}").starts_with("could not save to"));
+        let e = format!("{:#}", rescue_unsaved_with(unsaved(), None, || bail!("no pasteboard")));
+        assert!(e.contains("nor copied to the clipboard (no pasteboard)") && e.contains("/x.png"), "{e}");
+    }
+
+    #[test]
+    fn files_given_by_relative_path_are_recorded_absolute() {
+        let (_dir, engine) = temp_engine();
+        let local = tempfile::Builder::new().prefix("bugle-relative-test-").suffix(".png").tempfile_in(".").unwrap();
+        RgbaImage::new(3, 3).save(local.path()).unwrap();
+        let name = local.path().file_name().unwrap().to_str().unwrap();
+        let m = engine.resolve_media(name).unwrap();
+        assert_eq!(m.path, std::env::current_dir().unwrap().join(name));
+        assert_eq!(m.width, Some(3));
     }
 
     #[test]
@@ -1037,7 +1266,7 @@ mod tests {
         assert_eq!(engine.resolve_media(&name).unwrap().path, stored);
         // With a separator it is a path again.
         let explicit = format!("./{name}");
-        assert_eq!(engine.resolve_media(&explicit).unwrap().path, PathBuf::from(&explicit));
+        assert_eq!(engine.resolve_media(&explicit).unwrap().path, std::env::current_dir().unwrap().join(&name));
         // Absolute paths resolve to files; unknown names are not found.
         assert_eq!(engine.resolve_media(stored.to_str().unwrap()).unwrap().path, stored);
         let missing = engine.resolve_media("no-such-id-or-file").unwrap_err();

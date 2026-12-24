@@ -103,6 +103,7 @@ impl Engine {
             bail!("scrolling capture posts scroll events and needs Accessibility access (System Settings → Privacy & Security → Accessibility)");
         }
         let rect = req.rect;
+        crate::capture::check_on_display(&rect, &bugle_platform::displays()?)?;
         let at = rect.center();
         let horizontal = req.horizontal;
 
@@ -125,7 +126,8 @@ impl Engine {
             req.options.label.clone(),
             Some(format!("scrolling capture {rect} ({frames} frames)")),
             None,
-        )?;
+        );
+        let media = media.map_err(|e| self.rescue_unsaved(e, &canvas, req.options.copy))?;
         if req.options.copy.unwrap_or(self.config.general.copy_to_clipboard) {
             self.copy_to_clipboard(&media.path, Some(&canvas))?;
         }

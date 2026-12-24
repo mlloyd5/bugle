@@ -719,7 +719,11 @@ impl Engine {
                 };
                 (d.frame, None)
             }
-            CaptureTarget::Area { rect } => (*rect, None),
+            CaptureTarget::Area { rect } => {
+                validate_record_rect(rect)?;
+                crate::capture::check_on_display(rect, &bugle_platform::displays()?)?;
+                (*rect, None)
+            }
             CaptureTarget::Window { id, title, owner } => {
                 let w = self.resolve_window(*id, title.as_deref(), owner.as_deref())?;
                 (w.frame, Some(w))
@@ -777,7 +781,7 @@ impl Engine {
                 if req.mix_audio {
                     tracing::warn!("mix_audio applies to video recordings; a GIF has no audio");
                 }
-                let output = self.output_path(req.output.as_deref(), "gif", &vars);
+                let output = self.output_path(req.output.as_deref(), "gif", &vars)?;
                 let stop = Arc::new(AtomicBool::new(false));
                 let capture_done = Arc::new(AtomicBool::new(false));
                 let fps = gif_fps;
@@ -797,7 +801,7 @@ impl Engine {
             }
             RecordingFormat::Mov | RecordingFormat::Mp4 => {
                 let wants_mp4 = req.format == RecordingFormat::Mp4;
-                let output = self.output_path(req.output.as_deref(), if wants_mp4 { "mp4" } else { "mov" }, &vars);
+                let output = self.output_path(req.output.as_deref(), if wants_mp4 { "mp4" } else { "mov" }, &vars)?;
                 let microphone = req.microphone || self.config.recordings.microphone;
                 let system_audio = req.system_audio || self.config.recordings.system_audio;
                 let highlight_clicks = req.highlight_clicks || self.config.recordings.highlight_clicks;

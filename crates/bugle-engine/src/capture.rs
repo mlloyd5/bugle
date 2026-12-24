@@ -28,6 +28,16 @@ pub fn validate_rect(r: &Rect) -> Result<()> {
     Ok(())
 }
 
+/// Refuse an area outside every display: it holds no pixels, so a capture of
+/// it (a mistyped coordinate) would be a blank image that looks like success.
+pub fn check_on_display(r: &Rect, displays: &[DisplayInfo]) -> Result<()> {
+    if displays.is_empty() || displays.iter().any(|d| r.intersection(&d.frame).is_some()) {
+        return Ok(());
+    }
+    let frames: Vec<String> = displays.iter().map(|d| d.frame.to_string()).collect();
+    Err(BugleError::Invalid(format!("area {r} is outside every display (x,y,w,h in points: {})", frames.join("; "))).into())
+}
+
 /// Validate the rect of an area target (other targets carry none).
 pub fn validate_target(t: &CaptureTarget) -> Result<()> {
     match t {
@@ -140,6 +150,7 @@ impl Engine {
             }
             CaptureTarget::Area { rect } => {
                 validate_rect(rect)?;
+                check_on_display(rect, &bugle_platform::displays()?)?;
                 let img = bugle_platform::capture_area(*rect, show_cursor)?;
                 let scale = img.width() as f64 / rect.w.max(1.0);
                 Ok((self.maybe_downscale(img, scale), Some(*rect), None))
@@ -284,7 +295,8 @@ impl Engine {
             o.label.clone(),
             Some(source),
             None,
-        )?;
+        );
+        let media = media.map_err(|e| self.rescue_unsaved(e, &image, o.copy))?;
         if o.copy.unwrap_or(self.config.general.copy_to_clipboard) {
             self.copy_to_clipboard(&media.path, Some(&image))?;
         }
@@ -319,6 +331,20 @@ mod tests {
         }
         assert!(validate_target(&CaptureTarget::Area { rect: Rect::new(0.0, 0.0, f64::NAN, 1.0) }).is_err());
         assert!(validate_target(&CaptureTarget::AllScreens).is_ok());
+    }
+
+    #[test]
+    fn areas_must_touch_a_display() {
+        let displays = [display(1, 0.0, 0.0, 1512.0, 982.0, 2.0), display(2, -1920.0, -100.0, 1920.0, 1080.0, 1.0)];
+        for ok in [Rect::new(10.0, 10.0, 50.0, 50.0), Rect::new(1500.0, 970.0, 500.0, 500.0), Rect::new(-1920.0, -100.0, 5.0, 5.0)] {
+            check_on_display(&ok, &displays).unwrap();
+        }
+        for bad in [Rect::new(5000.0, 5000.0, 100.0, 100.0), Rect::new(1512.0, 0.0, 10.0, 10.0), Rect::new(100.0, -90.0, 50.0, 50.0)] {
+            let e = check_on_display(&bad, &displays).unwrap_err();
+            assert!(matches!(e.downcast_ref::<BugleError>(), Some(BugleError::Invalid(_))), "{bad:?}");
+            assert!(e.to_string().contains("0,0,1512,982"), "{e}");
+        }
+        check_on_display(&Rect::new(0.0, 0.0, 1.0, 1.0), &[]).unwrap();
     }
 
     #[test]
