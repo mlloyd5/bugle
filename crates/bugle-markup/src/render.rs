@@ -5,12 +5,13 @@
 
 use crate::color::Color;
 use crate::model::*;
-use ab_glyph::{FontVec, PxScale};
+use ab_glyph::{Font, FontVec, PxScale};
 use anyhow::{anyhow, Context, Result};
 use bugle_core::{Point, Rect};
 use image::{imageops, GenericImageView, Rgba, RgbaImage};
 use imageproc::drawing::{draw_text_mut, text_size, Blend};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const FONT_CANDIDATES: &[(&str, u32)] = &[
     ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
@@ -21,16 +22,36 @@ const FONT_CANDIDATES: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
 ];
 
+/// Used for labels with characters the main font lacks (Chinese, Japanese,
+/// Korean, symbols): the one system font that covers them all in outlines
+/// `ab_glyph` can read. It has no emoji.
+const FALLBACK_FONT: &str = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
+
 /// Rendering defaults (filled from `MarkupConfig`).
 pub struct Renderer {
     pub font: FontVec,
     pub defaults: Style,
+    /// [`FALLBACK_FONT`] (23 MB), read by the first label that needs it.
+    fallback: OnceLock<Option<FontVec>>,
 }
 
 impl Renderer {
     pub fn new(font_path: Option<&Path>, defaults: Style) -> Result<Self> {
         let font = load_font(font_path)?;
-        Ok(Self { font, defaults })
+        Ok(Self { font, defaults, fallback: OnceLock::new() })
+    }
+
+    /// The font to measure and draw `text` with: the main one, unless the
+    /// fallback has more of its characters. One font per label, so its lines
+    /// match.
+    fn font_for(&self, text: &str) -> &FontVec {
+        let missing = |f: &FontVec| text.chars().filter(|c| !c.is_whitespace() && !c.is_control() && f.glyph_id(*c).0 == 0).count();
+        let lacking = missing(&self.font);
+        if lacking == 0 {
+            return &self.font;
+        }
+        let fallback = self.fallback.get_or_init(|| load_font(Some(Path::new(FALLBACK_FONT))).ok());
+        fallback.as_ref().filter(|f| missing(f) < lacking).unwrap_or(&self.font)
     }
 
     pub fn with_defaults() -> Result<Self> {
@@ -184,9 +205,10 @@ impl Renderer {
 
     fn draw_text(&self, img: &mut RgbaImage, at: Point, text: &str, size: f32, color: Color, background: Option<Color>) {
         let scale = PxScale::from(size);
+        let font = self.font_for(text);
         let line_h = (size * 1.25).round() as f64;
         let lines = text_lines(text);
-        let widths: Vec<u32> = lines.iter().map(|l| text_size(scale, &self.font, l).0).collect();
+        let widths: Vec<u32> = lines.iter().map(|l| text_size(scale, font, l).0).collect();
         let max_w = widths.iter().copied().max().unwrap_or(0) as f64;
         let total_h = line_h * lines.len().max(1) as f64;
         if let Some(bg) = background {
@@ -203,7 +225,7 @@ impl Renderer {
                 at.x.round() as i32,
                 (at.y + i as f64 * line_h).round() as i32,
                 scale,
-                &self.font,
+                font,
                 line,
             );
         }
@@ -945,6 +967,33 @@ mod tests {
     fn inked(img: &RgbaImage, r: (u32, u32, u32, u32)) -> usize {
         let bg = Rgba([240, 240, 240, 255]);
         (r.1..r.1 + r.3).flat_map(|y| (r.0..r.0 + r.2).map(move |x| (x, y))).filter(|&(x, y)| *img.get_pixel(x, y) != bg).count()
+    }
+
+    #[test]
+    fn labels_fall_back_to_a_font_with_their_characters() {
+        let r = Renderer::with_defaults().unwrap();
+        for text in ["Hello", "Žluťoučký kůň", "Привет", "a\nb\tc", ""] {
+            assert!(std::ptr::eq(r.font_for(text), &r.font), "{text:?}");
+        }
+        assert!(r.fallback.get().is_none(), "not read until a label needs it");
+        for text in ["日本語", "漢字 kanji", "한국어", "done ✓"] {
+            let f = r.font_for(text);
+            assert!(!std::ptr::eq(f, &r.font), "{text:?}");
+            assert!(text.chars().filter(|c| !c.is_whitespace()).all(|c| f.glyph_id(c).0 != 0), "{text:?}");
+        }
+        // Neither font has emoji: the label keeps the main one.
+        assert!(std::ptr::eq(r.font_for("ok 👍"), &r.font));
+
+        // Drawn with it: two different characters are not the same empty box.
+        let draw = |text: &str| {
+            let doc: Annotation = serde_json::from_value(serde_json::json!({
+                "shapes": [{"type":"text","at":{"x":10,"y":10},"text":text,"font_size":40,"color":"black"}]
+            }))
+            .unwrap();
+            r.render(&base(), &doc).unwrap()
+        };
+        assert!(inked(&draw("日"), (0, 0, 200, 120)) > 50);
+        assert_ne!(draw("日"), draw("本"));
     }
 
     #[test]
