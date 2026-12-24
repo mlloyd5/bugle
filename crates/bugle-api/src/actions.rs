@@ -364,7 +364,12 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             Ok(ActionOutput::json(json!({"media_id": media.id, "text": r.text, "lines": r.lines, "engine": r.engine})))
         }
         "describe" => {
-            let mut req: DescribeRequest = serde_json::from_value(args.clone())?;
+            // Optional in the schema, a required field of the request type.
+            let mut args = args;
+            if let Some(o) = args.as_object_mut() {
+                o.entry("source").or_insert_with(|| "latest".into());
+            }
+            let mut req: DescribeRequest = serde_json::from_value(args)?;
             if req.source.is_empty() {
                 req.source = "latest".into();
             }
@@ -635,6 +640,27 @@ pub(crate) mod tests {
             assert!(format!("{err:#}").contains(says), "{name} {args}: {err:#}");
         }
         assert!(gif.exists());
+    }
+
+    #[tokio::test]
+    async fn describe_defaults_to_the_latest_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = bugle_core::Config::default();
+        cfg.general.save_dir = tmp.path().join("save").display().to_string();
+        cfg.general.history_path = Some(tmp.path().join("history.jsonl").display().to_string());
+        let echo = bugle_core::config::ProviderConfig {
+            kind: "command".into(),
+            command: vec!["/bin/echo".into(), "seen".into()],
+            ..Default::default()
+        };
+        cfg.ai.providers.insert("echo".into(), echo);
+        cfg.ai.default_vision = Some("echo".into());
+        let engine = Arc::new(Engine::new(cfg, false).unwrap());
+        let png = tmp.path().join("in.png");
+        image::RgbaImage::from_pixel(8, 6, image::Rgba([1, 2, 3, 255])).save(&png).unwrap();
+        run(&engine, "annotate", json!({"source": png, "annotation": {"canvas": {"padding": 2}}})).await.unwrap();
+        let out = run(&engine, "describe", json!({})).await.unwrap();
+        assert_eq!(out.json["description"], "seen");
     }
 
     #[test]
