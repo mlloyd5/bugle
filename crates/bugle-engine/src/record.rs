@@ -21,7 +21,7 @@ use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,9 @@ pub struct RecorderState {
     /// of the slot (set with `inner` locked), so a start meanwhile
     /// answers "busy" at once instead of waiting for the save.
     saving: AtomicBool,
+    /// Recordings out of the slot whose file is not finished yet, however
+    /// they were stopped ([`Engine::recording_finishing`]).
+    finishing: AtomicUsize,
     /// Held (written) by [`Engine::hold_recording_save`], so a smoke test
     /// can look at the app while [`Engine::record_reap`] is saving; the reap
     /// takes it (read) once the file is written, before `saving` clears.
@@ -67,6 +70,27 @@ struct SavingGuard<'a>(&'a AtomicBool);
 impl Drop for SavingGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Counts a recording in [`RecorderState::finishing`] until its save ends
+/// (by an error or a panic too), then tells the UI host. Taken with the
+/// recorder slot still locked, so a recording is always visible either there
+/// or here: a quit between the two would lose it.
+struct FinishingGuard<'a>(&'a Engine);
+
+impl<'a> FinishingGuard<'a> {
+    fn new(engine: &'a Engine) -> Self {
+        engine.recorder_state.finishing.fetch_add(1, Ordering::SeqCst);
+        Self(engine)
+    }
+}
+
+impl Drop for FinishingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.recorder_state.finishing.fetch_sub(1, Ordering::SeqCst);
+        // After the count, so a host that waits for it to reach zero can.
+        self.0.recording_changed();
     }
 }
 
@@ -560,8 +584,9 @@ impl Engine {
                 bail!("a recording is already in progress");
             }
             let finished = g.take().expect("checked above");
+            let finishing = FinishingGuard::new(self);
             drop(g);
-            match self.finish(finished) {
+            match self.finish(finished, finishing) {
                 Ok(m) => tracing::info!("finalised the previous recording: {}", m.path.display()),
                 Err(e) => tracing::warn!("finalising the previous recording failed: {e:#}"),
             }
@@ -583,13 +608,14 @@ impl Engine {
             return None;
         }
         let finished = g.take().expect("checked above");
+        let finishing = FinishingGuard::new(self);
         self.recorder_state.saving.store(true, Ordering::SeqCst);
         let saving = SavingGuard(&self.recorder_state.saving);
         // Stored before the slot is seen to be free, so a `record_stop`
         // racing the finalisation finds the result once it is there.
         let mut reaped = self.recorder_state.reaped.lock().unwrap_or_else(|e| e.into_inner());
         drop(g);
-        let r = self.finish(finished);
+        let r = self.finish(finished, finishing);
         drop(self.recorder_state.save_hold.read().unwrap_or_else(|e| e.into_inner()));
         let copy = match &r {
             Ok(m) => Ok(m.clone()),
@@ -606,6 +632,18 @@ impl Engine {
     /// status reads idle meanwhile, and a [`Engine::record_start`] is busy).
     pub fn recording_saving(&self) -> bool {
         self.recorder_state.saving.load(Ordering::SeqCst)
+    }
+
+    /// Whether the file of any stopped recording is still being written,
+    /// converted, recorded in the history or synced, whoever stopped it
+    /// ([`Engine::record_stop`], a reap, or a start that found one already
+    /// ended). The status reads idle meanwhile, so this is what a front end
+    /// checks before it exits; [`UiHost::recording_changed`] is called when
+    /// it turns false.
+    ///
+    /// [`UiHost::recording_changed`]: crate::UiHost::recording_changed
+    pub fn recording_finishing(&self) -> bool {
+        self.recorder_state.finishing.load(Ordering::SeqCst) > 0
     }
 
     /// For the app's `--smoke-test` only: while the returned guard lives, an
@@ -909,17 +947,18 @@ impl Engine {
                 _ => Err(anyhow!("no recording in progress")),
             };
         };
+        let finishing = FinishingGuard::new(self);
         drop(g);
-        self.finish(active)
+        self.finish(active, finishing)
     }
 
     /// Finalise `active`, just taken out of the slot, telling the UI host
     /// once it is idle (it can show that while an MP4 export runs) and again
-    /// once the file is done.
-    fn finish(&self, active: Active) -> Result<MediaItem> {
+    /// once the file is done (`finishing` does the latter).
+    fn finish(&self, active: Active, finishing: FinishingGuard<'_>) -> Result<MediaItem> {
         self.recording_changed();
         let r = self.finalize(active);
-        self.recording_changed();
+        drop(finishing);
         r
     }
 
@@ -1403,6 +1442,8 @@ mod tests {
     struct Watcher {
         engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
         seen: Mutex<Vec<RecordingState>>,
+        /// `recording_finishing` at each of those calls.
+        finishing: Mutex<Vec<bool>>,
     }
 
     impl crate::UiHost for Watcher {
@@ -1415,8 +1456,9 @@ mod tests {
         fn recording_changed(&self) {
             // Called without the recorder locked: reading the status here
             // (as the app does, on its main thread) must not deadlock.
-            let state = self.engine.get().and_then(std::sync::Weak::upgrade).map(|e| e.record_status().state);
-            self.seen.lock().unwrap().push(state.expect("engine alive"));
+            let engine = self.engine.get().and_then(std::sync::Weak::upgrade).expect("engine alive");
+            self.seen.lock().unwrap().push(engine.record_status().state);
+            self.finishing.lock().unwrap().push(engine.recording_finishing());
         }
     }
 
@@ -1468,6 +1510,42 @@ mod tests {
         engine.install(engine.idle_recorder().unwrap(), active(backend, tmp.path().join("b.gif"), None));
         assert!(engine.record_stop().is_err());
         assert_eq!(seen()[3..], [RecordingState::Active, RecordingState::Idle, RecordingState::Idle]);
+    }
+
+    /// Quitting between a stop and the end of its save lost the recording:
+    /// the status is idle then and nothing else said a save was running.
+    #[test]
+    fn a_stopped_recording_is_finishing_until_it_is_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine, watcher) = watched_engine(tmp.path());
+        let slow = |fail: bool| {
+            let (gate, wait) = std::sync::mpsc::channel::<()>();
+            let out = tmp.path().join("slow.gif");
+            let out2 = out.clone();
+            let (backend, _) = gif(Default::default(), move || {
+                wait.recv()?;
+                if fail {
+                    bail!("encoder failed");
+                }
+                RgbaImage::new(4, 4).save(&out2)?;
+                Ok(1)
+            });
+            engine.install(engine.idle_recorder().unwrap(), active(backend, out, None));
+            gate
+        };
+        for fail in [false, true] {
+            watcher.finishing.lock().unwrap().clear();
+            let gate = slow(fail);
+            assert!(!engine.recording_finishing(), "still capturing");
+            let e = engine.clone();
+            let stop = std::thread::spawn(move || e.record_stop());
+            wait_until(|| engine.record_status().state == RecordingState::Idle);
+            assert!(engine.recording_finishing(), "out of the slot, not saved yet");
+            gate.send(()).unwrap();
+            assert_eq!(stop.join().unwrap().is_err(), fail);
+            assert!(!engine.recording_finishing());
+            assert_eq!(*watcher.finishing.lock().unwrap(), [false, true, false], "the host hears it end");
+        }
     }
 
     #[test]
