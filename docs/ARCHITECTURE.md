@@ -181,7 +181,9 @@ variants, which never nest a run loop.
 `Annotation` documents (serde) and a renderer. Shapes are rasterised from signed
 distance functions so strokes are anti-aliased without a vector library; text uses
 `ab_glyph` with a system font (Arial Bold → Helvetica → Geneva), one line per
-`text_lines` entry (`\n`, `\r\n`, a lone `\r`, U+2028/U+2029). The canvas
+`text_lines` entry (`\n`, `\r\n`, a lone `\r`, U+2028/U+2029). A label with
+characters that font lacks is drawn in Arial Unicode instead (CJK, symbols; no
+emoji). The canvas
 shadow blurs a one-channel mask with three box blurs (running sums), so its
 cost does not grow with the blur radius. `Shape::translate` and
 `Annotation::source_origin` (where source pixel (0, 0) lands after crop and
@@ -208,18 +210,25 @@ The orchestration layer. `Engine` owns the config, history, AI registry and the
 recorder state machine, and exposes one method per user-facing action:
 
 * `capture` — delay → `grab` (per target) → optional Retina downscale → encode →
-  history → clipboard.
+  history → clipboard. Images are encoded beside the target and renamed into
+  place, as PNG when the size is too large for WebP or JPEG; a capture that
+  cannot be saved goes to the clipboard instead. `Engine::output_path` makes
+  every recorded path absolute.
 * `scroll_capture` — grab, post scroll, settle, grab, measure shift (Vision
   registration; row-profile correlation fallback for sticky headers), append the
   new strip, repeat until the frame stops changing.
-* `record_start/stop` — GIF: a thread grabbing frames at N fps, encoded on stop.
+* `record_start/stop` — GIF: a thread grabbing frames at N fps, encoded on stop;
+  at 1 GiB of frames or 10 minutes it stops by itself, with that as
+  `MediaItem::failure`.
   Video: `screencapture -v` as a child process, stopped with SIGINT, remuxed to MP4
   with `AVAssetExportSession` passthrough — or, when system audio, `hide_cursor`
   or `cursor_events` is requested (`recordings.backend = "auto"`) or always
   (`"stream"`), the in-process
   ScreenCaptureKit recorder: one `SCStream` delivers screen and system-audio
   sample buffers, `AVAssetWriter` encodes them to H.264 + AAC straight into the
-  `.mp4` (a `.mov` request is remuxed afterwards). The microphone is an
+  `.mp4` (a `.mov` request is remuxed afterwards), with a movie fragment every
+  10 s, so what a crash leaves plays up to the last one; a finished file is a
+  plain MP4 with its index at the end. The microphone is an
   `AVCaptureSession` audio tap written as a second AAC track, retimed to the host
   clock; `export_audio_m4a` mixes both tracks when transcribing. With
   `mix_audio` (`[recordings]`, `--mix-audio`, action argument) a post-pass on the

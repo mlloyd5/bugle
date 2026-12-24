@@ -1973,9 +1973,11 @@ mod tests {
     fn failed_mix_keeps_the_recording() {
         let tmp = tempfile::tempdir().unwrap();
         // A real AVFoundation failure: the track headers are intact but the
-        // sample data is cut off.
+        // sample data is cut off (an export has the headers first).
         let rec = tmp.path().join("cut.mp4");
-        two_tracks_with_video(&rec);
+        let source = tempfile::Builder::new().suffix(".mp4").tempfile().unwrap();
+        two_tracks_with_video(source.path());
+        bugle_platform::export_mp4(source.path(), &rec).unwrap();
         let full = std::fs::read(&rec).unwrap();
         std::fs::write(&rec, &full[..full.len() / 2]).unwrap();
         assert_eq!(audio_track_count(&rec).unwrap(), 2, "fixture must keep its track headers");

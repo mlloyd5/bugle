@@ -167,10 +167,16 @@ int32_t bugle_video_track_count(const char *path);
 // `delay` seconds in. Each track plays a sine of `amplitude`: with `overlap`
 // all tracks play the same 440 Hz tone throughout, otherwise track i plays
 // 440*(i+1) Hz during the i-th equal slice only. `video` adds a 64x64 H.264
-// track at 10 fps. Returns a malloc'd error (free with bugle_free), NULL on
-// success.
+// track at 10 fps. Written with the stream recorder's writer; `interrupted`
+// (may be NULL) gets a copy of the file as it is before it is finished.
+// Returns a malloc'd error (free with bugle_free), NULL on success.
 char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double seconds, double amplitude, int32_t overlap,
-                                double delay, int32_t video);
+                                double delay, int32_t video, const char *interrupted);
+#ifdef __OBJC__
+@class AVAssetWriter;
+// The writer of ScreenCaptureKit recordings (shim.m), for the fixture above.
+AVAssetWriter *bugle_recording_writer(NSURL *url, NSError **error);
+#endif
 // Builds an audio sample buffer of `frames` frames at `rate` Hz from
 // `samples` (channel-major floats, `channels` blocks of `frames`), interleaved
 // or not, in `format` (0 float32, 1 int16, 2 float64, 3 int32, 4 big-endian
