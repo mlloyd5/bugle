@@ -170,7 +170,6 @@ int32_t bugle_list_displays(bugle_display_t *out, int32_t max) {
     int32_t count = 0;
     for (uint32_t i = 0; i < n && count < max; i++) {
         CGRect b = CGDisplayBounds(ids[i]);
-        size_t px = CGDisplayPixelsWide(ids[i]);
         bugle_display_t d;
         d.id = ids[i];
         d.x = b.origin.x; d.y = b.origin.y; d.w = b.size.width; d.h = b.size.height;
@@ -1112,6 +1111,8 @@ int32_t bugle_pin_close_all(void) {
 
 static NSPanel *g_toast = nil;
 static NSTimer *g_toast_timer = nil;
+/// The last toast that timed out, while it fades.
+static NSPanel *g_toast_fading = nil;
 
 @interface BugleToastView : NSVisualEffectView
 @property(nonatomic, copy) NSString *openPath;
@@ -1134,12 +1135,23 @@ static void toast_dismiss(void) {
     g_toast = nil;
     g_toast_timer = nil;
     if (!p) return;
+    g_toast_fading = p;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
         ctx.duration = 0.25;
         [p.animator setAlphaValue:0.0];
     } completionHandler:^{
         [p orderOut:nil];
+        if (g_toast_fading == p) g_toast_fading = nil;
     }];
+}
+
+void bugle_toast_hide(void) {
+    [g_toast_timer invalidate];
+    g_toast_timer = nil;
+    [g_toast orderOut:nil];
+    g_toast = nil;
+    [g_toast_fading orderOut:nil];
+    g_toast_fading = nil;
 }
 
 // Toasts and quick-access panels (panel.m) stay out of screen captures

@@ -166,6 +166,7 @@ extern "C" {
         open_path: *const c_char,
         seconds: f64,
     );
+    pub fn bugle_toast_hide();
     pub fn bugle_toast_set_capturable(on: i32);
     pub fn bugle_notice_windows(out: *mut u32, cap: i32) -> i32;
 

@@ -661,7 +661,7 @@ The "reap notices" step after it (`reap_smoke.rs`) makes the three notices
 show, each checked against what `App::on_reaped` notes it showed (how, title
 and subtitle) and found on screen (a window of the panel or toast that was
 not on screen before the case; a hidden panel is not), then closed or waited
-out: *Recording saved (Ns)* for the app's own recording (a 3.5 s
+out: *Recording saved (Ns)* for the app's own recording (a 1.5 s
 `max_seconds` recording that the step then reports as started by the worker,
 with the `RecordStarted` and `Done` the worker sends after *Record Video*; the app's own
 recordings stop by themselves only at a GIF's cap, which takes ten minutes);
@@ -687,7 +687,15 @@ until no toast or panel of the app is on screen, failing the run if one is
 still there after 7 s, rather than leaving them up for their timeout. The
 reap-notice step takes its own notices down (each panel closed, each toast
 waited out, the last one too), so the pictures of the *Open at Login* step
-after it show none.
+after it show none. The run ends by quitting while a recording's save is held
+(`saving_smoke::quit_while_saving`): the app must still be there 1.5 s later,
+quit by itself once the save is let go, and leave a readable movie
+(`saving_smoke::on_exit`, which removes it).
+A Record that started shows no notice (the status item counts, and the notice
+could be in the picture), unless `[recordings] microphone` is on and macOS
+refuses the microphone (`recording_view::microphone_notice`). A command dropped
+because the worker is busy gets a toast (`recording_view::busy_note`), except
+right after the first press and during a scrolling capture.
 When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a

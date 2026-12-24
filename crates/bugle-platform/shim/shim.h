@@ -135,6 +135,8 @@ void bugle_pin_default_size(double px_w, double px_h, double scale, double max_w
 int32_t bugle_pin_close_all(void);
 void bugle_toast_show(const uint8_t *png, size_t len, const char *title, const char *subtitle, const char *open_path,
                       double seconds);
+// Take the toast (one still fading out too) off screen at once. Main thread.
+void bugle_toast_hide(void);
 void bugle_toast_set_capturable(int32_t on);
 // Note a toast's or quick-access panel's window number; the window numbers
 // of all of them so far (up to `cap` into `out`; returns how many there are).

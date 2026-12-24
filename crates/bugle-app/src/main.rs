@@ -296,12 +296,14 @@ fn run_action(engine: &Engine, action: Action, proxy: &Proxy) -> Result<Option<N
             if let Some(own) = recording_view::OwnRecording::of(&status) {
                 proxy.send(AppEvent::RecordStarted(own));
             }
-            Ok(Some(Notice {
-                title: format!("Recording {}", if format == RecordingFormat::Gif { "GIF" } else { "video" }),
-                subtitle: status.output.as_deref().map(|p| file_name(std::path::Path::new(p))).unwrap_or_default(),
-                thumb: None,
-                open: None,
-            }))
+            // Nothing to say: the status item counts, and a notice would be
+            // on screen (so possibly in the picture) as the recording begins.
+            // A missing voice is worth that; checked after the start, which
+            // is what asks for the microphone the first time.
+            let microphone = engine.config.recordings.microphone && format != RecordingFormat::Gif;
+            Ok(microphone.then(|| recording_view::microphone_notice(bugle_platform::microphone_access())).flatten().map(
+                |(title, subtitle)| Notice { title: title.into(), subtitle: subtitle.into(), thumb: None, open: None },
+            ))
         }
         Action::StopRecording => {
             let media = engine.record_stop()?;

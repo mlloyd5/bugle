@@ -608,6 +608,12 @@ pub fn toast_show(png: Option<&[u8]>, title: &str, subtitle: &str, open_path: Op
     }
 }
 
+/// Take the toast off screen at once, one still fading out included, so the
+/// next screen capture or recording cannot contain it. Main thread only.
+pub fn toast_hide() {
+    unsafe { ffi::bugle_toast_hide() }
+}
+
 /// Whether toasts and quick-access panels shown from now on appear in screen
 /// captures. They do not by default (`NSWindowSharingNone`); `bugle-app
 /// --smoke-test` lets them while it takes screenshots of its UI for review.
