@@ -123,7 +123,8 @@ enum AppEvent {
     HotKey(u32),
     Ui(UiRequest),
     Done(Action, Result<Option<Notice>, String>),
-    ApiStopped(Option<String>),
+    /// The Agent API server of this [`ApiHandle::generation`] ended.
+    ApiStopped(u64, Option<String>),
     /// The engine started or stopped a recording, from whichever thread
     /// (the app's own Agent API included): redraw the recording state now.
     RecordingChanged,
@@ -440,10 +441,12 @@ fn file_name(p: &std::path::Path) -> String {
 // ---------------------------------------------------------------------------
 
 struct ApiHandle {
+    /// Which start this server came from ([`App::on_api_stopped`]).
+    generation: u64,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-fn start_api(engine: Arc<Engine>, proxy: Proxy) -> Result<ApiHandle> {
+fn start_api(engine: Arc<Engine>, proxy: Proxy, generation: u64) -> Result<ApiHandle> {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let bind = engine.config.api.bind.clone();
     let token = engine.config.api.token.clone();
@@ -455,9 +458,16 @@ fn start_api(engine: Arc<Engine>, proxy: Proxy) -> Result<ApiHandle> {
             })),
             Err(e) => Err(e.into()),
         };
-        proxy.send(AppEvent::ApiStopped(res.err().map(|e| format!("{e:#}"))));
+        proxy.send(AppEvent::ApiStopped(generation, res.err().map(|e| format!("{e:#}"))));
     })?;
-    Ok(ApiHandle { shutdown: Some(tx) })
+    Ok(ApiHandle { generation, shutdown: Some(tx) })
+}
+
+/// Whether the server of start `generation` is one that `api` replaced: it
+/// ends only once its open requests are answered, which can be after the user
+/// started the API again.
+fn replaced(api: Option<&ApiHandle>, generation: u64) -> bool {
+    api.is_some_and(|a| a.generation != generation)
 }
 
 impl ApiHandle {
@@ -559,6 +569,8 @@ struct App {
     /// [`recording_view::Saving::RecordWaits`].
     record_running: bool,
     api: Option<ApiHandle>,
+    /// Numbers the Agent API's starts.
+    api_generation: u64,
     hotkeys: HashMap<u32, Command>,
     _hotkey_manager: GlobalHotKeyManager,
     history_mtime: Option<SystemTime>,
@@ -968,7 +980,8 @@ impl App {
             self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
             return;
         }
-        match start_api(self.engine.clone(), self.proxy.clone()) {
+        self.api_generation += 1;
+        match start_api(self.engine.clone(), self.proxy.clone(), self.api_generation) {
             Ok(h) => {
                 self.api = Some(h);
                 self.items.api.set_text("Stop Agent API");
@@ -984,7 +997,11 @@ impl App {
         }
     }
 
-    fn on_api_stopped(&mut self, err: Option<String>) {
+    fn on_api_stopped(&mut self, generation: u64, err: Option<String>) {
+        if replaced(self.api.as_ref(), generation) {
+            tracing::debug!("an Agent API server that was replaced has ended ({err:?})");
+            return;
+        }
         self.api = None;
         self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
         if let Some(e) = err {
@@ -1168,6 +1185,7 @@ fn main() -> Result<()> {
         busy: false,
         record_running: false,
         api: None,
+        api_generation: 0,
         hotkeys,
         _hotkey_manager: hotkey_manager,
         history_mtime: None,
@@ -1231,7 +1249,7 @@ fn main() -> Result<()> {
                 }
                 AppEvent::Ui(req) => app.on_ui(req),
                 AppEvent::Done(action, result) => app.on_done(action, result),
-                AppEvent::ApiStopped(err) => app.on_api_stopped(err),
+                AppEvent::ApiStopped(generation, err) => app.on_api_stopped(generation, err),
                 AppEvent::RecordingChanged => app.on_recording_changed(),
                 AppEvent::RecordStarted(own) => app.own_recording = Some(own),
                 AppEvent::Reaped(r) => app.on_reaped(r),
@@ -1547,6 +1565,14 @@ fn smoke_audio_prompt(proxy: &Proxy) {
 mod tests {
     use super::*;
     use global_hotkey::hotkey::HotKey;
+
+    #[test]
+    fn a_replaced_api_server_ending_leaves_the_new_one_alone() {
+        let handle = |generation| ApiHandle { generation, shutdown: None };
+        assert!(replaced(Some(&handle(2)), 1), "stopped and started again meanwhile");
+        assert!(!replaced(Some(&handle(2)), 2), "it stopped by itself, or never bound");
+        assert!(!replaced(None, 2), "stopped by the user");
+    }
 
     #[test]
     fn default_hotkeys_parse() {

@@ -479,7 +479,8 @@ Engine actions run on one worker thread so the menu never blocks; when an action
 needs the crosshair overlay or a pin window, the engine's `UiHost` (implemented
 here) sends a request to the main thread and blocks the worker on a channel until
 the overlay calls back. The agent API can be started from the menu on a tokio
-runtime thread (`http::serve_with_shutdown`) and shares the same `Engine`, so API
+runtime thread (`http::serve_with_shutdown`; each start is numbered, so an old
+server that ends late does not take a new one down) and shares the same `Engine`, so API
 callers get the in-app overlay too. Feedback is a transient toast (`toast_show`)
 plus the shutter sound; the status item title shows `● m:ss` while recording,
 in the system font with monospaced digits (`status_item_mono_digits`, which
