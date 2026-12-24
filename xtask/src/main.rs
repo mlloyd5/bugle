@@ -14,8 +14,9 @@
 //!   a throwaway VM through `smoke_vm.rs`; `--smoke-test` runs it on this Mac.
 //! * `icon` writes the `.icns` and a 1024 px PNG preview.
 //! * `notices` writes `packaging/THIRD-PARTY-NOTICES.txt` (see `notices.rs`).
+//! * `site` writes the web page and the user guide to `target/site`.
 //! * `check` runs clippy (warnings are errors), the workspace tests and
-//!   `notices --check`.
+//!   `notices --check`, and builds the site to check its links.
 //! * `smoke-vm` runs the bundle's `--smoke-test` in a throwaway Tart macOS
 //!   VM instead of on the host; `smoke-vm --prepare` makes its golden image
 //!   (see `smoke_vm.rs`).
@@ -44,6 +45,7 @@ mod icns;
 mod interrupt;
 mod notices;
 mod plist;
+mod site;
 mod smoke_vm;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -108,6 +110,13 @@ enum Cmd {
     /// `cargo test --workspace`, and check that the third-party notices are
     /// current; fails if any of them does.
     Check,
+    /// Build the web site: the page in site/ and the guide in docs/guide/.
+    /// Fails on a broken link between pages.
+    Site {
+        /// Output directory (default target/site).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Write packaging/THIRD-PARTY-NOTICES.txt, the licences of every crate
     /// in the shipped executables. Run it after changing Cargo.lock.
     Notices {
@@ -217,6 +226,15 @@ fn run_cli(cmd: Cmd) -> Result<()> {
         }
         Cmd::Check => check(),
         Cmd::Notices { check } => notices(check),
+        Cmd::Site { out } => {
+            let out = match out {
+                Some(o) => std::path::absolute(o)?,
+                None => Workspace::load()?.target_dir.join("site"),
+            };
+            let pages = site::build(&workspace_root(), &out)?;
+            outln!("wrote {pages} pages to {}", out.display());
+            Ok(())
+        }
         Cmd::SmokeVm(args) => smoke_vm::smoke_vm(&args),
     }
 }
@@ -229,8 +247,9 @@ fn check() -> Result<()> {
     let clippy = run(cargo().args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]));
     let test = run(cargo().args(["test", "--workspace"]));
     let notices = notices(true);
+    let site = Workspace::load().and_then(|ws| site::build(&workspace_root(), &ws.scratch("site")?).map(drop));
     let mut failed = Vec::new();
-    for (name, result) in [("clippy", clippy), ("tests", test), ("third-party notices", notices)] {
+    for (name, result) in [("clippy", clippy), ("tests", test), ("third-party notices", notices), ("site", site)] {
         if let Err(e) = result {
             errln!("{name}: {e:#}");
             failed.push(name);
@@ -239,7 +258,7 @@ fn check() -> Result<()> {
     if !failed.is_empty() {
         bail!("check failed: {}", failed.join(" and "));
     }
-    outln!("check: clippy and tests passed, third-party notices are current");
+    outln!("check: clippy and tests passed, third-party notices are current, the site's links work");
     Ok(())
 }
 
