@@ -186,6 +186,11 @@ sidecars = true           # .srt/.vtt subtitles follow their video, under its sy
 #   anthropic   Anthropic Messages API                     roles: vision, text
 #   whisper_cpp whisper.cpp `server` (/inference)          roles: transcriber
 #   command     run a local program                        roles: all
+#
+# API keys: api_key_env names an environment variable, api_key holds the key
+# itself (used when the variable is unset). Bugle.app opened from Finder or at
+# login does not see variables your shell exports, so use api_key there, and
+# keep this file private (chmod 600).
 # ---------------------------------------------------------------------------
 [ai]
 default_vision = "llama"
@@ -212,17 +217,30 @@ base_url = "http://127.0.0.1:8178"         # whisper-server -m ggml-base.en.bin 
 [ai.providers.openai]
 kind = "openai"
 base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-api_key_env = "OPENAI_API_KEY"
+model = "gpt-6-luna"
+api_key_env = "OPENAI_API_KEY"             # or api_key = "sk-…" here (see above)
+max_tokens = 25000                         # includes the model's reasoning; too low can leave no answer
 
 [ai.providers.anthropic]
 kind = "anthropic"
 base_url = "https://api.anthropic.com"
-model = "claude-sonnet-5-5"
-api_key_env = "ANTHROPIC_API_KEY"
+model = "claude-sonnet-5-6"
+api_key_env = "ANTHROPIC_API_KEY"          # or api_key = "sk-ant-…" here (see above)
+max_tokens = 8192                          # includes the model's thinking; too low can leave no answer
+
+# Subtitles through OpenAI need a provider of their own: a chat model cannot
+# transcribe, and only whisper-1 returns the times subtitles need. OpenAI shuts
+# whisper-1 down on 26 February 2027; the local whisper.cpp server above has no
+# such date and is the recommended way.
+# [ai.providers.openai-whisper]
+# kind = "openai"
+# base_url = "https://api.openai.com/v1"
+# model = "whisper-1"
+# api_key_env = "OPENAI_API_KEY"
 
 # A local whisper-cli: {input} {output} {language} {prompt} {model} are substituted.
-# The program must write SRT to {output} (or `<input>.srt`, or stdout).
+# The program must write SRT to {output} (or `<input>.srt`, or stdout). Give its
+# absolute path: Bugle.app does not look in Homebrew's folders.
 # [ai.providers.whisper-cli]
 # kind = "command"
-# command = ["whisper-cli", "-m", "/models/ggml-base.en.bin", "-l", "{language}", "-osrt", "-of", "{output}", "-f", "{input}"]
+# command = ["/opt/homebrew/bin/whisper-cli", "-m", "/models/ggml-base.en.bin", "-l", "{language}", "-osrt", "-of", "{output}", "-f", "{input}"]

@@ -1204,6 +1204,16 @@ mod tests {
     }
 
     #[test]
+    fn example_config_matches_the_built_in_providers() {
+        let example: Config = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
+        let built_in = Config::default();
+        for name in ["llama", "ollama", "whisper", "openai", "anthropic"] {
+            let (e, b) = (&example.ai.providers[name], &built_in.ai.providers[name]);
+            assert_eq!((&e.kind, &e.base_url, &e.model, &e.api_key_env, e.max_tokens), (&b.kind, &b.base_url, &b.model, &b.api_key_env, b.max_tokens), "{name}");
+        }
+    }
+
+    #[test]
     fn redacts_secrets() {
         let src = r#"
             [api]
