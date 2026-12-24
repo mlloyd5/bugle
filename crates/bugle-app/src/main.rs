@@ -417,20 +417,26 @@ fn capture(engine: &Engine, target: CaptureTarget) -> Result<Option<Notice>> {
 }
 
 /// Toast subtitle for a saved item: the object URL after an upload, the
-/// file name plus the sync folder after a copy/move, else the file name.
+/// file name plus the sync folder after a copy/move, else the file name
+/// (saying so when a sync should have happened and did not).
 fn saved_subtitle(engine: &Engine, item: &bugle_core::MediaItem) -> String {
+    let destination = engine.config.sync.applies_to(item.kind).then(|| engine.sync_destination_label_for(item.kind)).flatten();
+    sync_subtitle(item, destination.as_deref())
+}
+
+/// [`saved_subtitle`] for an item that `[sync]` sends to `destination`. The
+/// engine only logs a failed sync; the item tells whether it happened.
+fn sync_subtitle(item: &bugle_core::MediaItem, destination: Option<&str>) -> String {
     if let Some(url) = &item.url {
         return url.clone();
     }
     let name = file_name(&item.path);
-    if engine.config.sync.applies_to(item.kind) {
-        if let Some(label) = engine.sync_destination_label_for(item.kind) {
-            return format!("{name} → {label}");
-        }
+    match destination {
+        Some(label) if item.synced_as.is_some() => format!("{name} → {label}"),
+        Some(_) => format!("{name} (sync failed)"),
+        None => name,
     }
-    name
 }
-
 
 fn file_name(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
@@ -1565,6 +1571,46 @@ fn smoke_audio_prompt(proxy: &Proxy) {
 mod tests {
     use super::*;
     use global_hotkey::hotkey::HotKey;
+
+    #[test]
+    fn subtitle_names_the_destination_only_after_a_sync() {
+        let mut m = bugle_core::MediaItem::new(MediaKind::Screenshot, "/tmp/shot.png");
+        assert_eq!(sync_subtitle(&m, None), "shot.png");
+        // [sync] applies, but the item says it never got there.
+        assert_eq!(sync_subtitle(&m, Some("iCloud Drive/Bugle")), "shot.png (sync failed)");
+        m.synced_as = Some("shot 2.png".into());
+        assert_eq!(sync_subtitle(&m, Some("iCloud Drive/Bugle")), "shot.png → iCloud Drive/Bugle");
+        m.url = Some("https://example.com/shot.png".into());
+        assert_eq!(sync_subtitle(&m, Some("s3://b")), "https://example.com/shot.png");
+    }
+
+    #[test]
+    fn a_failed_automatic_sync_is_not_shown_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the sync folder should be: creating it fails.
+        let taken = dir.path().join("cloud");
+        std::fs::write(&taken, b"x").unwrap();
+        let mut config = Config::default();
+        config.general.save_dir = dir.path().join("shots").display().to_string();
+        config.general.history_path = Some(dir.path().join("history.jsonl").display().to_string());
+        config.sync.enabled = true;
+        config.sync.folder = Some(taken.display().to_string());
+        config.sync.kinds = vec![MediaKind::Annotated];
+        let save = |config: Config| {
+            let engine = Engine::new(config, false).unwrap();
+            let src = dir.path().join("src.png");
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255])).save(&src).unwrap();
+            let (item, _) = engine.apply_annotations(&src.display().to_string(), Default::default(), None, false).unwrap();
+            assert!(item.path.exists());
+            (saved_subtitle(&engine, &item), file_name(&item.path))
+        };
+        let (subtitle, name) = save(config.clone());
+        assert_eq!(subtitle, format!("{name} (sync failed)"));
+        let cloud = dir.path().join("cloud2");
+        config.sync.folder = Some(cloud.display().to_string());
+        let (subtitle, name) = save(config);
+        assert!(subtitle.starts_with(&format!("{name} → ")), "{subtitle}");
+    }
 
     #[test]
     fn a_replaced_api_server_ending_leaves_the_new_one_alone() {
