@@ -1,11 +1,15 @@
-# Bugle configuration — copy to ~/.config/bugle/config.toml (or `bugle config init`).
-# Every key is optional; these are the defaults with comments.
+# Bugle configuration — copy to ~/Library/Application Support/bugle/config.toml
+# (`bugle config path` prints the path, `bugle config init` writes the defaults
+# there). $BUGLE_CONFIG or --config names another file; keep one that holds keys
+# or tokens private (chmod 600). Every key is optional; these are the defaults
+# with comments. Unknown sections and keys are ignored with a warning.
 
 [general]
-save_dir = "~/Desktop/Bugle"
+save_dir = "~/Pictures/Bugle"
 # Tokens: {date} {time} {datetime} {year} {month} {day} {hour} {minute} {second}
 #         {kind} {label} {id} {app} {title}; unknown tokens are dropped and name
-#         clashes get " 2", " 3", … appended
+#         clashes get " 2", " 3", … appended. A "/" makes subfolders of save_dir:
+#         "{year}/{month}/Bugle {date} at {time}" (no leading "/", no "..")
 filename_template = "Bugle {date} at {time}"
 shutter_sound = false
 copy_to_clipboard = false
@@ -101,7 +105,7 @@ record = "cmd+shift+5"        # starts an MP4 recording, or stops the active one
 # record_gif = "cmd+shift+g"
 # record_window = "cmd+shift+r"     # pick a window and record it (MP4)
 ocr_latest = "cmd+shift+2"
-pin_latest = "cmd+shift+p"
+# pin_latest = "ctrl+alt+p"         # pin the newest capture to the screen
 # annotate_latest = "cmd+shift+e"   # markup editor for the newest screenshot
 # edit_latest = "ctrl+alt+v"        # video editor for the newest recording (video or GIF)
 # stop_recording = "cmd+shift+."
@@ -151,8 +155,11 @@ sidecars = true           # .srt/.vtt subtitles follow their video, under its sy
 # bucket = "my-captures"
 # region = "eu-west-1"                              # "auto" for R2
 # prefix = "bugle"                                  # key prefix, trailing "/" implied
-# access_key_env = "AWS_ACCESS_KEY_ID"              # credentials stay in your environment
+# access_key_env = "AWS_ACCESS_KEY_ID"              # environment variables with the credentials
 # secret_key_env = "AWS_SECRET_ACCESS_KEY"
+# access_key = "AKIA..."          # used when those variables are not both set. An app opened
+# secret_key = "..."              # from Finder does not see what your shell profile exports,
+#                                 # so the menu-bar app usually needs these two.
 # public_url = "https://captures.example.com"       # link base; default {endpoint}/{bucket}
 # multipart_threshold_mb = 64     # larger files stream up as a multipart upload… (max 5120)
 # part_size_mb = 16               # …in parts of this size (5..=5120)
