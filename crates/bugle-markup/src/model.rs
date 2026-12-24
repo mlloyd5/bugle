@@ -213,7 +213,17 @@ impl Default for Background {
     }
 }
 
+/// The names [`Background::preset`] knows.
+pub const BACKGROUND_PRESETS: &[&str] = &["sunset", "ocean", "forest", "candy", "mono", "midnight", "peach", "mint"];
+
 impl Background {
+    /// Whether this asks for no background: `none`, an empty string, or an
+    /// `auto` that nothing replaced with the configured default. Any other
+    /// name must [`Background::resolve`] to something.
+    fn is_none(&self) -> bool {
+        matches!(self, Background::Named(n) if matches!(n.trim().to_ascii_lowercase().as_str(), "" | "none" | "auto"))
+    }
+
     pub fn preset(name: &str) -> Option<(Color, Color, f32)> {
         let (a, b) = match name {
             "sunset" => ("#FF9A8B", "#FF6A88"),
@@ -337,10 +347,21 @@ impl Annotation {
                     format_args!("{} is larger than {MAX_CANVAS_INSET}", c.border_width),
                 ));
             }
-            if let Some((_, _, angle)) = c.background.resolve() {
-                if !angle.is_finite() {
+            match c.background.resolve() {
+                Some((_, _, angle)) if !angle.is_finite() => {
                     return Err(invalid("canvas.background", "gradient angle must be a finite number"));
                 }
+                None if !c.background.is_none() => {
+                    let name = if let Background::Named(n) = &c.background { n.as_str() } else { "" };
+                    return Err(invalid(
+                        "canvas.background",
+                        format_args!(
+                            "{name:?} is not a background; use none, a color (#RRGGBB), a preset ({}) or gradient:#a,#b",
+                            BACKGROUND_PRESETS.join(", ")
+                        ),
+                    ));
+                }
+                _ => {}
             }
         }
         if self.shapes.len() > MAX_SHAPES {
@@ -711,6 +732,19 @@ mod tests {
         ok.validate().unwrap();
     }
 
+    /// A mistyped background was drawn as none, without a word.
+    #[test]
+    fn rejects_unknown_backgrounds() {
+        for bad in ["zzz", "sunsett", "gradient:#fff", "gradient:#fff,nope", "#12"] {
+            rejects(serde_json::json!({"canvas":{"background":bad}}), "canvas.background");
+        }
+        let gradient = serde_json::json!({"from":"#fff","to":"#000"});
+        for ok in ["", " ", "none", "None", "auto", "#336699", "white", "Ocean", "gradient:#fff,#000"].iter().map(|n| serde_json::json!(n)).chain([gradient]) {
+            let a: Annotation = serde_json::from_value(serde_json::json!({"canvas":{"background":ok}})).unwrap();
+            a.validate().unwrap();
+        }
+    }
+
     #[test]
     fn rejects_scale() {
         rejects(serde_json::json!({"scale":0.0}), "scale");
@@ -876,5 +910,6 @@ mod tests {
         assert!(Background::Named("sunset".into()).resolve().is_some());
         assert!(Background::Named("none".into()).resolve().is_none());
         assert!(Background::Named("gradient:#fff,#000,90".into()).resolve().is_some());
+        assert!(BACKGROUND_PRESETS.iter().all(|n| Background::preset(n).is_some()));
     }
 }
