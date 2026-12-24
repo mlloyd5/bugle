@@ -868,6 +868,7 @@ int32_t bugle_select_rect_active(void) { return g_select_session ? 1 : 0; }
 void bugle_editor_window_closed(void) {
     NSWindow *next = bugle_markup_editor_front_window();
     if (!next) next = bugle_video_editor_window();
+    if (!next) next = bugle_settings_window();
     if (next) {
         [next makeKeyAndOrderFront:nil];
     } else {

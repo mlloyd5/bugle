@@ -112,6 +112,8 @@ NSWindow *bugle_markup_editor_front_window(void);
 NSWindow *bugle_video_editor_window(void);
 // The open text prompt's panel, or nil.
 NSWindow *bugle_prompt_window(void);
+// The open Settings window, or nil.
+NSWindow *bugle_settings_window(void);
 #endif
 // Called by an editor window (markup or video) once it is off screen: puts
 // the keyboard focus on another open Bugle editor, or, when none is left,

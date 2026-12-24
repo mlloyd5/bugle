@@ -26,6 +26,8 @@ pub mod login_item;
 #[cfg(target_os = "macos")]
 pub mod notify;
 #[cfg(target_os = "macos")]
+pub mod settings;
+#[cfg(target_os = "macos")]
 pub mod smoke_input;
 #[cfg(target_os = "macos")]
 mod prompt;
