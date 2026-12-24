@@ -27,7 +27,9 @@ Pure data: `Rect`/`Point`, `CaptureTarget`, `CaptureOptions`, `OcrResult`,
 `Transcript` (with SRT/VTT rendering), `MediaItem`/`MediaKind`, the TOML `Config`
 (including `SyncConfig`: folder *or* S3 destination, copy/move, kinds, per-kind
 `destinations`), filename
-templates (`naming`) and the JSON-lines `History`. A history line whose id is
+templates (`naming`) and the JSON-lines `History`. `Config::load_with_warnings`
+also returns a line per unknown section or key (`load_from` logs them), found
+with `serde_ignored`; a config Bugle creates is mode 0600. A history line whose id is
 already present replaces the earlier record, which is how a moved file or a new
 sync URL is stored without rewriting the file. `History::recent`
 (the CLI's `bugle history`, the menu, the quick-access panel, the editor's
@@ -388,7 +390,8 @@ recorder state machine, and exposes one method per user-facing action:
   the caller's thread. The destination and mode are resolved
   per kind, falling back to the default. A folder destination copies or moves
   the file (unique name on collision; a move updates the item's path). An S3
-  destination reads the credentials from the named environment variables,
+  destination takes the credentials from the named environment variables, or
+  from `access_key` / `secret_key` in its table when those are not both set,
   hand-rolls an AWS SigV4 `Authorization` header with `ring` (HMAC-SHA256,
   verified against the AWS test vectors) and talks path-style through `reqwest`
   on a throw-away single-thread runtime, so it works from the CLI's runtime, the

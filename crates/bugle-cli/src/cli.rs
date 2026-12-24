@@ -1103,6 +1103,7 @@ fn redact_secrets(v: &mut toml::Value, in_headers: bool) {
                             || key.ends_with("_token")
                             || key.ends_with("_secret")
                             || key.ends_with("secret_key")
+                            || key.ends_with("access_key")
                             || key.ends_with("_password"))
                 };
                 if secret && val.is_str() {
@@ -1218,6 +1219,10 @@ mod tests {
             X-Title = "bugle"
             [sync]
             secret_key_env = "AWS_SECRET_ACCESS_KEY"
+            [sync.s3]
+            access_key = "AKIAEXAMPLE"
+            secret_key = "s3-secret"
+            access_key_env = "AWS_ACCESS_KEY_ID"
         "#;
         let mut v: toml::Value = toml::from_str(src).unwrap();
         redact_secrets(&mut v, false);
@@ -1230,6 +1235,9 @@ mod tests {
         assert_eq!(p["headers"]["Authorization"].as_str(), Some("***"));
         assert_eq!(p["headers"]["X-Title"].as_str(), Some("bugle"));
         assert_eq!(v["sync"]["secret_key_env"].as_str(), Some("AWS_SECRET_ACCESS_KEY"));
+        let s3 = &v["sync"]["s3"];
+        assert_eq!((s3["access_key"].as_str(), s3["secret_key"].as_str()), (Some("***"), Some("***")));
+        assert_eq!(s3["access_key_env"].as_str(), Some("AWS_ACCESS_KEY_ID"));
 
         // The real config round-trips through the redacting printer.
         let mut c = Config::default();
