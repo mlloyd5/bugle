@@ -630,6 +630,7 @@ pub(crate) mod tests {
             ("annotate", json!({}), 400, "annotation is required"),
             ("complete", json!({}), 400, "prompt is required"),
             ("complete", json!({"prompt": 5}), 400, "prompt must be a string"),
+            ("complete", json!({"prompt": "hi", "provider": "whisper"}), 400, "does not support"),
             ("delete_media", json!({}), 400, "id is required"),
             ("record_stop", json!({}), 409, "no recording in progress"),
             ("sync", json!({"source": gif}), 400, "no sync destination"),
