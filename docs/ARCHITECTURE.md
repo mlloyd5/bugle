@@ -430,7 +430,10 @@ record start`) use; off the main thread it refuses with `NoUiHost`.
 The menu-bar app. `tao` owns the main thread and the AppKit run loop (activation
 policy *accessory*, so no Dock icon); `tray-icon`/`muda` build the `NSStatusItem`
 and its `NSMenu`; `global-hotkey` registers Carbon `RegisterEventHotKey` bindings
-from `[hotkeys]`. One table (`commands::MENU`) lists every menu row; the menu is
+from `[hotkeys]`. A second copy of the bundle, from wherever it runs, says that
+Bugle is already running and ends (`instance.rs`; the smoke test and unbundled
+binaries skip this); opening the running copy again shows where its icon is
+(`Event::Reopen`). One table (`commands::MENU`) lists every menu row; the menu is
 built by walking it and `[hotkeys]` keys are resolved against its names, so every
 item is bindable and the two cannot drift. Unknown keys, unparsable or duplicate
 combinations and bindings the OS refuses are logged, summarised in one toast and
@@ -700,7 +703,10 @@ When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a
 pending approval is shown in the title, and clicking it then opens System
-Settings → Login Items. The smoke test's last step (`login_smoke.rs`) registers and
+Settings → Login Items. From a disk image or a translocated path
+(`login_item::in_temporary_location`) a click only asks to move the app
+first, since the login item would point there. The smoke test's last step
+before it quits (`login_smoke.rs`) registers and
 unregisters it, only with `BUGLE_SMOKE_LOGIN_ITEM=1` (set by the `smoke-vm`
 guest script), only in a virtual machine (`login_item::virtual_machine`,
 `sysctl kern.hv_vmm_present`; never on a physical Mac, even with the variable

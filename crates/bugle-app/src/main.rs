@@ -10,6 +10,7 @@ mod audio_menu;
 mod commands;
 mod editor_window;
 mod icon;
+mod instance;
 mod level_meter;
 mod login;
 mod login_smoke;
@@ -1105,6 +1106,12 @@ impl App {
         }
     }
 
+    /// Bugle was opened again (Finder, Spotlight) while running: there is no
+    /// window to bring forward, so say where it is.
+    fn on_reopen(&self) {
+        bugle_platform::toast_show(None, instance::RUNNING_TITLE, instance::RUNNING_HINT, None, 5.0);
+    }
+
     /// Periodic housekeeping: recording timer and level meter in the status
     /// bar, recent list.
     fn tick(&mut self) {
@@ -1152,6 +1159,10 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_target(false)
         .init();
+
+    if !cli.smoke_test && instance::gave_way() {
+        return Ok(());
+    }
 
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
     let mut config = Config::load_from(&config_path)?;
@@ -1331,6 +1342,7 @@ fn main() -> Result<()> {
                 AppEvent::LoginItem(req) => login_smoke::answer(app.items.login.as_mut(), req),
                 AppEvent::Quit => app.quit(control_flow),
             },
+            Event::Reopen { .. } => app.on_reopen(),
             Event::LoopDestroyed => {
                 if let Some(api) = app.api.take() {
                     api.stop();

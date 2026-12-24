@@ -5,9 +5,11 @@
 use anyhow::{anyhow, Result};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
+use std::path::Path;
 
 extern "C" {
     fn bugle_running_in_app_bundle() -> c_int;
+    fn bugle_other_copy_running() -> c_int;
     fn bugle_login_item_status() -> c_int;
     fn bugle_login_item_set(enabled: c_int, err: *mut *mut c_char) -> c_int;
     fn bugle_login_item_open_settings();
@@ -66,6 +68,24 @@ pub fn in_app_bundle() -> bool {
     unsafe { bugle_running_in_app_bundle() != 0 }
 }
 
+/// Whether another copy of this app (from any location) already runs in this
+/// login session. `false` outside an app bundle.
+pub fn other_copy_running() -> bool {
+    unsafe { bugle_other_copy_running() != 0 }
+}
+
+/// Whether the app runs from a place that will not last: a mounted disk
+/// image (any volume but the startup one counts), or the random read-only
+/// path macOS runs a downloaded app from until it is moved. A login item
+/// registered from there would soon point at nothing.
+pub fn in_temporary_location() -> bool {
+    std::env::current_exe().is_ok_and(|p| is_temporary_location(&p))
+}
+
+fn is_temporary_location(exe: &Path) -> bool {
+    exe.starts_with("/Volumes") || exe.components().any(|c| c.as_os_str() == "AppTranslocation")
+}
+
 pub fn status() -> LoginItemStatus {
     LoginItemStatus::from_raw(unsafe { bugle_login_item_status() })
 }
@@ -107,9 +127,19 @@ mod tests {
     }
 
     #[test]
+    fn disk_images_and_translocated_copies_are_temporary() {
+        let t = |p: &str| is_temporary_location(Path::new(p));
+        assert!(t("/Volumes/Bugle/Bugle.app/Contents/MacOS/bugle-app"));
+        assert!(t("/private/var/folders/ab/xyz/T/AppTranslocation/0F1E-22/d/Bugle.app/Contents/MacOS/bugle-app"));
+        assert!(!t("/Applications/Bugle.app/Contents/MacOS/bugle-app"));
+        assert!(!t("/Users/me/Applications/Volumes/Bugle.app/Contents/MacOS/bugle-app"));
+    }
+
+    #[test]
     fn test_binary_is_not_a_bundle() {
         // Read-only queries; registering is never attempted in tests.
         assert!(!in_app_bundle());
+        assert!(!other_copy_running());
         let _ = status();
         assert!(virtual_machine().is_some(), "kern.hv_vmm_present should be readable");
     }
