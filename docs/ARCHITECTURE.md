@@ -598,8 +598,8 @@ maps it as for a failed stop), until another recording starts, for up to
 (`Engine::recording_finishing`, or a reap's `recording_saving`) says so in a
 toast and goes on once it is saved (`App::quit_once_saved`), and a logout,
 restart or quit from outside, which reaches only `LoopDestroyed`, stops and
-saves a running recording there and waits up to a minute for a save under
-way (`App::finish_recordings`). Quit is refused while a markup editor has
+saves a running recording there and waits up to a minute for that and for a
+save under way (`App::finish_recordings`). Quit is refused while a markup editor has
 unsaved annotations or a video export runs; an
 API `record_start` meanwhile fails at once with `BugleError::Busy`
 (HTTP 409) rather than waiting or capturing alongside the save. The menu's
@@ -698,7 +698,8 @@ A Record that started shows no notice (the status item counts, and the notice
 could be in the picture), unless `[recordings] microphone` is on and macOS
 refuses the microphone (`recording_view::microphone_notice`). A command dropped
 because the worker is busy gets a toast (`recording_view::busy_note`), except
-right after the first press and during a scrolling capture.
+right after the first press, during a scrolling capture and while a recording
+starts.
 When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a

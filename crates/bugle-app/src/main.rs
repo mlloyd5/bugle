@@ -29,7 +29,7 @@ mod smoke_shots;
 mod video_editor;
 mod video_editor_window;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bugle_core::{
     CaptureOptions, CaptureRequest, CaptureTarget, Config, MediaKind, OcrOptions, RecordRequest, RecordingFormat,
     RecordingState, Rect, ScrollCaptureRequest, WindowInfo,
@@ -1067,7 +1067,7 @@ impl App {
             bugle_platform::toast_show(None, "Bugle", "Saving the recording, then quitting", None, 5.0);
             return;
         }
-        self.finish_recordings();
+        self.finish_recordings(None);
         if let Some(api) = self.api.take() {
             api.stop();
         }
@@ -1090,19 +1090,21 @@ impl App {
     }
 
     /// Stop and save this app's recording, and wait for saves already going
-    /// on, because the process is about to end (Quit, a logout or restart).
-    /// Does nothing the second time.
-    fn finish_recordings(&self) {
-        if self.is_recording() || self.reaping.load(std::sync::atomic::Ordering::SeqCst) {
-            match self.engine.record_stop() {
+    /// on, because the process is about to end (Quit, a logout or restart):
+    /// for at most `limit`. Does nothing the second time.
+    fn finish_recordings(&self, limit: Option<Duration>) {
+        let stopping = (self.is_recording() || self.reaping.load(std::sync::atomic::Ordering::SeqCst)).then(|| {
+            // On a thread, as a stop includes the automatic sync, which can
+            // hang for longer than `limit`.
+            let engine = self.engine.clone();
+            std::thread::spawn(move || match engine.record_stop() {
                 Ok(m) => tracing::info!("recording saved to {}", m.path.display()),
                 Err(e) => tracing::warn!("stopping recording on quit: {e:#}"),
-            }
-        }
-        // Not for ever: a stuck upload must not hold up a logout.
-        let t = Instant::now();
-        while self.saving_recording() && t.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(20));
+            })
+        });
+        let done = || stopping.as_ref().is_none_or(|t| t.is_finished()) && !self.saving_recording();
+        if !wait_until(limit, done) {
+            tracing::warn!("a recording is still being saved or synced; quitting anyway");
         }
     }
 
@@ -1142,6 +1144,22 @@ impl App {
     }
 }
 
+/// How long a quit from outside (a logout, say) waits for a recording: a
+/// stuck upload must not hold it up for ever.
+const EXIT_WAIT: Duration = Duration::from_secs(60);
+
+/// Block until `done`, at most for `limit`; whether it was done in time.
+fn wait_until(limit: Option<Duration>, done: impl Fn() -> bool) -> bool {
+    let t = Instant::now();
+    while !done() {
+        if limit.is_some_and(|l| t.elapsed() >= l) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 /// `chrono::Local` without naming the type at every call site.
 fn chrono_local() -> chrono::Local {
     chrono::Local
@@ -1161,6 +1179,10 @@ fn main() -> Result<()> {
         .init();
 
     if !cli.smoke_test && instance::gave_way() {
+        // Asked for something this process will not do: not a success.
+        if cli.serve || cli.annotate.is_some() || cli.edit_video.is_some() {
+            bail!("Bugle is already running: use its menu, or quit it first");
+        }
         return Ok(());
     }
 
@@ -1349,7 +1371,7 @@ fn main() -> Result<()> {
                 }
                 // Also reached without App::quit: a logout, a restart, or
                 // another app asking this one to quit.
-                app.finish_recordings();
+                app.finish_recordings(Some(EXIT_WAIT));
                 if smoke_started.is_some() {
                     login_smoke::on_exit();
                     if let Err(e) = saving_smoke::on_exit(&app.engine) {
@@ -1695,6 +1717,15 @@ mod tests {
         config.sync.folder = Some(cloud.display().to_string());
         let (subtitle, name) = save(config);
         assert!(subtitle.starts_with(&format!("{name} → ")), "{subtitle}");
+    }
+
+    #[test]
+    fn waiting_for_a_save_at_exit_is_bounded() {
+        assert!(!wait_until(Some(Duration::from_millis(50)), || false), "a hung sync");
+        let t = Instant::now();
+        assert!(wait_until(Some(Duration::from_secs(60)), || t.elapsed() > Duration::from_millis(50)));
+        assert!(wait_until(None, || t.elapsed() > Duration::from_millis(100)));
+        assert!(wait_until(Some(Duration::ZERO), || true), "nothing to wait for");
     }
 
     #[test]
