@@ -199,9 +199,16 @@ impl Engine {
         source: Option<String>,
         parent: Option<String>,
     ) -> Result<MediaItem> {
-        let format = choose_image_format(format.into(), self.config.screenshots.format, output);
-        let format = format_that_fits(format, img.width(), img.height());
-        let path = match_extension(self.output_path(output, format.extension(), vars)?, format);
+        let asked = choose_image_format(format.into(), self.config.screenshots.format, output);
+        let format = format_that_fits(asked, img.width(), img.height());
+        let mut path = self.output_path(output, format.extension(), vars)?;
+        if format != asked && format_from_extension(&path) == Some(asked) {
+            // The request named `x.webp`: an `x.png` already there may be the
+            // very image this one was made from, so it is not replaced.
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            path = naming::unique_path(path.parent().unwrap_or(Path::new("/")), &stem, format.extension());
+        }
+        let path = match_extension(path, format);
         encode_to_path(img, format, quality, &path).with_context(|| format!("could not save to {}", path.display()))?;
         let mut m = MediaItem::new(kind, &path).with_size(img.width(), img.height());
         m.label = label;
@@ -774,6 +781,11 @@ pub fn encode_to_path(img: &RgbaImage, format: ImageFormat, quality: u8, path: &
         // A device or a pipe: nothing to replace.
         return encode_into(img, format, quality, &mut std::fs::File::create(&target)?);
     }
+    if old.is_some() {
+        // A rename only needs the folder to be writable; a file its owner
+        // made read-only or locked is still refused.
+        std::fs::OpenOptions::new().write(true).open(&target)?;
+    }
     let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut tmp = tempfile::Builder::new()
         .prefix(".bugle-save-")
@@ -782,7 +794,8 @@ pub fn encode_to_path(img: &RgbaImage, format: ImageFormat, quality: u8, path: &
         .tempfile_in(dir)?;
     encode_into(img, format, quality, tmp.as_file_mut())?;
     if let Some(old) = old {
-        tmp.as_file().set_permissions(old.permissions())?;
+        // Best effort: not every volume has permissions to set.
+        let _ = tmp.as_file().set_permissions(old.permissions());
     }
     tmp.persist(&target).map_err(|e| e.error)?;
     Ok(())
@@ -913,6 +926,10 @@ mod tests {
         let asked = dir.path().join("asked.webp");
         assert_eq!(save(asked.to_str()).path, dir.path().join("asked.png"));
         assert!(!asked.exists(), "no empty file left behind");
+        // Again: the PNG nobody named is not replaced.
+        assert_eq!(save(asked.to_str()).path, dir.path().join("asked 2.png"));
+        // One that was named is.
+        assert_eq!(save(dir.path().join("asked.png").to_str()).path, dir.path().join("asked.png"));
     }
 
     fn save_plain(engine: &Engine, img: &RgbaImage, output: Option<&str>) -> Result<MediaItem> {
@@ -949,6 +966,11 @@ mod tests {
         assert_eq!(std::fs::read(at("a.png")).unwrap(), before);
         assert!(encode_to_path(&RgbaImage::new(1, 17_000), ImageFormat::Webp, 90, &at("new.webp")).is_err());
         assert_eq!(names(dir.path()), ["a.png", "plain"]);
+
+        // A read-only file is refused, although its folder is writable.
+        std::fs::set_permissions(at("a.png"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(encode_to_path(&img, ImageFormat::Png, 90, &at("a.png")).is_err());
+        assert_eq!(std::fs::read(at("a.png")).unwrap(), before);
 
         // Through a symlink, keeping the link and the file's own mode.
         std::fs::set_permissions(at("a.png"), std::fs::Permissions::from_mode(0o640)).unwrap();
