@@ -123,7 +123,7 @@ pub struct CaptureOptions {
     pub delay: Option<f64>,
     #[serde(default)]
     pub format: Option<ImageFormat>,
-    /// JPEG/WebP quality 1-100.
+    /// JPEG quality 1-100 (WebP is saved lossless).
     #[serde(default)]
     pub quality: Option<u8>,
     /// Also place the image on the clipboard.
@@ -187,7 +187,7 @@ pub struct ScrollCaptureRequest {
     /// Maximum number of frames to grab.
     #[serde(default = "default_max_frames")]
     pub max_frames: u32,
-    /// Scroll wheel lines per step (negative scrolls up).
+    /// Scroll wheel lines per step (negative scrolls down).
     #[serde(default = "default_scroll_step")]
     pub step_lines: i32,
     /// Delay between scroll and grab, in milliseconds.

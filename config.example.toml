@@ -10,7 +10,8 @@
 save_dir = "~/Pictures/Bugle"
 # Tokens: {date} {time} {datetime} {year} {month} {day} {hour} {minute} {second}
 #         {kind} {label} {id} {app} {title}; unknown tokens are dropped and name
-#         clashes get " 2", " 3", … appended. A "/" makes subfolders of save_dir:
+#         clashes get " 2", " 3", … appended. {id} is a random id of its own,
+#         not the one in `bugle history`. A "/" makes subfolders of save_dir:
 #         "{year}/{month}/Bugle {date} at {time}" (no leading "/", no "..")
 filename_template = "Bugle {date} at {time}"
 shutter_sound = false
@@ -38,7 +39,7 @@ window_picker = true
 [recordings]
 gif_frame_rate = 12       # also the `gif` preset of `bugle edit`
 gif_max_size = 1200       # long edge, pixels (also the `gif` preset)
-video_fps = 30
+video_fps = 30            # stream recorder only (see backend); the system one chooses
 microphone = false
 system_audio = false      # needs the ScreenCaptureKit backend (macOS 14+)
 mix_audio = false         # one audio track instead of microphone + system audio
@@ -65,7 +66,7 @@ highlight_clicks = false  # stream backend: macOS 15+
 cursor_events = false     # write <file>.events.json (pointer + clicks) for `bugle edit --zoom`
 hide_cursor = false       # leave the pointer out of the frames (stream backend; implies
                           # cursor_events; `bugle edit --smooth-cursor` draws it back)
-retina = true
+retina = true             # full Retina resolution; stream recorder only (see backend)
 # auto: ScreenCaptureKit (SCStream + AVAssetWriter, H.264 + AAC .mp4) when system
 #       audio, hide_cursor or cursor_events is requested, otherwise `screencapture -v`
 # stream | system: always use that recorder
@@ -96,10 +97,12 @@ bind = "127.0.0.1:4848"
 cors = false
 
 # Global hotkeys for the menu-bar app (`bugle-app`). "mod+mod+key"; modifiers
-# cmd, shift, alt/option, ctrl; keys: letters, digits, F1..F24, space, enter…
-# An empty string unbinds the action. Every menu item can be bound; unknown
-# keys, non-string values and clashing or unparsable bindings are skipped with
-# a warning (the config still loads).
+# cmd, shift, alt/option, ctrl; keys: letters, digits, F1..F20, space, enter…
+# An empty string unbinds the action. The names below are all there are: Recent
+# Captures, Audio Levels, Open at Login, About Bugle, Check for Updates… and
+# Copy Agent API Token cannot be bound. Unknown keys, non-string values and
+# clashing or unparsable bindings are skipped with a warning (the config still
+# loads).
 [hotkeys]
 capture_area = "cmd+shift+4"
 capture_screen = "cmd+shift+3"

@@ -579,8 +579,8 @@ Coordinates are image pixels from the top left. Fields in bold are required.
   set comes from the document's `style`, then from `[markup]` in the config (by default
   `color` `#FF3B30`, `stroke_width` 4, `font_size` 28). `fill` has no default. `opacity` is
   0-255.
-* A `highlight` multiplies the pixels by its color. Without a `color` it uses the
-  default, red, so set `"color": "yellow"` for a marker pen.
+* A `highlight` multiplies the pixels by its color, like a marker pen. Without a `color`
+  of its own or in the document's `style` it is yellow, whatever `[markup]` says.
 * `text` breaks into lines at `\n`, `\r\n`, `\r`, U+2028 and U+2029. Chinese, Japanese,
   Korean and symbols work; emoji do not.
 * `strength` applies to `pixelate` and `blur`. Use `black_out` for secrets: it replaces
@@ -602,7 +602,7 @@ A color is `#RGB`, `#RRGGBB`, `#RRGGBBAA` or a name: `red`, `orange`, `yellow`, 
 `background` is `none` (transparent), a color, a preset (`sunset`, `ocean`, `forest`,
 `candy`, `mono`, `midnight`, `peach`, `mint`), `gradient:#a,#b` with an optional angle in
 degrees (`gradient:#a,#b,90`, default 135), an object
-`{"from": "#a…", "to": "#b…", "angle": 90}` (default angle 0), or `auto` for
+`{"from": "#a…", "to": "#b…", "angle": 90}` (also 135 by default), or `auto` for
 `[markup] background` in the config. Anything else is a 400 that lists the choices.
 
 ### Limits

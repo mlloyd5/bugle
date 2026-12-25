@@ -1,7 +1,8 @@
 //! Sync step: after a file is saved, copy or move it into a folder that
 //! Dropbox / iCloud Drive mirrors, or upload it to an S3-compatible bucket
 //! with SigV4-signed requests. Nothing here talks to a hosted sharing
-//! service; credentials are read from the environment and never stored.
+//! service. S3 credentials come from the config (`access_key`, `secret_key`)
+//! or the environment and are only used to sign requests.
 //!
 //! Each media kind can have its own destination (`[sync.destinations.*]`).
 //! Subtitle sidecars (`clip.srt` / `clip.vtt`) follow their video to the
@@ -909,7 +910,7 @@ async fn multipart_upload(
     let empty = sha256_hex(b"");
     // A create whose response was lost and is then retried leaves the
     // first upload open and unknown to us; a bucket lifecycle rule for
-    // incomplete multipart uploads cleans those up (see the README).
+    // incomplete multipart uploads cleans those up (see docs/guide/sync.md, Large files).
     let reply = with_retry(tuning, "create multipart upload", |_| {
         send(client, target, Call::new("POST", vec![("uploads", "")], &empty).content_type(content_type))
     })

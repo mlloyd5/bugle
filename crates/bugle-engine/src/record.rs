@@ -759,6 +759,9 @@ impl Engine {
             vars.insert("app", w.owner.clone());
             vars.insert("title", w.title.clone());
         }
+        if let Some(l) = &req.label {
+            vars.insert("label", l.clone());
+        }
         let frames = Arc::new(AtomicU64::new(0));
         let hide_cursor = req.hide_cursor || self.config.recordings.hide_cursor;
         let cursor_events = hide_cursor || req.cursor_events || self.config.recordings.cursor_events;

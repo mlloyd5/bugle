@@ -290,7 +290,7 @@ impl Default for ApiConfig {
 
 /// Global hotkeys for the menu-bar app (`bugle-app`). Each value is a
 /// `modifier+modifier+key` string: modifiers `cmd`, `shift`, `alt`/`option`,
-/// `ctrl`; keys are letters, digits, `F1`..`F24`, `space`, `enter`, … (the
+/// `ctrl`; keys are letters, digits, `F1`..`F20`, `space`, `enter`, … (the
 /// W3C `KeyboardEvent.code` names also work). An empty string or a missing
 /// key leaves that action without a hotkey (a missing named key keeps its
 /// default). Loading never fails on this section: a non-string value, even

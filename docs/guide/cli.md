@@ -211,7 +211,7 @@ Bugle draws on a copy and saves it as a new capture. Positions are pixels in the
 
 You can repeat `--arrow`, `--box`, `--text`, `--redact`, `--highlight` and `--counter`.
 
-A highlight uses the same color as everything else, which is red unless you changed it. Use `--color yellow` for a yellow one.
+A highlight is yellow, unless you give a `--color`. Everything else is red unless you changed that in the config file.
 
 A background is one of `sunset`, `ocean`, `forest`, `candy`, `mono`, `midnight`, `peach` and `mint`, a color, a gradient such as `"gradient:#1e3c72,#2a5298"`, `none`, or `auto` for the one in your config file.
 

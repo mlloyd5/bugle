@@ -38,6 +38,16 @@ pub fn check_on_display(r: &Rect, displays: &[DisplayInfo]) -> Result<()> {
     Err(BugleError::Invalid(format!("area {r} is outside every display (x,y,w,h in points: {})", frames.join("; "))).into())
 }
 
+/// Pixels per point of a window image that includes the shadow, whose size
+/// alone does not tell: the scale of the display that shows most of the window
+/// at `frame`. 1 when the image is too small to be at that scale.
+fn shadowed_window_scale(frame: &Rect, (w, h): (u32, u32), displays: &[DisplayInfo]) -> f64 {
+    let shown = |d: &DisplayInfo| d.frame.intersection(frame).map_or(0.0, |r| r.w * r.h);
+    let scale = displays.iter().max_by(|a, b| shown(a).total_cmp(&shown(b))).map_or(1.0, |d| d.scale);
+    let holds_window = w as f64 + 1.0 >= frame.w * scale && h as f64 + 1.0 >= frame.h * scale;
+    if holds_window { scale } else { 1.0 }
+}
+
 /// Validate the rect of an area target (other targets carry none).
 pub fn validate_target(t: &CaptureTarget) -> Result<()> {
     match t {
@@ -161,7 +171,13 @@ impl Engine {
                     _ => self.pick_window()?,
                 };
                 let img = bugle_platform::capture_window(w.id, shadow, show_cursor)?;
-                let scale = if shadow { 1.0 } else { img.width() as f64 / w.frame.w.max(1.0) };
+                let scale = if !shadow {
+                    img.width() as f64 / w.frame.w.max(1.0)
+                } else if self.config.screenshots.downscale_retina {
+                    shadowed_window_scale(&w.frame, img.dimensions(), &bugle_platform::displays()?)
+                } else {
+                    1.0
+                };
                 Ok((self.maybe_downscale(img, scale), Some(w.frame), Some(w)))
             }
             CaptureTarget::Interactive => {
@@ -232,7 +248,8 @@ impl Engine {
         validate_target(&req.target)?;
         let o = &req.options;
         // A picked window is chosen first and the delay counts from the
-        // click, so the user can open a menu in it before the grab.
+        // click, so the user can set the window up before the grab. (A menu
+        // is a window of its own and is not in the picture.)
         // (`interactive` keeps its delay before the selection.)
         let picked;
         let target = match &req.target {
@@ -310,6 +327,18 @@ mod tests {
 
     fn display(id: u32, x: f64, y: f64, w: f64, h: f64, scale: f64) -> DisplayInfo {
         DisplayInfo { id, frame: Rect::new(x, y, w, h), scale, is_main: id == 1 }
+    }
+
+    #[test]
+    fn a_window_with_its_shadow_has_its_displays_scale() {
+        let ds = [display(1, 0.0, 0.0, 1440.0, 900.0, 2.0), display(2, 1440.0, 0.0, 1920.0, 1080.0, 1.0)];
+        let on_first = Rect::new(100.0, 100.0, 800.0, 600.0);
+        // 56 points of shadow on each side.
+        assert_eq!(shadowed_window_scale(&on_first, (1824, 1424), &ds), 2.0);
+        assert_eq!(shadowed_window_scale(&Rect::new(1400.0, 100.0, 800.0, 600.0), (912, 712), &ds), 1.0);
+        // Mostly on the first, captured at one pixel per point.
+        assert_eq!(shadowed_window_scale(&on_first, (912, 712), &ds), 1.0);
+        assert_eq!(shadowed_window_scale(&on_first, (1824, 1424), &[]), 1.0);
     }
 
     #[test]

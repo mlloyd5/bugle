@@ -115,6 +115,9 @@ impl Engine {
 
         let mut vars = HashMap::new();
         vars.insert("kind", "scroll".to_string());
+        if let Some(l) = &req.options.label {
+            vars.insert("label", l.clone());
+        }
         let format = req.options.format;
         let media = self.save_image(
             &canvas,

@@ -121,7 +121,7 @@ Section `[general]`.
 | `{app}` | the app that owns the captured window |
 | `{title}` | the title of the captured window |
 | `{kind}` | `screenshot`, `scroll`, `annotated`, `recording` or `edit` |
-| `{label}` | the label that the command line or an agent gave a screenshot or an edited recording |
+| `{label}` | the label that the command line or an agent gave the capture, recording or edit |
 | `{id}` | a short random code. It is not the id that `bugle history` shows. |
 
 - A token without a value is left out.
