@@ -177,7 +177,7 @@ impl VmSmoke {
         if !image_listed(&tart_list()?, image)? {
             bail!(
                 "the Tart image {image:?} does not exist; make it once with `cargo xtask smoke-vm --prepare` \
-                 (see README, Testing in a VM)"
+                 (see docs/DEVELOPING.md)"
             );
         }
         // Another run may be cleaning up the same leftovers; that must not
@@ -1024,7 +1024,7 @@ fn check_tart() -> Result<()> {
         Ok(out) => out,
         Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => bail!(
             "`tart` is not installed. Install it with `brew install cirruslabs/cli/tart` (https://tart.run), \
-             then pull a base image and run `cargo xtask smoke-vm --prepare` (see README, Testing in a VM)"
+             then pull a base image and run `cargo xtask smoke-vm --prepare` (see docs/DEVELOPING.md)"
         ),
         Err(e) => return Err(e).context("running tart --version"),
     };

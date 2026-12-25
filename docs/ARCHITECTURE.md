@@ -874,6 +874,7 @@ Bugle.app/Contents/
   Resources/Bugle.icns  icns.rs: packaging/Bugle-icon-1024.png (embedded) masked to a
                         rounded square, scaled per size and written as PNG elements,
                         reproducibly
+  Resources/LICENSE.txt, THIRD-PARTY-NOTICES.txt
 ```
 
 Signing is inside-out (CLI, then the bundle) with `--options runtime` and
@@ -911,7 +912,9 @@ fixes the order: all of that happens before `dist/Bugle.app` is replaced, and
 the new image is renamed over the old one (never deleted first).
 
 `cargo xtask check` runs `cargo clippy --workspace --all-targets -- -D
-warnings` and `cargo test --workspace`. CI (`.github/workflows/ci.yml`) runs
+warnings` and `cargo test --workspace`, compares
+`packaging/THIRD-PARTY-NOTICES.txt` with `Cargo.lock` and builds the web site,
+which fails on a broken link. CI (`.github/workflows/ci.yml`) runs
 it on a GitHub-hosted `macos-26` arm64 runner for pull requests and pushes to
 `main`, with the toolchain pinned in the workflow (`RUST_TOOLCHAIN`; bumps
 are reviewed edits that fix the new clippy's lints), after `cargo fetch

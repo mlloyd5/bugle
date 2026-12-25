@@ -3,6 +3,14 @@
 Releases are built by GitHub Actions ([`release.yml`](../.github/workflows/release.yml)), never on a personal Mac: a local
 build carries the builder's home folder in its panic messages, and only the hosted runner has both Rust targets.
 
+## Once per repository
+
+Before the first merge to `main` with the site in it, in the repository's Settings:
+
+* **Pages → Source: GitHub Actions**, or the *Site* workflow fails. If it already did, start it again with
+  `gh workflow run Site`.
+* **Private vulnerability reporting: on**, in the security section. [`SECURITY.md`](../SECURITY.md) sends people there.
+
 ## Steps
 
 1. Pick the version, set it in `[workspace.package]` in `Cargo.toml` and run `cargo update --workspace`.
@@ -15,7 +23,7 @@ build carries the builder's home folder in its panic messages, and only the host
 7. The workflow builds the universal app, starts it on macOS 15 and on Intel, and leaves a **draft** release with the disk
    image, the zip and `SHA256SUMS.txt`. Download the disk image in a browser, install it, take a screenshot and make a
    recording.
-8. Publish the draft. *Check for Updates…* and the web page's download button go to the latest published release.
+8. Open <https://mlloyd5.github.io/bugle/> and check that it is up, then publish the draft. *Check for Updates…* and the web page's download button go to the latest published release.
 
 A tag that does not match the version in `Cargo.toml`, or has no changelog section, stops the workflow.
 
@@ -42,6 +50,8 @@ permissions. Both go away with a Developer ID, which needs a paid
 
 With them set, the workflow signs, notarizes and staples the app and the disk image, and fails if Gatekeeper would not
 accept them. The first signed release still asks people for the permissions once more; later ones keep them.
+
+With the first notarized release, take "not notarized" and the *Open Anyway* step out of `site/index.html`.
 
 ## The bundle id
 
