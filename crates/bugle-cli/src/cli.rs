@@ -125,7 +125,7 @@ pub enum Cmd {
         /// AI provider to use, by its name in `bugle providers` [default: `default_text` in the config].
         #[arg(long, value_name = "NAME")]
         provider: Option<String>,
-        /// System prompt, instead of the provider's own.
+        /// System prompt: standing instructions for the model. The provider's own is only for images.
         #[arg(long, value_name = "TEXT")]
         system: Option<String>,
     },
@@ -747,7 +747,11 @@ pub async fn run(cli: Cli) -> Result<()> {
     // Commands that need the AppKit overlay in-process are run with
     // main_thread_ui = true; servers spawn helpers instead.
     let main_thread = !matches!(cmd, Cmd::Serve { .. } | Cmd::Mcp);
-    let engine = Arc::new(Engine::new(config, main_thread)?);
+    let mut engine = Engine::new(config, main_thread)?;
+    if given.is_some() {
+        engine.config_path = Some(std::path::absolute(config_path(given))?);
+    }
+    let engine = Arc::new(engine);
     if !main_thread {
         // A long-lived server: clear what killed exports and edits left in
         // the save folder (those elsewhere sweep their own folder as they
@@ -939,7 +943,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 bugle_platform::clipboard_write_text(&r.text)?;
             }
             if json {
-                println!("{}", json!({"media_id": media.id, "text": r.text, "lines": r.lines, "engine": r.engine}));
+                let mut out = json!(r);
+                out["media_id"] = media.id.into();
+                println!("{out}");
             } else {
                 println!("{}", r.text);
             }
@@ -1184,7 +1190,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Ask { prompt, provider, system } => {
-            println!("{}", engine.complete_text(&prompt, provider.as_deref(), system.as_deref()).await?);
+            // The log on stderr says when the answer was cut off.
+            let r = engine.complete_text(&prompt, provider.as_deref(), system.as_deref()).await?;
+            if json {
+                println!("{}", json!(r));
+            } else {
+                println!("{}", r.text);
+            }
         }
         Cmd::Providers => {
             let v = engine.ai.describe_all();
@@ -1378,6 +1390,7 @@ mod tests {
         for name in ["llama", "ollama", "whisper", "openai", "anthropic"] {
             let (e, b) = (&example.ai.providers[name], &built_in.ai.providers[name]);
             assert_eq!((&e.kind, &e.base_url, &e.model, &e.api_key_env, e.max_tokens), (&b.kind, &b.base_url, &b.model, &b.api_key_env, b.max_tokens), "{name}");
+            assert_eq!(e.system_prompt, b.system_prompt, "{name}");
         }
     }
 

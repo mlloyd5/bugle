@@ -19,6 +19,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use bugle_core::config::{AiConfig, ProviderConfig};
 use bugle_core::{BugleError, Transcript};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -41,14 +42,23 @@ impl ImageInput {
     }
 }
 
+/// What a model answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reply {
+    pub text: String,
+    /// The answer stopped at the token limit, so its end is missing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
 #[async_trait]
 pub trait VisionModel: Send + Sync {
-    async fn describe(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<String>;
+    async fn describe(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<Reply>;
 }
 
 #[async_trait]
 pub trait TextModel: Send + Sync {
-    async fn complete(&self, prompt: &str, system: Option<&str>) -> Result<String>;
+    async fn complete(&self, prompt: &str, system: Option<&str>) -> Result<Reply>;
 }
 
 #[async_trait]

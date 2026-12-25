@@ -27,6 +27,8 @@ pub use spec::*;
 pub enum BugleError {
     #[error("screen capture permission has not been granted (System Settings → Privacy & Security → Screen Recording)")]
     PermissionDenied,
+    #[error("scrolling capture posts scroll events and needs Accessibility access (System Settings → Privacy & Security → Accessibility)")]
+    AccessibilityDenied,
     #[error("no such display: {0}")]
     NoSuchDisplay(u32),
     #[error("no such window: {0}")]
@@ -45,8 +47,13 @@ pub enum BugleError {
     /// one in-process (`bugle serve`, `bugle mcp`, the CLI).
     #[error("{0}")]
     NoUiHost(String),
-    /// Another interactive overlay is open, or one was just dismissed;
-    /// retrying later can work.
+    /// Something is running that this has to wait for (an interactive
+    /// overlay, a recording being saved, other edits); retrying later can
+    /// work.
     #[error("busy: {0}")]
     Busy(String),
+    /// A valid request the current state cannot serve until the caller
+    /// changes it: start while recording, stop while not.
+    #[error("{0}")]
+    Conflict(String),
 }

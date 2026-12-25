@@ -487,6 +487,8 @@ mod tests {
             started: std::time::Instant::now(),
             started_at: Utc::now(),
             output: out.to_path_buf(),
+            _reserved: None,
+            warning: None,
             label: None,
             source: "test".into(),
             backend: super::super::Backend::Gif { stop, capture_done: done, capped: Default::default(), handle: Some(handle) },

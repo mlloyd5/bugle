@@ -72,9 +72,11 @@ impl Renderer {
         };
         doc.output_size(img.width(), img.height())?;
         let base = doc.style.merged(&self.defaults);
+        // The configured color is for strokes; a marker pen is yellow.
+        let marker = doc.style.color.unwrap_or(Color::YELLOW);
         let mut counter = 0u32;
         for shape in &doc.shapes {
-            self.draw_shape(&mut img, shape, &base, &mut counter)?;
+            self.draw_shape(&mut img, shape, &base, marker, &mut counter)?;
         }
         if let Some(canvas) = &doc.canvas {
             img = apply_canvas(&img, canvas)?;
@@ -90,7 +92,7 @@ impl Renderer {
         Ok(img)
     }
 
-    fn draw_shape(&self, img: &mut RgbaImage, shape: &Shape, base: &Style, counter: &mut u32) -> Result<()> {
+    fn draw_shape(&self, img: &mut RgbaImage, shape: &Shape, base: &Style, marker: Color, counter: &mut u32) -> Result<()> {
         match shape {
             Shape::Rectangle { rect, radius, style } => {
                 let st = style.merged(base);
@@ -143,7 +145,7 @@ impl Renderer {
             }
             Shape::Highlight { rect, style } => {
                 let st = style.merged(base);
-                let c = st.color.unwrap_or(Color::YELLOW);
+                let c = style.color.unwrap_or(marker);
                 multiply_rect(img, rect, c, apply_opacity(c, &st));
             }
             Shape::Counter { at, number, style } => {
@@ -589,7 +591,7 @@ fn redact(img: &mut RgbaImage, r: &Rect, mode: RedactStyle, strength: f32) {
 }
 
 fn crop(src: &RgbaImage, r: Rect) -> Result<RgbaImage> {
-    let (x0, y0, w, h) = clamp_rect(src, &r).ok_or_else(|| anyhow!("crop rect {r} is outside the image"))?;
+    let (x0, y0, w, h) = clamp_rect(src, &r).ok_or_else(|| invalid("crop", format!("{r} is outside the image ({}x{})", src.width(), src.height())))?;
     Ok(src.view(x0, y0, w, h).to_image())
 }
 
@@ -754,6 +756,29 @@ mod tests {
         // Something was drawn on the padded background.
         let corner = out.get_pixel(2, 2);
         assert!(corner.0[3] == 255);
+    }
+
+    /// The built-in stroke color is red, which made a highlight red too.
+    #[test]
+    fn a_highlight_is_yellow_unless_the_document_has_a_color() {
+        let drawn = |doc: serde_json::Value| {
+            let doc = serde_json::from_value(doc).unwrap();
+            render(&RgbaImage::from_pixel(20, 20, Rgba([255; 4])), &doc).unwrap().get_pixel(10, 10).0
+        };
+        let rect = serde_json::json!({"x":0,"y":0,"w":20,"h":20});
+        let of = |c: &str| drawn(serde_json::json!({"shapes": [{"type":"highlight","rect":rect,"color":c}]}));
+        assert_ne!(of("yellow"), of("red"));
+        assert_eq!(drawn(serde_json::json!({"shapes": [{"type":"highlight","rect":rect}]})), of("yellow"));
+        let styled = serde_json::json!({"style":{"color":"green"},"shapes": [{"type":"highlight","rect":rect}]});
+        assert_eq!(drawn(styled), of("green"));
+    }
+
+    #[test]
+    fn a_crop_outside_the_image_is_an_invalid_request() {
+        let doc = serde_json::from_value(serde_json::json!({"crop":{"x":500,"y":0,"w":10,"h":10}})).unwrap();
+        let e = render(&base(), &doc).unwrap_err();
+        assert!(matches!(e.downcast_ref::<bugle_core::BugleError>(), Some(bugle_core::BugleError::Invalid(_))), "{e}");
+        assert!(e.to_string().contains("crop") && e.to_string().contains("200x120"), "{e}");
     }
 
     #[test]

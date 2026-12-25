@@ -123,7 +123,7 @@ pub struct CaptureOptions {
     pub delay: Option<f64>,
     #[serde(default)]
     pub format: Option<ImageFormat>,
-    /// JPEG/WebP quality 1-100.
+    /// JPEG quality 1-100 (WebP is saved lossless).
     #[serde(default)]
     pub quality: Option<u8>,
     /// Also place the image on the clipboard.
@@ -177,6 +177,9 @@ pub struct OcrResult {
     pub text: String,
     pub lines: Vec<OcrLine>,
     pub engine: String,
+    /// An AI provider's answer hit its token limit: the end is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Scrolling capture request.
@@ -187,7 +190,7 @@ pub struct ScrollCaptureRequest {
     /// Maximum number of frames to grab.
     #[serde(default = "default_max_frames")]
     pub max_frames: u32,
-    /// Scroll wheel lines per step (negative scrolls up).
+    /// Scroll wheel lines per step (negative scrolls down).
     #[serde(default = "default_scroll_step")]
     pub step_lines: i32,
     /// Delay between scroll and grab, in milliseconds.
@@ -379,6 +382,9 @@ pub struct DescribeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DescribeResult {
     pub description: String,
+    /// The answer hit the provider's token limit: its end is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     pub provider: String,
     pub model: String,
     #[serde(default)]

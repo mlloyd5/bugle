@@ -202,9 +202,14 @@ pub enum Background {
     Gradient {
         from: Color,
         to: Color,
-        #[serde(default)]
+        #[serde(default = "default_angle")]
         angle: f32,
     },
+}
+
+/// Degrees; from the top left to the bottom right.
+fn default_angle() -> f32 {
+    135.0
 }
 
 impl Default for Background {
@@ -236,7 +241,7 @@ impl Background {
             "mint" => ("#D4FC79", "#96E6A1"),
             _ => return None,
         };
-        Some((Color::parse(a)?, Color::parse(b)?, 135.0))
+        Some((Color::parse(a)?, Color::parse(b)?, default_angle()))
     }
 
     pub fn resolve(&self) -> Option<(Color, Color, f32)> {
@@ -251,7 +256,7 @@ impl Background {
                     let mut it = rest.split(',');
                     let a = Color::parse(it.next()?)?;
                     let b = Color::parse(it.next()?)?;
-                    let angle = it.next().and_then(|s| s.trim().parse().ok()).unwrap_or(135.0);
+                    let angle = it.next().and_then(|s| s.trim().parse().ok()).unwrap_or(default_angle());
                     return Some((a, b, angle));
                 }
                 if let Some(p) = Self::preset(&n.to_ascii_lowercase()) {
@@ -677,8 +682,16 @@ mod tests {
     }
 
     #[test]
+    fn both_gradient_forms_have_the_same_default_angle() {
+        let of = |v: serde_json::Value| serde_json::from_value::<Background>(v).unwrap().resolve().unwrap();
+        let object = of(serde_json::json!({"from": "#123456", "to": "#654321"}));
+        assert_eq!(object, of("gradient:#123456,#654321".into()));
+        assert_eq!(object.2, 135.0);
+    }
+
+    #[test]
     fn accepts_documented_examples() {
-        // The README example.
+        // The example in docs/AGENTS.md.
         let readme: Annotation = serde_json::from_value(serde_json::json!({
           "crop": {"x": 0, "y": 0, "w": 800, "h": 500},
           "style": {"color": "blue", "stroke_width": 5},

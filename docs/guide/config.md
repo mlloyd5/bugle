@@ -121,7 +121,7 @@ Section `[general]`.
 | `{app}` | the app that owns the captured window |
 | `{title}` | the title of the captured window |
 | `{kind}` | `screenshot`, `scroll`, `annotated`, `recording` or `edit` |
-| `{label}` | the label that the command line or an agent gave a screenshot or an edited recording |
+| `{label}` | the label that the command line or an agent gave the capture, recording or edit |
 | `{id}` | a short random code. It is not the id that `bugle history` shows. |
 
 - A token without a value is left out.
@@ -351,7 +351,9 @@ Section `[ai]`. [Text and AI](text-and-ai.md) explains how to set up a provider.
 | `default_text` | `"llama"` | Provider for text (`bugle ask`). |
 | `default_transcriber` | `"whisper"` | Provider for speech (`bugle transcribe`, `bugle subtitles`). |
 
-> These defaults, and the five providers below, are there only if your file has no `[ai]` or `[ai.providers.…]` section at all. As soon as it has one, Bugle uses what the file says and nothing else. A file that Bugle created contains everything, so change it there and leave the rest.
+Your file adds to these defaults and to the [five providers below](#providers-that-are-already-there): what it does not mention stays as it is.
+
+> A provider in your file with the name of a built-in one, such as `[ai.providers.openai]`, replaces it completely. Write all the keys it needs, not only the one you change. In a file that Bugle created they are already there.
 
 ### Provider keys
 
@@ -367,7 +369,7 @@ Each provider has a table `[ai.providers.NAME]`. You choose the name.
 | `timeout_seconds` | `180` | How long to wait for an answer. At least 5 for a server. |
 | `headers` | none | Extra HTTP headers, for example `headers = { "X-Title" = "Bugle" }`. |
 | `command` | `[]` | Program and arguments, for the kind `command`. |
-| `system_prompt` | not set | Standing instructions for the model, sent with `describe` and `ask`. |
+| `system_prompt` | not set | Standing instructions for the model, sent with pictures (`bugle describe`). `bugle ask` does not send it; give it `--system`. |
 | `max_tokens` | `1024` | Longest answer, in tokens. For some models this includes what they write while thinking. Only for the kinds `openai` and `anthropic`. |
 
 | Kind | Talks to | Pictures | Text | Speech |

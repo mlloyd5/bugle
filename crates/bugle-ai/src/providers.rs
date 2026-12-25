@@ -1,6 +1,6 @@
 //! Concrete provider implementations.
 
-use crate::{ImageInput, Role, TextModel, Transcriber, VisionModel};
+use crate::{ImageInput, Reply, Role, TextModel, Transcriber, VisionModel};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -149,16 +149,21 @@ impl Provider {
         self.cfg.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
     }
 
-    /// The reply stopped at `max_tokens`: an error when nothing readable came
-    /// before that (a model that thinks first can spend it all on thinking),
-    /// otherwise the cut text with a warning.
-    fn cut_reply(&self, text: String) -> Result<String> {
-        let advice = format!("raise max_tokens (now {}) in [ai.providers.{}]", self.cfg.max_tokens, self.name);
+    /// The reply stopped at the token limit: an error when nothing readable
+    /// came before that (a model that thinks first can spend it all on
+    /// thinking), otherwise the cut text, marked and with a warning.
+    fn cut_reply(&self, text: String) -> Result<Reply> {
+        let advice = if matches!(self.kind, Ok(Kind::Ollama)) {
+            // Bugle sends Ollama no limit; the model has one of its own.
+            "raise num_predict or num_ctx of the model in Ollama".to_string()
+        } else {
+            format!("raise max_tokens (now {}) in [ai.providers.{}]", self.cfg.max_tokens, self.name)
+        };
         if text.is_empty() {
             bail!("the reply hit max_tokens before any text was written; {advice}");
         }
         tracing::warn!("the reply hit max_tokens and is cut off; {advice}");
-        Ok(text)
+        Ok(Reply { text, truncated: true })
     }
 
     fn kind_or_err(&self) -> Result<Kind> {
@@ -183,20 +188,16 @@ impl Provider {
         Ok(rb)
     }
 
-    fn system_prompt<'a>(&'a self, explicit: Option<&'a str>) -> Option<&'a str> {
-        explicit.or(self.cfg.system_prompt.as_deref())
-    }
-
     // ---- OpenAI-compatible -------------------------------------------------
 
-    async fn openai_chat(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<String> {
+    async fn openai_chat(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<Reply> {
         let mut content = vec![json!({"type": "text", "text": prompt})];
         for img in images {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
             content.push(json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{b64}", img.mime)}}));
         }
         let mut messages = vec![];
-        if let Some(s) = self.system_prompt(system) {
+        if let Some(s) = system {
             messages.push(json!({"role": "system", "content": s}));
         }
         messages.push(json!({"role": "user", "content": content}));
@@ -215,7 +216,7 @@ impl Provider {
         if v["choices"][0]["finish_reason"] == "length" {
             return self.cut_reply(text.unwrap_or_default());
         }
-        text
+        Ok(whole(text?))
     }
 
     /// OpenAI deprecated `max_tokens` and its reasoning models reject it;
@@ -268,7 +269,7 @@ impl Provider {
 
     // ---- Anthropic ----------------------------------------------------------
 
-    async fn anthropic_messages(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<String> {
+    async fn anthropic_messages(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<Reply> {
         let mut content = vec![];
         for img in images {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
@@ -280,7 +281,7 @@ impl Provider {
             "max_tokens": self.cfg.max_tokens,
             "messages": [{"role": "user", "content": content}],
         });
-        if let Some(s) = self.system_prompt(system) {
+        if let Some(s) = system {
             body["system"] = json!(s);
         }
         let key = self
@@ -307,25 +308,29 @@ impl Provider {
             }
             Some("max_tokens") => self.cut_reply(text),
             _ if text.is_empty() => bail!("unexpected Anthropic response: {}", truncate(&v.to_string())),
-            _ => Ok(text),
+            _ => Ok(whole(text)),
         }
     }
 
     // ---- Ollama native ------------------------------------------------------
 
-    async fn ollama_chat(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<String> {
+    async fn ollama_chat(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<Reply> {
         let mut messages = vec![];
-        if let Some(s) = self.system_prompt(system) {
+        if let Some(s) = system {
             messages.push(json!({"role": "system", "content": s}));
         }
         let imgs: Vec<String> = images.iter().map(|i| base64::engine::general_purpose::STANDARD.encode(&i.bytes)).collect();
         messages.push(json!({"role": "user", "content": prompt, "images": imgs}));
         let body = json!({"model": self.model_or_err()?, "messages": messages, "stream": false});
         let v: Value = send_json(self.request(reqwest::Method::POST, self.url("api/chat")?)?.json(&body)).await?;
-        v["message"]["content"]
+        let text = v["message"]["content"]
             .as_str()
             .map(|s| s.trim().to_string())
-            .ok_or_else(|| anyhow!("unexpected Ollama response: {}", truncate(&v.to_string())))
+            .ok_or_else(|| anyhow!("unexpected Ollama response: {}", truncate(&v.to_string())))?;
+        if v["done_reason"] == "length" {
+            return self.cut_reply(text);
+        }
+        Ok(whole(text))
     }
 
     // ---- whisper.cpp server -------------------------------------------------
@@ -397,7 +402,8 @@ impl Provider {
 
 #[async_trait]
 impl VisionModel for Provider {
-    async fn describe(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<String> {
+    async fn describe(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<Reply> {
+        let system = system.or(self.cfg.system_prompt.as_deref());
         match self.kind_or_err()? {
             Kind::OpenAi => self.openai_chat(images, prompt, system).await,
             Kind::Anthropic => self.anthropic_messages(images, prompt, system).await,
@@ -407,7 +413,7 @@ impl VisionModel for Provider {
                 let first = images.first().ok_or_else(|| anyhow!("no image"))?;
                 tokio::fs::write(tmp.path(), &first.bytes).await?;
                 let s = self.run_command(Some(tmp.path()), prompt, None, false).await?;
-                Ok(s.trim().to_string())
+                Ok(whole(s.trim().to_string()))
             }
             Kind::WhisperCpp => bail!("whisper.cpp cannot describe images"),
         }
@@ -416,12 +422,12 @@ impl VisionModel for Provider {
 
 #[async_trait]
 impl TextModel for Provider {
-    async fn complete(&self, prompt: &str, system: Option<&str>) -> Result<String> {
+    async fn complete(&self, prompt: &str, system: Option<&str>) -> Result<Reply> {
         match self.kind_or_err()? {
             Kind::OpenAi => self.openai_chat(&[], prompt, system).await,
             Kind::Anthropic => self.anthropic_messages(&[], prompt, system).await,
             Kind::Ollama => self.ollama_chat(&[], prompt, system).await,
-            Kind::Command => Ok(self.run_command(None, prompt, None, false).await?.trim().to_string()),
+            Kind::Command => Ok(whole(self.run_command(None, prompt, None, false).await?.trim().to_string())),
             Kind::WhisperCpp => bail!("whisper.cpp cannot complete text"),
         }
     }
@@ -448,6 +454,10 @@ impl Transcriber for Provider {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn whole(text: String) -> Reply {
+    Reply { text, truncated: false }
+}
 
 async fn send_json(rb: reqwest::RequestBuilder) -> Result<Value> {
     let resp = rb.send().await.context("request failed (is the server running?)")?;
@@ -677,7 +687,7 @@ mod tests {
         assert!(!c.supports(Role::Text));
         assert!(provider(ProviderConfig { kind: "bogus".into(), ..Default::default() }).not_ready_reason().is_some());
 
-        let mut cfg = bugle_core::config::AiConfig::default();
+        let mut cfg = bugle_core::config::AiConfig { providers: Default::default(), ..Default::default() };
         cfg.providers.insert("o".into(), ProviderConfig { kind: "ollama".into(), ..Default::default() });
         cfg.providers.insert("w".into(), ProviderConfig { kind: "whisper".into(), base_url: Some("http://x".into()), ..Default::default() });
         cfg.default_vision = Some("o".into());
@@ -722,7 +732,7 @@ mod tests {
             command: vec!["printf".into(), "%s".into(), "{prompt}|{model}".into()],
             ..Default::default()
         });
-        let out = p.complete("x {output} {language} {model}", None).await.unwrap();
+        let out = p.complete("x {output} {language} {model}", None).await.unwrap().text;
         assert_eq!(out, "x {output} {language} {model}|MODEL");
     }
 
@@ -793,10 +803,52 @@ mod tests {
         );
         let base = serve(app).await;
         let p = crate::adhoc("openai", &base, Some("m"));
-        assert_eq!(p.complete("parts", None).await.unwrap(), "from parts");
+        assert_eq!(p.complete("parts", None).await.unwrap().text, "from parts");
         assert!(p.complete("refuse", None).await.unwrap_err().to_string().contains("refused"));
         let e = p.complete("boom", None).await.unwrap_err().to_string();
         assert!(e.contains("HTTP 400") && e.ends_with('…'), "{e}");
+    }
+
+    /// The configured system prompt is about pictures (the built-in one of
+    /// `llama` says "You describe screenshots"): a text question goes without.
+    #[tokio::test]
+    async fn the_configured_system_prompt_is_for_images() {
+        // Answers with the system prompt it was sent.
+        let app = axum::Router::new()
+            .route(
+                "/chat/completions",
+                post(|axum::Json(b): axum::Json<Value>| async move {
+                    let system = b["messages"][0]["role"].as_str().filter(|r| *r == "system").and(b["messages"][0]["content"].as_str());
+                    axum::Json(json!({"choices":[{"message":{"content": system.unwrap_or("none")}}]}))
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(|axum::Json(b): axum::Json<Value>| async move { axum::Json(json!({"content":[{"type":"text","text": b["system"].as_str().unwrap_or("none")}]})) }),
+            )
+            .route(
+                "/api/chat",
+                post(|axum::Json(b): axum::Json<Value>| async move {
+                    let system = b["messages"][0]["role"].as_str().filter(|r| *r == "system").and(b["messages"][0]["content"].as_str());
+                    axum::Json(json!({"message":{"content": system.unwrap_or("none")}}))
+                }),
+            );
+        let base = serve(app).await;
+        for kind in ["openai", "anthropic", "ollama"] {
+            let p = provider(ProviderConfig {
+                kind: kind.into(),
+                base_url: Some(base.clone()),
+                model: Some("m".into()),
+                api_key: Some("k".into()),
+                system_prompt: Some("pictures".into()),
+                ..Default::default()
+            });
+            assert_eq!(p.complete("hi", None).await.unwrap().text, "none", "{kind}");
+            assert_eq!(p.complete("hi", Some("mine")).await.unwrap().text, "mine", "{kind}");
+            let img = [ImageInput::png(vec![0])];
+            assert_eq!(p.describe(&img, "hi", None).await.unwrap().text, "pictures", "{kind}");
+            assert_eq!(p.describe(&img, "hi", Some("mine")).await.unwrap().text, "mine", "{kind}");
+        }
     }
 
     #[test]
@@ -871,8 +923,20 @@ mod tests {
                     })
                 }),
             );
+        let app = app.route(
+            "/api/chat",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                let (text, why) = match body["messages"][0]["content"].as_str() {
+                    Some("cut") => ("half an ans", "length"),
+                    Some("fine") => ("half an ans", "stop"),
+                    _ => ("", "length"),
+                };
+                axum::Json(json!({"message":{"content":text},"done_reason":why}))
+            }),
+        );
         let base = serve(app).await;
         let open = crate::adhoc("openai", &base, Some("m"));
+        let ollama = crate::adhoc("ollama", &base, Some("m"));
         let claude = provider(ProviderConfig {
             kind: "anthropic".into(),
             base_url: Some(base),
@@ -884,9 +948,14 @@ mod tests {
             let e = p.complete(prompt, None).await.unwrap_err().to_string();
             assert!(e.contains("raise max_tokens (now 1024)") && e.contains(&format!("[ai.providers.{name}]")), "{e}");
         }
-        assert_eq!(open.complete("cut", None).await.unwrap(), "half an ans");
-        assert_eq!(claude.complete("cut", None).await.unwrap(), "half an ans");
-        assert_eq!(claude.complete("fine", None).await.unwrap(), "half an ans");
+        let half = |truncated| Reply { text: "half an ans".into(), truncated };
+        assert_eq!(open.complete("cut", None).await.unwrap(), half(true));
+        assert_eq!(claude.complete("cut", None).await.unwrap(), half(true));
+        assert_eq!(claude.complete("fine", None).await.unwrap(), half(false));
+        assert_eq!(ollama.complete("cut", None).await.unwrap(), half(true));
+        assert_eq!(ollama.complete("fine", None).await.unwrap(), half(false));
+        let e = ollama.complete("empty", None).await.unwrap_err().to_string();
+        assert!(e.contains("num_predict"), "{e}");
         assert_eq!(claude.complete("refuse", None).await.unwrap_err().to_string(), "the model refused: not that");
     }
 

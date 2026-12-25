@@ -31,7 +31,7 @@ bugle permissions --request
 
 The first command prints what is allowed, as JSON. The second asks macOS for Screen Recording and Accessibility. You find the switches in **System Settings → Privacy & Security**. Quit and reopen the terminal app after you change them.
 
-Without Screen Recording, `bugle capture` makes macOS ask and then fails. `bugle record start` and `bugle scroll` fail without asking, so run `bugle permissions --request` before them.
+Without Screen Recording, `bugle capture`, `bugle record start` and `bugle scroll` make macOS ask and then fail. Run them again once you have allowed it.
 
 ## Capture
 
@@ -137,7 +137,7 @@ The recording runs until you press Ctrl-C or the time is up. Bugle then finishes
 | `-l`, `--label TEXT` | stores a note in the history |
 | `--subtitles` | writes subtitles when the recording is done |
 
-> `--system-audio`, `--cursor-events` and `--hide-cursor` use ScreenCaptureKit, which Bugle can record with on macOS 14 or later. On macOS 13 the video has no system audio and still shows the pointer; `--cursor-events` works there too. `--fps` only affects video made this way. Together with any of these three, `--clicks` needs macOS 15.
+> `--system-audio`, `--cursor-events` and `--hide-cursor` use ScreenCaptureKit, which Bugle can record with on macOS 14 or later. On macOS 13 the video has no system audio, which `bugle` tells you when it starts, and still shows the pointer; `--cursor-events` works there too. `--fps` only affects video made this way. Together with any of these three, `--clicks` needs macOS 15.
 
 The levels and `--duck` need both the microphone and system audio.
 
@@ -211,7 +211,7 @@ Bugle draws on a copy and saves it as a new capture. Positions are pixels in the
 
 You can repeat `--arrow`, `--box`, `--text`, `--redact`, `--highlight` and `--counter`.
 
-A highlight uses the same color as everything else, which is red unless you changed it. Use `--color yellow` for a yellow one.
+A highlight is yellow, unless you give a `--color`. Everything else is red unless you changed that in the config file.
 
 A background is one of `sunset`, `ocean`, `forest`, `candy`, `mono`, `midnight`, `peach` and `mint`, a color, a gradient such as `"gradient:#1e3c72,#2a5298"`, `none`, or `auto` for the one in your config file.
 
@@ -392,7 +392,7 @@ The new capture is in `media`, with its `id` and `path`. This script captures th
 bugle capture screen --json | python3 -c 'import sys, json; print(json.load(sys.stdin)["media"]["path"])'
 ```
 
-`ask`, `copy`, `open`, `pin` and `config` ignore `--json`. `permissions` always prints JSON.
+`copy`, `open`, `pin` and `config` ignore `--json`. An answer of an AI provider that was cut off has `"truncated": true`. `permissions` always prints JSON.
 
 Results go to standard output. Warnings and progress go to standard error. `-v` adds details there.
 

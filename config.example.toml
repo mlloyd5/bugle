@@ -10,7 +10,8 @@
 save_dir = "~/Pictures/Bugle"
 # Tokens: {date} {time} {datetime} {year} {month} {day} {hour} {minute} {second}
 #         {kind} {label} {id} {app} {title}; unknown tokens are dropped and name
-#         clashes get " 2", " 3", … appended. A "/" makes subfolders of save_dir:
+#         clashes get " 2", " 3", … appended. {id} is a random id of its own,
+#         not the one in `bugle history`. A "/" makes subfolders of save_dir:
 #         "{year}/{month}/Bugle {date} at {time}" (no leading "/", no "..")
 filename_template = "Bugle {date} at {time}"
 shutter_sound = false
@@ -38,7 +39,7 @@ window_picker = true
 [recordings]
 gif_frame_rate = 12       # also the `gif` preset of `bugle edit`
 gif_max_size = 1200       # long edge, pixels (also the `gif` preset)
-video_fps = 30
+video_fps = 30            # stream recorder only (see backend); the system one chooses
 microphone = false
 system_audio = false      # needs the ScreenCaptureKit backend (macOS 14+)
 mix_audio = false         # one audio track instead of microphone + system audio
@@ -65,7 +66,7 @@ highlight_clicks = false  # stream backend: macOS 15+
 cursor_events = false     # write <file>.events.json (pointer + clicks) for `bugle edit --zoom`
 hide_cursor = false       # leave the pointer out of the frames (stream backend; implies
                           # cursor_events; `bugle edit --smooth-cursor` draws it back)
-retina = true
+retina = true             # full Retina resolution; stream recorder only (see backend)
 # auto: ScreenCaptureKit (SCStream + AVAssetWriter, H.264 + AAC .mp4) when system
 #       audio, hide_cursor or cursor_events is requested, otherwise `screencapture -v`
 # stream | system: always use that recorder
@@ -96,10 +97,12 @@ bind = "127.0.0.1:4848"
 cors = false
 
 # Global hotkeys for the menu-bar app (`bugle-app`). "mod+mod+key"; modifiers
-# cmd, shift, alt/option, ctrl; keys: letters, digits, F1..F24, space, enter…
-# An empty string unbinds the action. Every menu item can be bound; unknown
-# keys, non-string values and clashing or unparsable bindings are skipped with
-# a warning (the config still loads).
+# cmd, shift, alt/option, ctrl; keys: letters, digits, F1..F20, space, enter…
+# An empty string unbinds the action. The names below are all there are: Recent
+# Captures, Audio Levels, Open at Login, About Bugle, Check for Updates… and
+# Copy Agent API Token cannot be bound. Unknown keys, non-string values and
+# clashing or unparsable bindings are skipped with a warning (the config still
+# loads).
 [hotkeys]
 capture_area = "cmd+shift+4"
 capture_screen = "cmd+shift+3"
@@ -204,6 +207,9 @@ sidecars = true
 # login does not see variables your shell exports, so use api_key there, and
 # keep this file private (chmod 600).
 # ---------------------------------------------------------------------------
+# llama, ollama, whisper, openai and anthropic are built in: a file without one
+# still has it, and a file with one replaces the built-in one as a whole. Add your
+# own under other names.
 [ai]
 default_vision = "llama"
 default_text = "llama"
@@ -213,9 +219,11 @@ default_transcriber = "whisper"
 kind = "openai"
 base_url = "http://127.0.0.1:8080/v1"      # llama-server -m llava.gguf --mmproj ...
 model = "default"
+# Sent with images only, not with `bugle ask`.
 system_prompt = "You describe screenshots precisely. Name the application, the key UI elements, and any visible text. Be concise."
 timeout_seconds = 180
 max_tokens = 1024
+# headers = { "X-Title" = "Bugle" }        # extra HTTP headers, for any server
 
 [ai.providers.ollama]
 kind = "ollama"
@@ -250,9 +258,16 @@ max_tokens = 8192                          # includes the model's thinking; too 
 # model = "whisper-1"
 # api_key_env = "OPENAI_API_KEY"
 
-# A local whisper-cli: {input} {output} {language} {prompt} {model} are substituted.
-# The program must write SRT to {output} (or `<input>.srt`, or stdout). Give its
-# absolute path: Bugle.app does not look in Homebrew's folders.
+# A program of your own: {input} {output} {language} {prompt} {model} are
+# substituted. For subtitles {input} is an M4A file, and the program must write
+# SRT to {output} (or `<input>.srt`, or stdout). Give its absolute path:
+# Bugle.app does not look in Homebrew's folders. whisper-cli needs a script,
+# since it reads no M4A and adds ".srt" to the name it is given:
+#   #!/bin/bash
+#   set -e
+#   out="${2%.srt}"
+#   afconvert -f WAVE -d LEI16@16000 -c 1 "$1" "$out.wav"
+#   /opt/homebrew/bin/whisper-cli -m /path/to/ggml-base.bin -l "$3" -osrt -of "$out" -f "$out.wav"
 # [ai.providers.whisper-cli]
 # kind = "command"
-# command = ["/opt/homebrew/bin/whisper-cli", "-m", "/models/ggml-base.en.bin", "-l", "{language}", "-osrt", "-of", "{output}", "-f", "{input}"]
+# command = ["/Users/you/bin/subtitles.sh", "{input}", "{output}", "{language}"]

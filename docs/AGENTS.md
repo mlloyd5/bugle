@@ -232,9 +232,7 @@ curl -s -H "$H" $U/media/latest/file -o annotated.png
   positions in image pixels, use `ocr` boxes or the `width` and `height` of the media
   record, not the scaled picture.
 * Unknown arguments are ignored without an error, so check spelling against
-  `tools/list` or `GET /v1/tools`. Those lists leave out a few arguments that do work:
-  `max_edge` of `annotate`, and `format`, `quality`, `copy`, `label` and `max_edge` of
-  `scroll_capture`.
+  `tools/list` or `GET /v1/tools`.
 
 ## Tool reference
 
@@ -245,18 +243,18 @@ curl -s -H "$H" $U/media/latest/file -o annotated.png
 | `capture` | `target` (default: the main display), `delay` (seconds), `format` (png/jpeg/webp/tiff), `quality` (1-100, JPEG only), `copy`, `output`, `label`, `shadow`, `hide_cursor` (default true), `inline_image` (default true), `max_edge` | `media`, `rect`, `window` (or null) + image |
 | `list_displays` | – | list of displays |
 | `list_windows` | `all` (also off-screen and system windows) | list of windows, front-most first |
-| `ocr` | `source`, `languages` (list of codes such as `en-US`), `fast`, `region` (rect in pixels), `engine` (`vision` or a provider name) | `media_id`, `text`, `lines` (`[{text, bbox, confidence}]`; empty with an AI provider), `engine` |
-| `describe` | `source`, `prompt`, `provider`, `with_ocr` (images only) | `description`, `provider`, `model`, `ocr` (or null) |
+| `ocr` | `source`, `languages` (list of codes such as `en-US`), `fast`, `region` (rect in pixels), `engine` (`vision` or a provider name) | `media_id`, `text`, `lines` (`[{text, bbox, confidence}]`; empty with an AI provider), `engine`, `truncated`? |
+| `describe` | `source`, `prompt`, `provider`, `with_ocr` (images only) | `description`, `provider`, `model`, `ocr` (or null), `truncated`? |
 | `annotate` | `annotation` (required), `source`, `output`, `copy`, `inline_image` (default true), `max_edge` | `media` + image |
 | `annotate_schema` | – | example document |
 | `scroll_capture` | `rect` (required, screen points), `max_frames` (default 40, clamped to 2..500), `step_lines` (default -8, negative = down, at most 100 either way, not 0), `settle_ms` (default 350, clamped to 50..5000), `horizontal`, `format`, `quality`, `copy`, `label`, `output`, `inline_image` (default false), `max_edge` | `media`, `stats` (`frames`, `stitched_pixels`, `stopped_reason`) |
-| `record_start` | see [Recording](#recording) | status |
+| `record_start` | see [Recording](#recording) | status, `warning`? |
 | `record_stop` | – | `media` |
 | `record_status` | – | status |
 | `transcribe` | `source`, `provider`, `language` (such as `en`) | `media_id`, `transcript` (`language`, `text`, `segments` `[{start, end, text}]`, `provider`), `srt` |
 | `subtitles` | `source`, `format` (srt/vtt, default srt), `provider`, `language`, `output` | `media_id`, `path`, `segments` (a count), `text` |
 | `edit_video` | see [Editing video](#editing-video) | `media` |
-| `complete` | `prompt` (required), `provider`, `system` | `text` |
+| `complete` | `prompt` (required), `provider`, `system` | `text`, `truncated`? |
 | `history` | `limit` (default 20) | list of media, newest first; items whose file was deleted are hidden, not removed |
 | `history_prune` | `dry_run` | `pruned` (media removed, or that would be), `dry_run`; files are never touched |
 | `get_media` | `source`, `inline_image` (default true), `max_edge` | the media record + image for images |
@@ -320,6 +318,7 @@ A media record:
 | `synced_as` | file name of the synced copy; missing without one |
 | `events` | path of the recording's event track; missing without one |
 | `failure` | why a recording ended early; missing when it did not |
+| `warning` | what a recording lacks although it was asked for, such as system audio or the microphone; missing when nothing |
 
 Other shapes:
 
@@ -397,9 +396,10 @@ on.
 
 With `[recordings] backend = "auto"`, video uses the ScreenCaptureKit recorder when
 system audio, `cursor_events` or `hide_cursor` is asked for, and the system's
-`screencapture` otherwise. The ScreenCaptureKit recorder needs macOS 14. On macOS 13
-Bugle records without system audio and leaves the pointer in the frames, with a
-warning in its log.
+`screencapture` otherwise. The ScreenCaptureKit recorder needs macOS 14. On macOS 13, or
+with `backend = "system"`, Bugle records without system audio: the result of
+`record_start` and the media record then have a `warning` that says so. The pointer stays
+in the frames there, which only the log says.
 
 One process records one thing at a time. A recording belongs to the process that
 started it; `record_status` and `record_stop` act on that process's own engine. While
@@ -438,8 +438,9 @@ recording does not capture (a microphone that could not be opened, or one whose 
 format the meter cannot read) is `null`. The field is absent when idle, finishing,
 recording a GIF, or on the `screencapture` recorder, which does not report levels.
 
-Without microphone access the ScreenCaptureKit recorder goes on without the microphone. Check
-`permissions` first, or `audio_levels.microphone` after the start.
+Without microphone access the ScreenCaptureKit recorder goes on without the microphone and
+says so in `warning`. Check `permissions` first. The `screencapture` recorder does not
+report it.
 
 ### When capture stops early
 
@@ -526,8 +527,8 @@ one of those clicks (within 0.05 s), else the edit is a 400 that lists the neare
 Without `zoom` only the named clicks zoom. Their times are on the source recording's
 timeline, even when `cuts` are present. The output of an effects edit has no event track.
 
-One engine runs at most two edits at a time; a third is refused with a 500. Try again when
-one has finished.
+One engine runs at most two edits at a time; a third is refused with a 409 `busy`. Try
+again when one has finished.
 
 ## Annotation document
 
@@ -579,8 +580,8 @@ Coordinates are image pixels from the top left. Fields in bold are required.
   set comes from the document's `style`, then from `[markup]` in the config (by default
   `color` `#FF3B30`, `stroke_width` 4, `font_size` 28). `fill` has no default. `opacity` is
   0-255.
-* A `highlight` multiplies the pixels by its color. Without a `color` it uses the
-  default, red, so set `"color": "yellow"` for a marker pen.
+* A `highlight` multiplies the pixels by its color, like a marker pen. Without a `color`
+  of its own or in the document's `style` it is yellow, whatever `[markup]` says.
 * `text` breaks into lines at `\n`, `\r\n`, `\r`, U+2028 and U+2029. Chinese, Japanese,
   Korean and symbols work; emoji do not.
 * `strength` applies to `pixelate` and `blur`. Use `black_out` for secrets: it replaces
@@ -602,7 +603,7 @@ A color is `#RGB`, `#RRGGBB`, `#RRGGBBAA` or a name: `red`, `orange`, `yellow`, 
 `background` is `none` (transparent), a color, a preset (`sunset`, `ocean`, `forest`,
 `candy`, `mono`, `midnight`, `peach`, `mint`), `gradient:#a,#b` with an optional angle in
 degrees (`gradient:#a,#b,90`, default 135), an object
-`{"from": "#a…", "to": "#b…", "angle": 90}` (default angle 0), or `auto` for
+`{"from": "#a…", "to": "#b…", "angle": 90}` (also 135 by default), or `auto` for
 `[markup] background` in the config. Anything else is a 400 that lists the choices.
 
 ### Limits
@@ -631,11 +632,11 @@ HTTP statuses. Over MCP the same reasons arrive as `isError` results without a s
 
 | Status | When |
 |---|---|
-| 400 | malformed JSON, a missing or invalid argument, an id prefix that is too short or ambiguous, an area outside every display, a provider that is unknown, not ready or lacks the needed role, no sync destination |
+| 400 | malformed JSON, a missing or invalid argument, an id prefix that is too short or ambiguous, an area outside every display, a crop outside the image, a provider that is unknown, not ready or lacks the needed role, no sync destination |
 | 401 | no token or a wrong one |
-| 403 | no Screen Recording access; a `Host` that is not loopback; a web page on another origin without a token |
+| 403 | no Screen Recording access, or no Accessibility access for `scroll_capture`; a `Host` that is not loopback; a web page on another origin without a token |
 | 404 | unknown action, media id, file, display or window; a media item whose file is gone |
-| 409 | the user cancelled; `busy:` (a picker is open, a recording is being saved); `record_stop` with nothing recording |
+| 409 | the user cancelled; `busy:` (a picker is open, a recording is being saved, two edits are running); `record_start` while recording; `record_stop` with nothing recording |
 | 413 | the body is larger than 2 MB |
 | 415 | no `Content-Type: application/json` |
 | 500 | everything else |
@@ -644,17 +645,15 @@ HTTP statuses. Over MCP the same reasons arrive as `isError` results without a s
 
 These come as a 500 although the caller can do something about them, so look at the text:
 
-* `a recording is already in progress`
-* `scrolling capture posts scroll events and needs Accessibility access …`
-* `2 edits are already running; try again when one finishes`
-* `crop rect … is outside the image`
 * `loading …`, when the file of an `image` shape cannot be read
 * a provider or sync destination that cannot be reached or answers with an error
 
 `DELETE /v1/media/{id}` with an unknown id is a 200 with `"deleted": false`.
 
-A text answer that a provider cut off at `max_tokens` is returned as a success. Only the
-server's log says so.
+A text answer that a provider cut off at its `max_tokens` is a success, with
+`"truncated": true` beside the text (`complete`, `describe`, and `ocr` with a provider).
+The field is missing for a complete answer. An answer that was cut off before any text is
+an error.
 
 ## Security
 
@@ -674,6 +673,6 @@ provider; a `command` provider runs only the program the config names.
 
 Permissions belong to the app that started the process: the terminal for the CLI and for
 Claude Code in a terminal, the client for a desktop client, Bugle for the menu-bar app's
-API. `capture` without Screen Recording access makes macOS ask and fails with 403;
-`record_start` and `scroll_capture` fail with 403 without asking. `scroll_capture` does
-make macOS ask for Accessibility. `permissions` reads the state without asking.
+API. Without Screen Recording access `capture`, `record_start` and `scroll_capture` make
+macOS ask and fail with 403. `scroll_capture` does the same for Accessibility.
+`permissions` reads the state without asking.

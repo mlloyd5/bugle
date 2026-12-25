@@ -1,7 +1,8 @@
 //! Sync step: after a file is saved, copy or move it into a folder that
 //! Dropbox / iCloud Drive mirrors, or upload it to an S3-compatible bucket
 //! with SigV4-signed requests. Nothing here talks to a hosted sharing
-//! service; credentials are read from the environment and never stored.
+//! service. S3 credentials come from the config (`access_key`, `secret_key`)
+//! or the environment and are only used to sign requests.
 //!
 //! Each media kind can have its own destination (`[sync.destinations.*]`).
 //! Subtitle sidecars (`clip.srt` / `clip.vtt`) follow their video to the
@@ -15,6 +16,7 @@ use crate::Engine;
 use anyhow::{anyhow, bail, Context, Result};
 use bugle_core::config::{S3Config, SyncDestination, SyncMode};
 use bugle_core::history::SyncRecord;
+use bugle_core::naming::{reserve_path, Reserved};
 use bugle_core::{BugleError, Config, MediaItem, MediaKind};
 use ring::{digest, hmac};
 use std::io::{Read, Seek, SeekFrom};
@@ -164,7 +166,7 @@ impl Engine {
             anyhow!(
                 "no sync destination configured for {}: set [sync] folder or [sync.s3] in {}",
                 kind_name(item.kind),
-                Config::default_path().display()
+                self.config_path.clone().unwrap_or_else(Config::default_path).display()
             )
         })?;
         self.record_sync(&item, recorded.as_deref());
@@ -416,12 +418,14 @@ fn same_contents(a: &Path, b: &Path) -> bool {
 fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Naming) -> Result<SyncReport> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating sync folder {}", dir.display()))?;
     let label = folder_label(dir);
+    let mut _reserved = None;
+    let mut unique = |name: &str| -> Result<PathBuf> { Ok(_reserved.insert(unique_in_dir(dir, name)?).path().to_path_buf()) };
     let dest = match naming {
         Naming::Sidecar { name, replace } => {
             let exact = dir.join(name);
             let taken = exact.exists() && !is_same_file(&item.path, &exact);
             if taken && !replace && !same_contents(&item.path, &exact) {
-                unique_in_dir(dir, name)
+                unique(name)?
             } else {
                 exact
             }
@@ -431,7 +435,7 @@ fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Nam
                 item.synced_as = Some(file_name(&item.path)?.to_string());
                 return Ok(SyncReport::new("already there", label, item.path.clone(), None));
             }
-            unique_in_dir(dir, file_name(&item.path)?)
+            unique(file_name(&item.path)?)?
         }
     };
     // A move records it, and a relative `folder` would name another file from
@@ -443,7 +447,7 @@ fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Nam
     }
     let action = match mode {
         SyncMode::Copy => {
-            std::fs::copy(&item.path, &dest).with_context(|| format!("copying to {}", dest.display()))?;
+            copy_file(&item.path, &dest).with_context(|| format!("copying to {}", dest.display()))?;
             "copied"
         }
         SyncMode::Move => {
@@ -460,26 +464,23 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
-/// `name`, or `name 2`, `name 3`, … when it is taken.
-fn unique_in_dir(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
+/// `name`, or `name 2`, `name 3`, … when it is taken; the name is taken
+/// (see [`reserve_path`]) until the file is copied or moved there.
+fn unique_in_dir(dir: &Path, name: &str) -> Result<Reserved> {
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (name, None),
+        Some((s, e)) if !s.is_empty() => (s, e),
+        _ => (name, ""),
     };
-    for n in 2..10_000 {
-        let candidate = match ext {
-            Some(e) => dir.join(format!("{stem} {n}.{e}")),
-            None => dir.join(format!("{stem} {n}")),
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{} {}", bugle_core::media_item::short_id(), name))
+    reserve_path(dir, stem, ext).with_context(|| format!("copying to {}", dir.join(name).display()))
+}
+
+/// Copy under a hidden name beside `to`, then rename into place: a copy that
+/// fails leaves no part of a file there, and on one APFS volume the copy is a
+/// clone (instant, no extra space), which macOS makes only at a free name.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = tempfile::TempPath::try_from_path(to.with_file_name(format!(".bugle-sync-{}", bugle_core::media_item::short_id())))?;
+    std::fs::copy(from, &tmp)?;
+    tmp.persist(to).map_err(|e| e.error)
 }
 
 /// Rename, falling back to copy + delete across volumes.
@@ -494,7 +495,7 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
     if !move_hooks::force_copy() && std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    std::fs::copy(from, to).with_context(|| format!("copying to {}", to.display()))?;
+    copy_file(from, to).with_context(|| format!("copying to {}", to.display()))?;
     move_hooks::after_copy();
     match std::fs::remove_file(from) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -918,7 +919,7 @@ async fn multipart_upload(
     let empty = sha256_hex(b"");
     // A create whose response was lost and is then retried leaves the
     // first upload open and unknown to us; a bucket lifecycle rule for
-    // incomplete multipart uploads cleans those up (see the README).
+    // incomplete multipart uploads cleans those up (see docs/guide/sync.md, Large files).
     let reply = with_retry(tuning, "create multipart upload", |_| {
         send(client, target, Call::new("POST", vec![("uploads", "")], &empty).content_type(content_type))
     })
@@ -1233,6 +1234,38 @@ mod tests {
 
     const ACCESS: &str = "AKIAIOSFODNN7EXAMPLE";
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
+    /// Two files of the same name synced at once each get their own there.
+    #[test]
+    fn a_shared_folder_name_is_never_used_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        let synced: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8)
+                .map(|i| {
+                    let (from, shared) = (tmp.path().join(i.to_string()), &shared);
+                    s.spawn(move || {
+                        std::fs::create_dir(&from).unwrap();
+                        let path = from.join("shot.png");
+                        std::fs::write(&path, i.to_string()).unwrap();
+                        let mode = if i % 2 == 0 { SyncMode::Copy } else { SyncMode::Move };
+                        let mut m = MediaItem::new(MediaKind::Screenshot, &path);
+                        sync_to_folder(shared, mode, &mut m, &Naming::Local).unwrap();
+                        (i.to_string(), m.synced_as.unwrap())
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (text, name) in synced {
+            assert_eq!(std::fs::read_to_string(shared.join(&name)).unwrap(), text, "{name}");
+        }
+        // A copy that fails leaves nothing.
+        let mut gone = MediaItem::new(MediaKind::Screenshot, tmp.path().join("gone.png"));
+        assert!(sync_to_folder(&shared, SyncMode::Copy, &mut gone, &Naming::Local).is_err());
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 8);
+    }
+
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     fn h(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

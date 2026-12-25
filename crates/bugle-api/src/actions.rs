@@ -27,19 +27,6 @@ pub fn into_object(v: Value) -> serde_json::Map<String, Value> {
     }
 }
 
-/// A valid request the current state cannot serve (HTTP 409), where
-/// [`BugleError::Busy`] would wrongly say that something is running.
-#[derive(Debug)]
-struct Conflict(String);
-
-impl std::fmt::Display for Conflict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Conflict {}
-
 pub struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
@@ -114,7 +101,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "describe",
-            description: "Describe a screenshot (or sampled frames of a recording) with a vision model.",
+            description: "Describe a screenshot (or sampled frames of a recording) with a vision model. truncated: true in the result means the answer hit the provider's max_tokens and its end is missing.",
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -134,8 +121,9 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "source":{"type":"string","default":"latest"},
                     "annotation":{"type":"object","description":"Annotation document (see annotate_schema)"},
                     "output":{"type":"string"},
-                    "copy":{"type":"boolean"},
-                    "inline_image":{"type":"boolean","default":true}
+                    "copy":{"type":"boolean","description":"also put on the clipboard"},
+                    "inline_image":{"type":"boolean","default":true},
+                    "max_edge":{"type":"integer","description":"downscale the inline image to this long edge (default 1600)"}
                 },
                 "required":["annotation"]
             }),
@@ -156,8 +144,13 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "step_lines":{"type":"integer","default":-8},
                     "settle_ms":{"type":"integer","default":350},
                     "horizontal":{"type":"boolean"},
+                    "format":{"type":"string","enum":["png","jpeg","webp","tiff"]},
+                    "quality":{"type":"integer","description":"JPEG only, 1-100"},
+                    "copy":{"type":"boolean","description":"also put on the clipboard"},
                     "output":{"type":"string"},
-                    "inline_image":{"type":"boolean","default":false}
+                    "label":{"type":"string"},
+                    "inline_image":{"type":"boolean","default":false},
+                    "max_edge":{"type":"integer","description":"downscale the inline image to this long edge (default 1600)"}
                 },
                 "required":["rect"]
             }),
@@ -172,7 +165,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "format":{"type":"string","enum":["mp4","mov","gif"],"default":"mp4"},
                     "fps":{"type":"integer","description":"frame rate: gif 1-30; mp4/mov 1-60, with the ScreenCaptureKit recorder only (the screencapture recorder ignores it); default from config"},
                     "microphone":{"type":"boolean"},
-                    "system_audio":{"type":"boolean","description":"capture system audio (ScreenCaptureKit backend)"},
+                    "system_audio":{"type":"boolean","description":"capture system audio (macOS 14+, not with [recordings] backend = \"system\"); when it cannot, the recording runs without it and the result has a warning"},
                     "mix_audio":{"type":"boolean","description":"fold microphone and system audio into one track"},
                     "microphone_gain":{"type":"number","minimum":0,"maximum":8,"description":"microphone level: in the mixed track a linear factor on its default share of the mix (1/2 with two sources), on a separate track a factor on the track as recorded; 1.0 = unchanged; default from config"},
                     "system_audio_gain":{"type":"number","minimum":0,"maximum":8,"description":"system-audio level: in the mixed track a linear factor on its default share of the mix (1/2 with two sources), on a separate track a factor on the track as recorded; 1.0 = unchanged; default from config"},
@@ -253,7 +246,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "complete",
-            description: "Plain text completion with the configured text provider (e.g. summarise OCR output).",
+            description: "Plain text completion with the configured text provider (e.g. summarise OCR output). truncated: true in the result means the answer hit the provider's max_tokens and its end is missing.",
             input_schema: json!({"type":"object","properties":{"prompt":{"type":"string"},"provider":{"type":"string"},"system":{"type":"string"}},"required":["prompt"]}),
         },
         ToolSpec {
@@ -361,7 +354,9 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             let source = source_of(&args);
             let opts: OcrOptions = serde_json::from_value(args.clone())?;
             let (media, r) = e.run_ocr(&source, &opts).await?;
-            Ok(ActionOutput::json(json!({"media_id": media.id, "text": r.text, "lines": r.lines, "engine": r.engine})))
+            let mut out = json!(r);
+            out["media_id"] = media.id.into();
+            Ok(ActionOutput::json(out))
         }
         "describe" => {
             // Optional in the schema, a required field of the request type.
@@ -400,15 +395,15 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
         "record_start" => {
             let req: RecordRequest = serde_json::from_value(args)?;
             bugle_engine::capture::validate_target(&req.target)?;
-            Ok(ActionOutput::json(json!(tokio::task::spawn_blocking(move || e.record_start(&req)).await??)))
+            let (status, warning) = tokio::task::spawn_blocking(move || Ok::<_, anyhow::Error>((e.record_start(&req)?, e.recording_warning()))).await??;
+            let mut out = json!(status);
+            if let Some(w) = warning {
+                out["warning"] = w.into();
+            }
+            Ok(ActionOutput::json(out))
         }
         "record_stop" => {
-            let media = tokio::task::spawn_blocking(move || e.record_stop()).await?.map_err(|err| match err.to_string() {
-                // The engine's plain error for an idle recorder; a failed
-                // recording's own error keeps its status.
-                idle if idle == "no recording in progress" => Conflict(idle).into(),
-                _ => err,
-            })?;
+            let media = tokio::task::spawn_blocking(move || e.record_stop()).await??;
             Ok(ActionOutput::json(json!({"media": media})))
         }
         "record_status" => Ok(ActionOutput::json(json!(e.record_status()))),
@@ -440,8 +435,7 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             let prompt = required_str(&args, "prompt")?;
             let provider = args.get("provider").and_then(|v| v.as_str());
             let system = args.get("system").and_then(|v| v.as_str());
-            let text = e.complete_text(&prompt, provider, system).await?;
-            Ok(ActionOutput::json(json!({"text": text})))
+            Ok(ActionOutput::json(json!(e.complete_text(&prompt, provider, system).await?)))
         }
         "history" => {
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
@@ -515,21 +509,14 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
 pub fn status_for(err: &anyhow::Error) -> u16 {
     use BugleError as E;
     match err.chain().find_map(|e| e.downcast_ref::<E>()) {
-        Some(E::PermissionDenied) => 403,
+        Some(E::PermissionDenied) | Some(E::AccessibilityDenied) => 403,
         Some(E::NoSuchDisplay(_)) | Some(E::NoSuchWindow(_)) | Some(E::MediaNotFound(_)) => 404,
         Some(E::Invalid(_)) | Some(E::ProviderNotConfigured(_)) => 400,
-        Some(E::Cancelled) | Some(E::Busy(_)) => 409,
+        Some(E::Cancelled) | Some(E::Busy(_)) | Some(E::Conflict(_)) => 409,
         Some(E::Unsupported(_)) => 501,
         Some(E::NoUiHost(_)) => 503,
-        None => {
-            if err.chain().any(|e| e.downcast_ref::<Conflict>().is_some()) {
-                409
-            } else if err.chain().any(|e| e.downcast_ref::<serde_json::Error>().is_some()) {
-                400
-            } else {
-                500
-            }
-        }
+        None if err.chain().any(|e| e.downcast_ref::<serde_json::Error>().is_some()) => 400,
+        None => 500,
     }
 }
 
@@ -628,6 +615,7 @@ pub(crate) mod tests {
         for (name, args, status, says) in [
             ("nope", json!({}), 400, "unknown action 'nope'"),
             ("annotate", json!({}), 400, "annotation is required"),
+            ("annotate", json!({"source": gif, "annotation": {"crop": {"x": 50, "y": 0, "w": 5, "h": 5}}}), 400, "outside the image"),
             ("complete", json!({}), 400, "prompt is required"),
             ("complete", json!({"prompt": 5}), 400, "prompt must be a string"),
             ("complete", json!({"prompt": "hi", "provider": "whisper"}), 400, "does not support"),
@@ -664,6 +652,38 @@ pub(crate) mod tests {
         assert_eq!(out.json["description"], "seen");
     }
 
+    /// An answer that hit the provider's max_tokens looked complete.
+    #[tokio::test]
+    async fn a_cut_off_answer_says_so() {
+        use axum::routing::post;
+        let answer = |why: &'static str| post(move || async move { axum::Json(json!({"choices":[{"finish_reason":why,"message":{"content":"half an"}}]})) });
+        let app = axum::Router::new().route("/cut/chat/completions", answer("length")).route("/whole/chat/completions", answer("stop"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = bugle_core::Config::default();
+        cfg.general.save_dir = tmp.path().join("save").display().to_string();
+        cfg.general.history_path = Some(tmp.path().join("history.jsonl").display().to_string());
+        for name in ["cut", "whole"] {
+            let p = bugle_core::config::ProviderConfig { base_url: Some(format!("http://{addr}/{name}")), model: Some("m".into()), ..Default::default() };
+            cfg.ai.providers.insert(name.into(), p);
+        }
+        let engine = Arc::new(Engine::new(cfg, false).unwrap());
+        let png = tmp.path().join("in.png");
+        image::RgbaImage::from_pixel(8, 6, image::Rgba([1, 2, 3, 255])).save(&png).unwrap();
+        for (action, args, text) in
+            [("complete", json!({"prompt": "hi"}), "text"), ("describe", json!({"source": png}), "description"), ("ocr", json!({"source": png}), "text")]
+        {
+            for (name, truncated) in [("cut", json!(true)), ("whole", Value::Null)] {
+                let mut args = args.clone();
+                args[if action == "ocr" { "engine" } else { "provider" }] = name.into();
+                let out = run(&engine, action, args).await.unwrap().json;
+                assert_eq!((&out[text], &out["truncated"]), (&json!("half an"), &truncated), "{action} {name}: {out}");
+            }
+        }
+    }
+
     #[test]
     fn results_are_wrapped_into_objects() {
         assert_eq!(json!(into_object(json!({"a": 1}))), json!({"a": 1}));
@@ -682,6 +702,23 @@ pub(crate) mod tests {
         // A bad preset is a 400, not a 500.
         let err = serde_json::from_value::<bugle_engine::EditRequest>(json!({"preset":"4k"})).map_err(anyhow::Error::from).unwrap_err();
         assert_eq!(status_for(&err), 400);
+    }
+
+    /// Agents send only what a schema lists.
+    #[test]
+    fn image_schemas_list_every_honoured_argument() {
+        for (name, keys) in [
+            ("annotate", &["source", "annotation", "output", "copy", "inline_image", "max_edge"][..]),
+            (
+                "scroll_capture",
+                &["rect", "max_frames", "step_lines", "settle_ms", "horizontal", "format", "quality", "copy", "output", "label", "inline_image", "max_edge"],
+            ),
+        ] {
+            let spec = catalog().into_iter().find(|t| t.name == name).unwrap();
+            for k in keys {
+                assert!(spec.input_schema["properties"][k].is_object(), "{name} {k}");
+            }
+        }
     }
 
     #[test]
@@ -715,7 +752,9 @@ pub(crate) mod tests {
         assert_eq!(status_for(&BugleError::Cancelled.into()), 409);
         assert_eq!(status_for(&BugleError::NoUiHost("x".into()).into()), 503);
         assert_eq!(status_for(&BugleError::Busy("x".into()).into()), 409);
+        assert_eq!(status_for(&BugleError::Conflict("x".into()).into()), 409);
         assert_eq!(status_for(&BugleError::PermissionDenied.into()), 403);
+        assert_eq!(status_for(&BugleError::AccessibilityDenied.into()), 403);
         assert_eq!(status_for(&BugleError::MediaNotFound("x".into()).into()), 404);
         assert_eq!(status_for(&anyhow!("boom")), 500);
         // Invalid wrapped in context still maps to 400.

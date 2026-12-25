@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::media_item::MediaKind;
 use crate::spec::ImageFormat;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub general: GeneralConfig,
@@ -139,14 +139,24 @@ pub struct ApiConfig {
 }
 
 /// AI provider registry. Providers are named so requests can pick one;
-/// `default_*` choose the provider for each role.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// `default_*` choose the provider for each role. The default is a starter
+/// registry pointing at the usual servers, and a config file adds to it: a
+/// provider it has replaces the built-in one of that name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
     pub default_vision: Option<String>,
     pub default_transcriber: Option<String>,
     pub default_text: Option<String>,
+    #[serde(deserialize_with = "add_to_built_in_providers")]
     pub providers: BTreeMap<String, ProviderConfig>,
+}
+
+fn add_to_built_in_providers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, ProviderConfig>, D::Error> {
+    let own = BTreeMap::<String, ProviderConfig>::deserialize(d)?;
+    let mut providers = AiConfig::default().providers;
+    providers.extend(own);
+    Ok(providers)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,7 +179,8 @@ pub struct ProviderConfig {
     /// `{language}` are substituted. The program must write its result to
     /// `{output}` (SRT for transcription, plain text otherwise) or stdout.
     pub command: Vec<String>,
-    /// Default system prompt for vision/text use.
+    /// Default system prompt for images. Not sent with a text-only request,
+    /// which it would steer wrong.
     pub system_prompt: Option<String>,
     pub max_tokens: u32,
 }
@@ -187,23 +198,6 @@ impl Default for ProviderConfig {
             command: vec![],
             system_prompt: None,
             max_tokens: 1024,
-        }
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            screenshots: ScreenshotConfig::default(),
-            recordings: RecordingConfig::default(),
-            ocr: OcrConfig::default(),
-            markup: MarkupConfig::default(),
-            api: ApiConfig::default(),
-            ai: AiConfig::default_registry(),
-            hotkeys: HotkeyConfig::default(),
-            sync: SyncConfig::default(),
-            quick_access: QuickAccessConfig::default(),
         }
     }
 }
@@ -279,7 +273,7 @@ impl Default for ApiConfig {
 
 /// Global hotkeys for the menu-bar app (`bugle-app`). Each value is a
 /// `modifier+modifier+key` string: modifiers `cmd`, `shift`, `alt`/`option`,
-/// `ctrl`; keys are letters, digits, `F1`..`F24`, `space`, `enter`, … (the
+/// `ctrl`; keys are letters, digits, `F1`..`F20`, `space`, `enter`, … (the
 /// W3C `KeyboardEvent.code` names also work). An empty string or a missing
 /// key leaves that action without a hotkey (a missing named key keeps its
 /// default). Loading never fails on this section: a non-string value, even
@@ -650,10 +644,10 @@ fn with_prefix(dest: SyncDestination, prefix: Option<&str>) -> SyncDestination {
     }
 }
 
-impl AiConfig {
-    /// A starter registry pointing at the usual local servers so `bugle
-    /// config init` yields something that works once a model is running.
-    pub fn default_registry() -> Self {
+impl Default for AiConfig {
+    /// The local servers work once a model is running, the others once they
+    /// have a key.
+    fn default() -> Self {
         let mut providers = BTreeMap::new();
         providers.insert(
             "llama".into(),
@@ -662,7 +656,7 @@ impl AiConfig {
                 base_url: Some("http://127.0.0.1:8080/v1".into()),
                 model: Some("default".into()),
                 system_prompt: Some(
-                    "You describe screenshots precisely for a sighted or non-sighted reader. Name the application, the key UI elements, and any visible text. Be concise.".into(),
+                    "You describe screenshots precisely. Name the application, the key UI elements, and any visible text. Be concise.".into(),
                 ),
                 ..Default::default()
             },
@@ -1033,6 +1027,25 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, text).unwrap();
         Config::load_with_warnings(&path)
+    }
+
+    #[test]
+    fn a_file_adds_to_the_built_in_providers() {
+        let built_in = AiConfig::default();
+        let (cfg, warnings) = load(
+            "[ai]\ndefault_text = \"mine\"\n[ai.providers.mine]\nkind = \"command\"\ncommand = [\"/bin/cat\"]\n\
+             [ai.providers.ollama]\nkind = \"ollama\"\nbase_url = \"http://box:11434\"\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.ai.default_text.as_deref(), Some("mine"));
+        assert_eq!((cfg.ai.default_vision, cfg.ai.default_transcriber), (built_in.default_vision, built_in.default_transcriber));
+        let names: Vec<_> = cfg.ai.providers.keys().map(String::as_str).collect();
+        assert_eq!(names, ["anthropic", "llama", "mine", "ollama", "openai", "whisper"]);
+        // Replaced as a whole: nothing of the built-in one is left.
+        let ollama = &cfg.ai.providers["ollama"];
+        assert_eq!((ollama.base_url.as_deref(), ollama.model.as_deref()), (Some("http://box:11434"), None));
+        assert_eq!(cfg.ai.providers["openai"].max_tokens, built_in.providers["openai"].max_tokens);
     }
 
     #[test]

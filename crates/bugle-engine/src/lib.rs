@@ -15,7 +15,7 @@ pub mod stitch;
 pub mod sync;
 
 use anyhow::{anyhow, bail, Context, Result};
-use bugle_ai::{ImageInput, Registry, Role, TextModel, Transcriber, VisionModel};
+use bugle_ai::{ImageInput, Registry, Reply, Role, TextModel, Transcriber, VisionModel};
 use bugle_markup::{Annotation, Renderer, Style};
 use bugle_core::naming;
 use bugle_core::{
@@ -58,6 +58,37 @@ pub trait UiHost: Send + Sync {
     fn recording_changed(&self) {}
 }
 
+/// Where [`Engine::output_name`] puts a new file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutputName {
+    /// The file the request named; one already there is replaced.
+    Given(PathBuf),
+    /// A file named by the template, numbered when the name is taken.
+    New { dir: PathBuf, stem: String },
+}
+
+impl OutputName {
+    pub(crate) fn dir(&self) -> &Path {
+        match self {
+            OutputName::Given(p) => p.parent().unwrap_or(Path::new("/")),
+            OutputName::New { dir, .. } => dir,
+        }
+    }
+
+    /// The path to write. A new name is taken with an empty file until the
+    /// real one replaces it, and freed when the guard is dropped before that.
+    pub(crate) fn reserve(self, ext: &str) -> Result<(PathBuf, Option<naming::Reserved>)> {
+        match self {
+            OutputName::Given(p) => Ok((p, None)),
+            OutputName::New { dir, stem } => {
+                let r = naming::reserve_path(&dir, &stem, ext)
+                    .with_context(|| format!("could not save to {}", dir.join(format!("{stem}.{ext}")).display()))?;
+                Ok((r.path().to_path_buf(), Some(r)))
+            }
+        }
+    }
+}
+
 /// Why a `pick_window` target fails outside the menu-bar app.
 pub const NO_UI_HOST_PICK: &str = "target kind=pick_window needs the Bugle menu-bar app or a terminal: start the Agent API \
      from its menu (or `bugle-app --serve`) instead of `bugle serve` / `bugle mcp`, run `bugle capture pick-window`, or pass \
@@ -65,6 +96,9 @@ pub const NO_UI_HOST_PICK: &str = "target kind=pick_window needs the Bugle menu-
 
 pub struct Engine {
     pub config: Config,
+    /// The file `config` came from when it is not the default one, absolute:
+    /// helper processes must read the same, and errors name it.
+    pub config_path: Option<PathBuf>,
     pub history: History,
     pub ai: Registry,
     pub recorder_state: RecorderState,
@@ -92,7 +126,7 @@ impl Engine {
         for w in config.sync.warnings() {
             tracing::warn!("{w}");
         }
-        Ok(Self { config, history, ai, recorder_state: RecorderState::default(), main_thread_ui, ui_host: None, renderer: Mutex::new(None), edit_slots: Default::default() })
+        Ok(Self { config, config_path: None, history, ai, recorder_state: RecorderState::default(), main_thread_ui, ui_host: None, renderer: Mutex::new(None), edit_slots: Default::default() })
     }
 
     pub fn from_default_config(main_thread_ui: bool) -> Result<Self> {
@@ -157,7 +191,7 @@ impl Engine {
     /// Where a new file should go, honouring an explicit output path; its
     /// folder is created. Always absolute: the path is recorded in history,
     /// where a relative one would name another file from another directory.
-    pub fn output_path(&self, output: Option<&str>, ext: &str, vars: &HashMap<&str, String>) -> Result<PathBuf> {
+    pub(crate) fn output_name(&self, output: Option<&str>, vars: &HashMap<&str, String>) -> Result<OutputName> {
         let create = |dir: &Path| std::fs::create_dir_all(dir).with_context(|| format!("could not create the folder {}", dir.display()));
         let dir = match output {
             Some(o) => {
@@ -166,7 +200,7 @@ impl Engine {
                     if let Some(parent) = p.parent() {
                         create(parent)?;
                     }
-                    return Ok(p);
+                    return Ok(OutputName::Given(p));
                 }
                 p
             }
@@ -175,7 +209,7 @@ impl Engine {
         let (sub, stem) = naming::render_relative(&self.config.general.filename_template, vars)?;
         let dir = dir.join(sub);
         create(&dir)?;
-        Ok(naming::unique_path(&dir, &stem, ext))
+        Ok(OutputName::New { dir, stem })
     }
 
     /// Encode and save an image, sync it (see `[sync]`), record it in history.
@@ -201,14 +235,17 @@ impl Engine {
     ) -> Result<MediaItem> {
         let asked = choose_image_format(format.into(), self.config.screenshots.format, output);
         let format = format_that_fits(asked, img.width(), img.height());
-        let mut path = self.output_path(output, format.extension(), vars)?;
-        if format != asked && format_from_extension(&path) == Some(asked) {
+        let name = match self.output_name(output, vars)? {
             // The request named `x.webp`: an `x.png` already there may be the
             // very image this one was made from, so it is not replaced.
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            path = naming::unique_path(path.parent().unwrap_or(Path::new("/")), &stem, format.extension());
-        }
-        let path = match_extension(path, format);
+            OutputName::Given(p) if format != asked && format_from_extension(&p) == Some(asked) => OutputName::New {
+                dir: p.parent().unwrap_or(Path::new("/")).to_path_buf(),
+                stem: p.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            },
+            OutputName::Given(p) => OutputName::Given(match_extension(p, format)),
+            new => new,
+        };
+        let (path, _reserved) = name.reserve(format.extension())?;
         encode_to_path(img, format, quality, &path).with_context(|| format!("could not save to {}", path.display()))?;
         let mut m = MediaItem::new(kind, &path).with_size(img.width(), img.height());
         m.label = label;
@@ -300,7 +337,7 @@ impl Engine {
             l.bbox.y += offset.1;
         }
         let text = join_lines(&lines);
-        Ok(OcrResult { text, lines, engine: "vision".into() })
+        Ok(OcrResult { text, lines, engine: "vision".into(), truncated: false })
     }
 
     /// Blocking OCR of `source` with the selected engine, for callers outside
@@ -329,14 +366,14 @@ impl Engine {
         let (img, _) = crop_region(img, opts.region)?;
         let p = self.ai.resolve(Some(provider), Role::Vision)?;
         let png = encode_png_bounded(&img, 2000)?;
-        let text = p
+        let r = p
             .describe(
                 &[ImageInput::png(png)],
                 "Transcribe every piece of visible text in this image exactly, preserving line breaks and reading order. Output only the text.",
                 Some("You are an OCR engine."),
             )
             .await?;
-        Ok(OcrResult { text, lines: vec![], engine: provider.to_string() })
+        Ok(OcrResult { text: r.text, lines: vec![], engine: provider.to_string(), truncated: r.truncated })
     }
 
     // -----------------------------------------------------------------------
@@ -423,11 +460,11 @@ impl Engine {
             }
             _ => vec![ImageInput::png(encode_png_bounded(&img, 1600)?)],
         };
-        let description = provider.describe(&images, &prompt, None).await?;
-        Ok(DescribeResult { description, provider: provider.name().to_string(), model: provider.model(), ocr })
+        let r = provider.describe(&images, &prompt, None).await?;
+        Ok(DescribeResult { description: r.text, truncated: r.truncated, provider: provider.name().to_string(), model: provider.model(), ocr })
     }
 
-    pub async fn complete_text(&self, prompt: &str, provider: Option<&str>, system: Option<&str>) -> Result<String> {
+    pub async fn complete_text(&self, prompt: &str, provider: Option<&str>, system: Option<&str>) -> Result<Reply> {
         let p = self.ai.resolve(provider, Role::Text)?;
         p.complete(prompt, system).await
     }
@@ -507,9 +544,8 @@ impl Engine {
             host.pin(buf.into_inner(), frame, opacity)?;
             return Ok(media);
         }
-        let exe = std::env::current_exe()?;
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("pin").arg(&media.path).arg("--opacity").arg(opacity.to_string());
+        let mut cmd = self.helper_command("pin")?;
+        cmd.arg(&media.path).arg("--opacity").arg(opacity.to_string());
         if let Some(f) = frame {
             cmd.arg("--at").arg(f.to_string());
         }
@@ -528,6 +564,17 @@ impl Engine {
                 .context("spawning pin reaper thread")?;
         }
         Ok(media)
+    }
+
+    /// This program again, to run `subcommand` in a process of its own with
+    /// the same config.
+    fn helper_command(&self, subcommand: &str) -> Result<std::process::Command> {
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        if let Some(p) = &self.config_path {
+            cmd.arg("--config").arg(p);
+        }
+        cmd.arg(subcommand);
+        Ok(cmd)
     }
 
     /// Let the user click a window with the UI host's picker (the menu-bar
@@ -586,10 +633,10 @@ impl Engine {
         if let Some(host) = &self.ui_host {
             return host.select_area();
         }
-        let exe = std::env::current_exe()?;
-        let out = std::process::Command::new(exe).arg("select").arg("--json").output().context("spawning select helper")?;
+        let out = self.helper_command("select")?.arg("--json").output().context("spawning select helper")?;
+        // With --json a cancelled selection is a `null`, not a failure.
         if !out.status.success() {
-            return Ok(None);
+            bail!("the selection helper failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
         }
         let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
         if v.is_null() {
@@ -802,20 +849,29 @@ pub fn encode_to_path(img: &RgbaImage, format: ImageFormat, quality: u8, path: &
 }
 
 fn encode_into(img: &RgbaImage, format: ImageFormat, quality: u8, file: &mut std::fs::File) -> Result<()> {
-    let dynimg = DynamicImage::ImageRgba8(img.clone());
     let mut w = std::io::BufWriter::new(file);
     match format {
-        ImageFormat::Png => dynimg.write_to(&mut w, image::ImageFormat::Png)?,
+        ImageFormat::Png => img.write_to(&mut w, image::ImageFormat::Png)?,
         ImageFormat::Jpeg => {
             let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality.clamp(1, 100));
-            dynimg.to_rgb8().write_with_encoder(enc)?;
+            on_white(img).write_with_encoder(enc)?;
         }
-        ImageFormat::Webp => dynimg.write_to(&mut w, image::ImageFormat::WebP)?,
-        ImageFormat::Tiff => dynimg.write_to(&mut w, image::ImageFormat::Tiff)?,
+        ImageFormat::Webp => img.write_to(&mut w, image::ImageFormat::WebP)?,
+        ImageFormat::Tiff => img.write_to(&mut w, image::ImageFormat::Tiff)?,
     }
     // A buffer that is only dropped hides an error in the last write.
     std::io::Write::flush(&mut w)?;
     Ok(())
+}
+
+/// `img` over white, for a format without transparency: dropping the alpha
+/// alone shows the color behind it, black around a shadow or rounded corners.
+fn on_white(img: &RgbaImage) -> image::RgbImage {
+    image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b, a] = img.get_pixel(x, y).0;
+        let over = |c: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255) as u8;
+        image::Rgb([over(r), over(g), over(b)])
+    })
 }
 
 /// PNG-encode, downscaling so the long edge is at most `max_edge` pixels
@@ -981,28 +1037,72 @@ mod tests {
     }
 
     #[test]
+    fn transparency_is_white_in_a_jpeg() {
+        let px = |a| RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, a]));
+        assert_eq!(on_white(&px(0)).get_pixel(0, 0).0, [255; 3]);
+        assert_eq!(on_white(&px(255)).get_pixel(0, 0).0, [0; 3]);
+        assert_eq!(on_white(&px(102)).get_pixel(0, 0).0, [153; 3]);
+        assert_eq!(on_white(&RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]))).get_pixel(0, 0).0, [10, 20, 30]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (jpg, png) = (dir.path().join("a.jpg"), dir.path().join("a.png"));
+        encode_to_path(&RgbaImage::new(16, 16), ImageFormat::Jpeg, 90, &jpg).unwrap();
+        assert!(image::open(&jpg).unwrap().to_rgb8().pixels().all(|p| p.0.iter().all(|c| *c > 250)));
+        encode_to_path(&RgbaImage::new(16, 16), ImageFormat::Png, 90, &png).unwrap();
+        assert_eq!(image::open(&png).unwrap().to_rgba8().get_pixel(0, 0).0[3], 0);
+    }
+
+    #[test]
     fn output_paths_are_absolute_and_their_folders_exist() {
         let (dir, mut engine) = temp_engine();
         let vars = HashMap::new();
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(engine.output_path(Some("rel.png"), "png", &vars).unwrap(), cwd.join("rel.png"));
-        assert_eq!(engine.output_path(Some("./rel.png"), "png", &vars).unwrap(), cwd.join("rel.png"));
-        assert!(engine.output_path(Some(""), "png", &vars).is_err());
+        assert_eq!(engine.output_name(Some("rel.png"), &vars).unwrap(), OutputName::Given(cwd.join("rel.png")));
+        assert_eq!(engine.output_name(Some("./rel.png"), &vars).unwrap(), OutputName::Given(cwd.join("rel.png")));
+        assert!(engine.output_name(Some(""), &vars).is_err());
 
         engine.config.general.filename_template = "{year}/{nope}/shot".into();
         let year = chrono::Local::now().format("%Y").to_string();
         let out = dir.path().join("out");
-        assert_eq!(engine.output_path(None, "png", &vars).unwrap(), out.join(&year).join("shot.png"));
+        let shot = |dir: &Path| OutputName::New { dir: dir.join(&year), stem: "shot".into() };
+        assert_eq!(engine.output_name(None, &vars).unwrap(), shot(&out));
         assert!(out.join(&year).is_dir());
         let other = dir.path().join("other");
         std::fs::create_dir(&other).unwrap();
-        assert_eq!(engine.output_path(other.to_str(), "png", &vars).unwrap(), other.join(&year).join("shot.png"));
+        assert_eq!(engine.output_name(other.to_str(), &vars).unwrap(), shot(&other));
         let m = save_plain(&engine, &RgbaImage::new(2, 2), None).unwrap();
         assert_eq!(m.path, out.join(&year).join("shot.png"));
 
         engine.config.general.filename_template = "../shot".into();
         let e = save_plain(&engine, &RgbaImage::new(2, 2), None).unwrap_err();
         assert!(matches!(e.downcast_ref::<BugleError>(), Some(BugleError::Invalid(_))), "{e:#}");
+    }
+
+    /// The template's time has whole seconds, so captures in the same second
+    /// want the same name: each must still get a file of its own.
+    #[test]
+    fn captures_at_the_same_time_do_not_share_a_file() {
+        let (dir, mut engine) = temp_engine();
+        engine.config.general.filename_template = "shot".into();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for output in [None, folder.to_str()] {
+            let saved: Vec<MediaItem> = std::thread::scope(|s| {
+                let saves: Vec<_> = (1..=12u32).map(|w| (w, &engine)).map(|(w, e)| s.spawn(move || save_plain(e, &RgbaImage::new(w, 1), output).unwrap())).collect();
+                saves.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for m in &saved {
+                assert_eq!(image::image_dimensions(&m.path).unwrap().0, m.width.unwrap(), "{} holds another capture", m.path.display());
+            }
+            let in_dir = saved[0].path.parent().unwrap();
+            assert_eq!(names(in_dir).iter().filter(|n| n.ends_with(".png")).count(), 12);
+        }
+
+        // A save that fails gives its name back.
+        let before = names(&folder);
+        let e = engine.save_image(&RgbaImage::new(0, 0), MediaKind::Screenshot, ImageFormat::Png, 90, folder.to_str(), &HashMap::new(), None, None, None);
+        assert!(e.is_err());
+        assert_eq!(names(&folder), before);
     }
 
     #[test]
@@ -1090,6 +1190,19 @@ mod tests {
         config.general.history_path = Some(dir.path().join("history.jsonl").display().to_string());
         let engine = Engine::new(config, false).unwrap();
         (dir, engine)
+    }
+
+    #[test]
+    fn helper_processes_get_the_same_config() {
+        let (_dir, mut engine) = temp_engine();
+        let args = |e: &Engine| e.helper_command("select").unwrap().get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(args(&engine), ["select"]);
+        engine.config_path = Some("/my configs/bugle.toml".into());
+        assert_eq!(args(&engine), ["--config", "/my configs/bugle.toml", "select"]);
+        // Errors that send the user to the config name that one.
+        let m = save_plain(&engine, &RgbaImage::new(1, 1), None).unwrap();
+        let e = engine.sync_media(&m.id).unwrap_err().to_string();
+        assert!(e.contains("/my configs/bugle.toml"), "{e}");
     }
 
     /// A host that answers the picker with a fixed result.

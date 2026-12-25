@@ -91,7 +91,7 @@ Press C again to see the whole picture and change the crop. Press Delete while t
 
 The **Canvas** menu puts space around the picture. Choose a **Padding** of **Small**, **Medium** or **Large**, and a **Background**: **Transparent**, **White**, **Sunset**, **Ocean**, **Forest**, **Candy**, **Peach**, **Mint**, **Midnight** or **Graphite**. The picture also gets round corners and a shadow. If you choose only a background, Bugle adds **Medium** padding. The menu then shows the name of the background instead of **Canvas**.
 
-To remove it all, open the same menu and choose **None** under **Padding**. If you save as JPEG, a transparent background turns black, because JPEG cannot store it. Choose a color, or use PNG.
+To remove it all, open the same menu and choose **None** under **Padding**. If you save as JPEG, a transparent background becomes white, because JPEG cannot store transparency. Use PNG to keep it.
 
 ## Zoom
 
