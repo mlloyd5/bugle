@@ -2,7 +2,7 @@
 
 use crate::stitch::{choose_shift, estimate_shift_profile, frame_difference, StripCanvas};
 use crate::{CaptureOutcome, Engine};
-use anyhow::{bail, Result};
+use anyhow::Result;
 use bugle_core::{BugleError, MediaKind, Point, ScrollCaptureRequest};
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -96,11 +96,9 @@ impl Engine {
     /// whether it succeeded or not.
     pub fn scroll_capture(&self, req: &ScrollCaptureRequest) -> Result<(CaptureOutcome, ScrollStats)> {
         let plan = plan_scroll(req)?;
-        if !bugle_platform::screen_access_preflight() {
-            return Err(BugleError::PermissionDenied.into());
-        }
+        crate::capture::require_screen_access()?;
         if !bugle_platform::accessibility_trusted(true) {
-            bail!("scrolling capture posts scroll events and needs Accessibility access (System Settings → Privacy & Security → Accessibility)");
+            return Err(BugleError::AccessibilityDenied.into());
         }
         let rect = req.rect;
         crate::capture::check_on_display(&rect, &bugle_platform::displays()?)?;

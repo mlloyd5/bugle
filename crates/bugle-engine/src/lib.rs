@@ -96,6 +96,9 @@ pub const NO_UI_HOST_PICK: &str = "target kind=pick_window needs the Bugle menu-
 
 pub struct Engine {
     pub config: Config,
+    /// The file `config` came from when it is not the default one, absolute:
+    /// helper processes must read the same, and errors name it.
+    pub config_path: Option<PathBuf>,
     pub history: History,
     pub ai: Registry,
     pub recorder_state: RecorderState,
@@ -123,7 +126,7 @@ impl Engine {
         for w in config.sync.warnings() {
             tracing::warn!("{w}");
         }
-        Ok(Self { config, history, ai, recorder_state: RecorderState::default(), main_thread_ui, ui_host: None, renderer: Mutex::new(None), edit_slots: Default::default() })
+        Ok(Self { config, config_path: None, history, ai, recorder_state: RecorderState::default(), main_thread_ui, ui_host: None, renderer: Mutex::new(None), edit_slots: Default::default() })
     }
 
     pub fn from_default_config(main_thread_ui: bool) -> Result<Self> {
@@ -541,9 +544,8 @@ impl Engine {
             host.pin(buf.into_inner(), frame, opacity)?;
             return Ok(media);
         }
-        let exe = std::env::current_exe()?;
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("pin").arg(&media.path).arg("--opacity").arg(opacity.to_string());
+        let mut cmd = self.helper_command("pin")?;
+        cmd.arg(&media.path).arg("--opacity").arg(opacity.to_string());
         if let Some(f) = frame {
             cmd.arg("--at").arg(f.to_string());
         }
@@ -562,6 +564,17 @@ impl Engine {
                 .context("spawning pin reaper thread")?;
         }
         Ok(media)
+    }
+
+    /// This program again, to run `subcommand` in a process of its own with
+    /// the same config.
+    fn helper_command(&self, subcommand: &str) -> Result<std::process::Command> {
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        if let Some(p) = &self.config_path {
+            cmd.arg("--config").arg(p);
+        }
+        cmd.arg(subcommand);
+        Ok(cmd)
     }
 
     /// Let the user click a window with the UI host's picker (the menu-bar
@@ -620,10 +633,10 @@ impl Engine {
         if let Some(host) = &self.ui_host {
             return host.select_area();
         }
-        let exe = std::env::current_exe()?;
-        let out = std::process::Command::new(exe).arg("select").arg("--json").output().context("spawning select helper")?;
+        let out = self.helper_command("select")?.arg("--json").output().context("spawning select helper")?;
+        // With --json a cancelled selection is a `null`, not a failure.
         if !out.status.success() {
-            return Ok(None);
+            bail!("the selection helper failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
         }
         let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
         if v.is_null() {
@@ -1177,6 +1190,19 @@ mod tests {
         config.general.history_path = Some(dir.path().join("history.jsonl").display().to_string());
         let engine = Engine::new(config, false).unwrap();
         (dir, engine)
+    }
+
+    #[test]
+    fn helper_processes_get_the_same_config() {
+        let (_dir, mut engine) = temp_engine();
+        let args = |e: &Engine| e.helper_command("select").unwrap().get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(args(&engine), ["select"]);
+        engine.config_path = Some("/my configs/bugle.toml".into());
+        assert_eq!(args(&engine), ["--config", "/my configs/bugle.toml", "select"]);
+        // Errors that send the user to the config name that one.
+        let m = save_plain(&engine, &RgbaImage::new(1, 1), None).unwrap();
+        let e = engine.sync_media(&m.id).unwrap_err().to_string();
+        assert!(e.contains("/my configs/bugle.toml"), "{e}");
     }
 
     /// A host that answers the picker with a fixed result.

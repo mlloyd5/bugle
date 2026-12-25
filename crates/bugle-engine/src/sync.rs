@@ -166,7 +166,7 @@ impl Engine {
             anyhow!(
                 "no sync destination configured for {}: set [sync] folder or [sync.s3] in {}",
                 kind_name(item.kind),
-                Config::default_path().display()
+                self.config_path.clone().unwrap_or_else(Config::default_path).display()
             )
         })?;
         self.record_sync(&item, recorded.as_deref());

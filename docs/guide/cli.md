@@ -31,7 +31,7 @@ bugle permissions --request
 
 The first command prints what is allowed, as JSON. The second asks macOS for Screen Recording and Accessibility. You find the switches in **System Settings → Privacy & Security**. Quit and reopen the terminal app after you change them.
 
-Without Screen Recording, `bugle capture` makes macOS ask and then fails. `bugle record start` and `bugle scroll` fail without asking, so run `bugle permissions --request` before them.
+Without Screen Recording, `bugle capture`, `bugle record start` and `bugle scroll` make macOS ask and then fail. Run them again once you have allowed it.
 
 ## Capture
 
@@ -137,7 +137,7 @@ The recording runs until you press Ctrl-C or the time is up. Bugle then finishes
 | `-l`, `--label TEXT` | stores a note in the history |
 | `--subtitles` | writes subtitles when the recording is done |
 
-> `--system-audio`, `--cursor-events` and `--hide-cursor` use ScreenCaptureKit, which Bugle can record with on macOS 14 or later. On macOS 13 the video has no system audio and still shows the pointer; `--cursor-events` works there too. `--fps` only affects video made this way. Together with any of these three, `--clicks` needs macOS 15.
+> `--system-audio`, `--cursor-events` and `--hide-cursor` use ScreenCaptureKit, which Bugle can record with on macOS 14 or later. On macOS 13 the video has no system audio, which `bugle` tells you when it starts, and still shows the pointer; `--cursor-events` works there too. `--fps` only affects video made this way. Together with any of these three, `--clicks` needs macOS 15.
 
 The levels and `--duck` need both the microphone and system audio.
 

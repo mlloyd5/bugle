@@ -27,19 +27,6 @@ pub fn into_object(v: Value) -> serde_json::Map<String, Value> {
     }
 }
 
-/// A valid request the current state cannot serve (HTTP 409), where
-/// [`BugleError::Busy`] would wrongly say that something is running.
-#[derive(Debug)]
-struct Conflict(String);
-
-impl std::fmt::Display for Conflict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Conflict {}
-
 pub struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
@@ -134,8 +121,9 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "source":{"type":"string","default":"latest"},
                     "annotation":{"type":"object","description":"Annotation document (see annotate_schema)"},
                     "output":{"type":"string"},
-                    "copy":{"type":"boolean"},
-                    "inline_image":{"type":"boolean","default":true}
+                    "copy":{"type":"boolean","description":"also put on the clipboard"},
+                    "inline_image":{"type":"boolean","default":true},
+                    "max_edge":{"type":"integer","description":"downscale the inline image to this long edge (default 1600)"}
                 },
                 "required":["annotation"]
             }),
@@ -156,8 +144,13 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "step_lines":{"type":"integer","default":-8},
                     "settle_ms":{"type":"integer","default":350},
                     "horizontal":{"type":"boolean"},
+                    "format":{"type":"string","enum":["png","jpeg","webp","tiff"]},
+                    "quality":{"type":"integer","description":"JPEG only, 1-100"},
+                    "copy":{"type":"boolean","description":"also put on the clipboard"},
                     "output":{"type":"string"},
-                    "inline_image":{"type":"boolean","default":false}
+                    "label":{"type":"string"},
+                    "inline_image":{"type":"boolean","default":false},
+                    "max_edge":{"type":"integer","description":"downscale the inline image to this long edge (default 1600)"}
                 },
                 "required":["rect"]
             }),
@@ -172,7 +165,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "format":{"type":"string","enum":["mp4","mov","gif"],"default":"mp4"},
                     "fps":{"type":"integer","description":"frame rate: gif 1-30; mp4/mov 1-60, with the ScreenCaptureKit recorder only (the screencapture recorder ignores it); default from config"},
                     "microphone":{"type":"boolean"},
-                    "system_audio":{"type":"boolean","description":"capture system audio (ScreenCaptureKit backend)"},
+                    "system_audio":{"type":"boolean","description":"capture system audio (macOS 14+, not with [recordings] backend = \"system\"); when it cannot, the recording runs without it and the result has a warning"},
                     "mix_audio":{"type":"boolean","description":"fold microphone and system audio into one track"},
                     "microphone_gain":{"type":"number","minimum":0,"maximum":8,"description":"microphone level: in the mixed track a linear factor on its default share of the mix (1/2 with two sources), on a separate track a factor on the track as recorded; 1.0 = unchanged; default from config"},
                     "system_audio_gain":{"type":"number","minimum":0,"maximum":8,"description":"system-audio level: in the mixed track a linear factor on its default share of the mix (1/2 with two sources), on a separate track a factor on the track as recorded; 1.0 = unchanged; default from config"},
@@ -400,15 +393,15 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
         "record_start" => {
             let req: RecordRequest = serde_json::from_value(args)?;
             bugle_engine::capture::validate_target(&req.target)?;
-            Ok(ActionOutput::json(json!(tokio::task::spawn_blocking(move || e.record_start(&req)).await??)))
+            let (status, warning) = tokio::task::spawn_blocking(move || Ok::<_, anyhow::Error>((e.record_start(&req)?, e.recording_warning()))).await??;
+            let mut out = json!(status);
+            if let Some(w) = warning {
+                out["warning"] = w.into();
+            }
+            Ok(ActionOutput::json(out))
         }
         "record_stop" => {
-            let media = tokio::task::spawn_blocking(move || e.record_stop()).await?.map_err(|err| match err.to_string() {
-                // The engine's plain error for an idle recorder; a failed
-                // recording's own error keeps its status.
-                idle if idle == "no recording in progress" => Conflict(idle).into(),
-                _ => err,
-            })?;
+            let media = tokio::task::spawn_blocking(move || e.record_stop()).await??;
             Ok(ActionOutput::json(json!({"media": media})))
         }
         "record_status" => Ok(ActionOutput::json(json!(e.record_status()))),
@@ -515,21 +508,14 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
 pub fn status_for(err: &anyhow::Error) -> u16 {
     use BugleError as E;
     match err.chain().find_map(|e| e.downcast_ref::<E>()) {
-        Some(E::PermissionDenied) => 403,
+        Some(E::PermissionDenied) | Some(E::AccessibilityDenied) => 403,
         Some(E::NoSuchDisplay(_)) | Some(E::NoSuchWindow(_)) | Some(E::MediaNotFound(_)) => 404,
         Some(E::Invalid(_)) | Some(E::ProviderNotConfigured(_)) => 400,
-        Some(E::Cancelled) | Some(E::Busy(_)) => 409,
+        Some(E::Cancelled) | Some(E::Busy(_)) | Some(E::Conflict(_)) => 409,
         Some(E::Unsupported(_)) => 501,
         Some(E::NoUiHost(_)) => 503,
-        None => {
-            if err.chain().any(|e| e.downcast_ref::<Conflict>().is_some()) {
-                409
-            } else if err.chain().any(|e| e.downcast_ref::<serde_json::Error>().is_some()) {
-                400
-            } else {
-                500
-            }
-        }
+        None if err.chain().any(|e| e.downcast_ref::<serde_json::Error>().is_some()) => 400,
+        None => 500,
     }
 }
 
@@ -628,6 +614,7 @@ pub(crate) mod tests {
         for (name, args, status, says) in [
             ("nope", json!({}), 400, "unknown action 'nope'"),
             ("annotate", json!({}), 400, "annotation is required"),
+            ("annotate", json!({"source": gif, "annotation": {"crop": {"x": 50, "y": 0, "w": 5, "h": 5}}}), 400, "outside the image"),
             ("complete", json!({}), 400, "prompt is required"),
             ("complete", json!({"prompt": 5}), 400, "prompt must be a string"),
             ("complete", json!({"prompt": "hi", "provider": "whisper"}), 400, "does not support"),
@@ -684,6 +671,23 @@ pub(crate) mod tests {
         assert_eq!(status_for(&err), 400);
     }
 
+    /// Agents send only what a schema lists.
+    #[test]
+    fn image_schemas_list_every_honoured_argument() {
+        for (name, keys) in [
+            ("annotate", &["source", "annotation", "output", "copy", "inline_image", "max_edge"][..]),
+            (
+                "scroll_capture",
+                &["rect", "max_frames", "step_lines", "settle_ms", "horizontal", "format", "quality", "copy", "output", "label", "inline_image", "max_edge"],
+            ),
+        ] {
+            let spec = catalog().into_iter().find(|t| t.name == name).unwrap();
+            for k in keys {
+                assert!(spec.input_schema["properties"][k].is_object(), "{name} {k}");
+            }
+        }
+    }
+
     #[test]
     fn pick_window_is_in_the_target_schema() {
         for name in ["capture", "record_start"] {
@@ -715,7 +719,9 @@ pub(crate) mod tests {
         assert_eq!(status_for(&BugleError::Cancelled.into()), 409);
         assert_eq!(status_for(&BugleError::NoUiHost("x".into()).into()), 503);
         assert_eq!(status_for(&BugleError::Busy("x".into()).into()), 409);
+        assert_eq!(status_for(&BugleError::Conflict("x".into()).into()), 409);
         assert_eq!(status_for(&BugleError::PermissionDenied.into()), 403);
+        assert_eq!(status_for(&BugleError::AccessibilityDenied.into()), 403);
         assert_eq!(status_for(&BugleError::MediaNotFound("x".into()).into()), 404);
         assert_eq!(status_for(&anyhow!("boom")), 500);
         // Invalid wrapped in context still maps to 400.

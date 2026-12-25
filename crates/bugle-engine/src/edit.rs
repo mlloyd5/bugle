@@ -959,7 +959,7 @@ impl EditSlots {
         let prev = self.0.fetch_add(1, Ordering::SeqCst);
         if prev >= MAX_CONCURRENT_EDITS {
             self.0.fetch_sub(1, Ordering::SeqCst);
-            return Err(anyhow!("{MAX_CONCURRENT_EDITS} edits are already running; try again when one finishes"));
+            return Err(BugleError::Busy(format!("{MAX_CONCURRENT_EDITS} edits are already running; try again when one finishes")).into());
         }
         Ok(EditSlot(&self.0))
     }
@@ -2213,6 +2213,7 @@ mod tests {
         let held: Vec<_> = (0..MAX_CONCURRENT_EDITS).map(|_| engine.edit_slots.acquire().unwrap()).collect();
         let e = engine.edit(&EditRequest { source: path_str(&src), ..Default::default() }).unwrap_err();
         assert!(e.to_string().contains("already running"), "{e}");
+        assert!(matches!(e.downcast_ref::<BugleError>(), Some(BugleError::Busy(_))), "{e:#}");
         drop(held);
         engine.edit(&EditRequest { source: path_str(&src), ..Default::default() }).unwrap();
     }

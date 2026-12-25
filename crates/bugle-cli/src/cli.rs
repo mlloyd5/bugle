@@ -747,7 +747,11 @@ pub async fn run(cli: Cli) -> Result<()> {
     // Commands that need the AppKit overlay in-process are run with
     // main_thread_ui = true; servers spawn helpers instead.
     let main_thread = !matches!(cmd, Cmd::Serve { .. } | Cmd::Mcp);
-    let engine = Arc::new(Engine::new(config, main_thread)?);
+    let mut engine = Engine::new(config, main_thread)?;
+    if given.is_some() {
+        engine.config_path = Some(std::path::absolute(config_path(given))?);
+    }
+    let engine = Arc::new(engine);
     if !main_thread {
         // A long-lived server: clear what killed exports and edits left in
         // the save folder (those elsewhere sweep their own folder as they

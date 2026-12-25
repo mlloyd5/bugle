@@ -57,6 +57,10 @@ pub struct MediaItem {
     /// captured until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// What a recording lacks although it was asked for (system audio on a
+    /// recorder that cannot capture it, a microphone that was refused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 impl MediaItem {
@@ -79,6 +83,7 @@ impl MediaItem {
             synced_as: None,
             events: None,
             failure: None,
+            warning: None,
         }
     }
 

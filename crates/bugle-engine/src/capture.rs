@@ -28,6 +28,16 @@ pub fn validate_rect(r: &Rect) -> Result<()> {
     Ok(())
 }
 
+/// Refuse without Screen Recording access, after making macOS ask for it (it
+/// does so once; asking is also what lists the app in System Settings).
+pub(crate) fn require_screen_access() -> Result<()> {
+    if bugle_platform::screen_access_preflight() {
+        return Ok(());
+    }
+    bugle_platform::screen_access_request();
+    Err(BugleError::PermissionDenied.into())
+}
+
 /// Refuse an area outside every display: it holds no pixels, so a capture of
 /// it (a mistyped coordinate) would be a blank image that looks like success.
 pub fn check_on_display(r: &Rect, displays: &[DisplayInfo]) -> Result<()> {
@@ -241,10 +251,7 @@ impl Engine {
     /// Full screenshot flow: delay, grab, save, clipboard, history.
     pub fn capture(&self, req: &CaptureRequest) -> Result<CaptureOutcome> {
         self.check_target_host(&req.target)?;
-        if !bugle_platform::screen_access_preflight() {
-            bugle_platform::screen_access_request();
-            return Err(BugleError::PermissionDenied.into());
-        }
+        require_screen_access()?;
         validate_target(&req.target)?;
         let o = &req.options;
         // A picked window is chosen first and the delay counts from the
