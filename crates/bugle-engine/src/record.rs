@@ -314,8 +314,8 @@ fn file_nonempty(p: &Path) -> bool {
 }
 
 /// A conversion of `tmp` failed: drop any partial output and keep the raw
-/// recording under its final name (`foo.rec.mov` -> `foo.mov`) so neither
-/// the recording is lost nor a temp file left behind. Returns the error to
+/// recording, under its final name (`foo.rec.mov` -> `foo.mov`, numbered when
+/// that is taken; its own name if it cannot be moved). Returns the error to
 /// report.
 fn keep_raw_after_failed_export(tmp: &Path, output: &Path, ext: &str, e: anyhow::Error) -> anyhow::Error {
     let _ = std::fs::remove_file(output);
@@ -323,14 +323,11 @@ fn keep_raw_after_failed_export(tmp: &Path, output: &Path, ext: &str, e: anyhow:
         let _ = std::fs::remove_file(tmp);
         return e;
     }
-    let keep = output.with_extension(ext);
-    match std::fs::rename(tmp, &keep) {
-        Ok(()) => e.context(format!("converting the recording failed; the original was kept at {}", keep.display())),
-        Err(_) => {
-            let _ = std::fs::remove_file(tmp);
-            e.context("converting the recording failed")
-        }
-    }
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let kept = bugle_core::naming::reserve_path(output.parent().unwrap_or(Path::new("/")), &stem, ext)
+        .and_then(|r| std::fs::rename(tmp, r.path()).map(|()| r.path().to_path_buf()))
+        .unwrap_or_else(|_| tmp.to_path_buf());
+    e.context(format!("converting the recording failed; the original was kept at {}", kept.display()))
 }
 
 /// The post-pass a stream recording's audio tracks get on stop.
@@ -1092,8 +1089,6 @@ impl Engine {
                 // temp MP4 when a .mov was asked for.
                 let written = if wants_mov { temp_path(&active.output, "mp4") } else { active.output.clone() };
                 let warnings = rec.warnings();
-                // Those of the start are among them.
-                active.warning = warnings.clone().or(active.warning.take());
                 let frames = rec.frames();
                 stopped_early = rec.probe().failure();
                 if let Err(e) = rec.stop() {
@@ -2183,6 +2178,13 @@ mod tests {
         assert!(!raw.exists());
         assert!(!output.exists());
         assert_eq!(std::fs::read(tmp.path().join("clip.mov")).unwrap(), b"movie");
+
+        // Another recording of that name is not replaced.
+        std::fs::write(&raw, b"second").unwrap();
+        let e = keep_raw_after_failed_export(&raw, &output, "mov", anyhow!("boom"));
+        assert!(format!("{e:#}").contains("clip 2.mov"), "{e:#}");
+        assert_eq!(std::fs::read(tmp.path().join("clip.mov")).unwrap(), b"movie");
+        assert_eq!(std::fs::read(tmp.path().join("clip 2.mov")).unwrap(), b"second");
 
         // An empty temp file is just removed.
         std::fs::remove_file(tmp.path().join("clip.mov")).unwrap();
