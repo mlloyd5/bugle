@@ -1,7 +1,7 @@
 //! The action catalog: every agent-callable operation with its JSON schema.
 
-use anyhow::{anyhow, Result};
-use bugle_core::{CaptureRequest, DescribeRequest, OcrOptions, RecordRequest, ScrollCaptureRequest, SubtitleFormat};
+use anyhow::Result;
+use bugle_core::{BugleError, CaptureRequest, DescribeRequest, OcrOptions, RecordRequest, ScrollCaptureRequest, SubtitleFormat};
 use bugle_engine::Engine;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -17,6 +17,28 @@ impl ActionOutput {
         Self { json: v, image: None }
     }
 }
+
+/// The result as an object, which HTTP bodies and MCP's `structuredContent`
+/// must be: anything else (a list, say) becomes `{"result": …}`.
+pub fn into_object(v: Value) -> serde_json::Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        other => serde_json::Map::from_iter([("result".to_string(), other)]),
+    }
+}
+
+/// A valid request the current state cannot serve (HTTP 409), where
+/// [`BugleError::Busy`] would wrongly say that something is running.
+#[derive(Debug)]
+struct Conflict(String);
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Conflict {}
 
 pub struct ToolSpec {
     pub name: &'static str,
@@ -148,7 +170,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                 "properties":{
                     "target": target_schema(),
                     "format":{"type":"string","enum":["mp4","mov","gif"],"default":"mp4"},
-                    "fps":{"type":"integer","description":"gif only"},
+                    "fps":{"type":"integer","description":"frame rate: gif 1-30; mp4/mov 1-60, with the ScreenCaptureKit recorder only (the screencapture recorder ignores it); default from config"},
                     "microphone":{"type":"boolean"},
                     "system_audio":{"type":"boolean","description":"capture system audio (ScreenCaptureKit backend)"},
                     "mix_audio":{"type":"boolean","description":"fold microphone and system audio into one track"},
@@ -291,6 +313,17 @@ fn source_of(args: &Value) -> String {
     args.get("source").and_then(|s| s.as_str()).unwrap_or("latest").to_string()
 }
 
+fn required(args: &Value, key: &str) -> Result<Value> {
+    args.get(key).cloned().ok_or_else(|| BugleError::Invalid(format!("{key} is required")).into())
+}
+
+fn required_str(args: &Value, key: &str) -> Result<String> {
+    match required(args, key)? {
+        Value::String(s) => Ok(s),
+        _ => Err(BugleError::Invalid(format!("{key} must be a string")).into()),
+    }
+}
+
 fn inline_image(args: &Value, default: bool) -> bool {
     args.get("inline_image").and_then(|v| v.as_bool()).unwrap_or(default)
 }
@@ -331,7 +364,12 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             Ok(ActionOutput::json(json!({"media_id": media.id, "text": r.text, "lines": r.lines, "engine": r.engine})))
         }
         "describe" => {
-            let mut req: DescribeRequest = serde_json::from_value(args.clone())?;
+            // Optional in the schema, a required field of the request type.
+            let mut args = args;
+            if let Some(o) = args.as_object_mut() {
+                o.entry("source").or_insert_with(|| "latest".into());
+            }
+            let mut req: DescribeRequest = serde_json::from_value(args)?;
             if req.source.is_empty() {
                 req.source = "latest".into();
             }
@@ -340,8 +378,7 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
         }
         "annotate" => {
             let source = source_of(&args);
-            let doc: bugle_markup::Annotation =
-                serde_json::from_value(args.get("annotation").cloned().ok_or_else(|| anyhow!("annotation is required"))?)?;
+            let doc: bugle_markup::Annotation = serde_json::from_value(required(&args, "annotation")?)?;
             let output = args.get("output").and_then(|v| v.as_str()).map(|s| s.to_string());
             let copy = args.get("copy").and_then(|v| v.as_bool()).unwrap_or(false);
             let want = inline_image(&args, true);
@@ -365,7 +402,15 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             bugle_engine::capture::validate_target(&req.target)?;
             Ok(ActionOutput::json(json!(tokio::task::spawn_blocking(move || e.record_start(&req)).await??)))
         }
-        "record_stop" => Ok(ActionOutput::json(json!({"media": tokio::task::spawn_blocking(move || e.record_stop()).await??}))),
+        "record_stop" => {
+            let media = tokio::task::spawn_blocking(move || e.record_stop()).await?.map_err(|err| match err.to_string() {
+                // The engine's plain error for an idle recorder; a failed
+                // recording's own error keeps its status.
+                idle if idle == "no recording in progress" => Conflict(idle).into(),
+                _ => err,
+            })?;
+            Ok(ActionOutput::json(json!({"media": media})))
+        }
         "record_status" => Ok(ActionOutput::json(json!(e.record_status()))),
         "transcribe" => {
             let source = source_of(&args);
@@ -392,10 +437,10 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             Ok(ActionOutput::json(json!({"media": media})))
         }
         "complete" => {
-            let prompt = args.get("prompt").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("prompt is required"))?;
+            let prompt = required_str(&args, "prompt")?;
             let provider = args.get("provider").and_then(|v| v.as_str());
             let system = args.get("system").and_then(|v| v.as_str());
-            let text = e.complete_text(prompt, provider, system).await?;
+            let text = e.complete_text(&prompt, provider, system).await?;
             Ok(ActionOutput::json(json!({"text": text})))
         }
         "history" => {
@@ -425,7 +470,7 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             Ok(ActionOutput { json: json!(media), image })
         }
         "delete_media" => {
-            let id = args.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("id is required"))?.to_string();
+            let id = required_str(&args, "id")?;
             let f = args.get("delete_file").and_then(|v| v.as_bool()).unwrap_or(false);
             let deleted = tokio::task::spawn_blocking(move || e.history.delete(&id, f)).await??;
             Ok(ActionOutput::json(json!({"deleted": deleted})))
@@ -444,7 +489,14 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
         }
         "sync" => {
             let source = source_of(&args);
-            let (media, report) = tokio::task::spawn_blocking(move || e.sync_media(&source)).await??;
+            let (media, report) = tokio::task::spawn_blocking(move || {
+                let kind = e.resolve_media(&source)?.kind;
+                if matches!(e.config.sync.destination_for(kind), Ok(None)) {
+                    return Err(BugleError::Invalid("no sync destination is configured: set [sync] folder or [sync.s3] in the config".into()).into());
+                }
+                e.sync_media(&source)
+            })
+            .await??;
             Ok(ActionOutput::json(json!({"media": media, "sync": report})))
         }
         "select_area" => {
@@ -453,7 +505,7 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
         }
         "providers" => Ok(ActionOutput::json(json!(e.ai.describe_all()))),
         "permissions" => Ok(ActionOutput::json(e.permissions())),
-        other => Err(anyhow!("unknown action '{other}'")),
+        other => Err(BugleError::Invalid(format!("unknown action '{other}'")).into()),
     }
 }
 
@@ -461,7 +513,7 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
 /// the chain decides, so wrapping one in context (or in another error's
 /// `source`) keeps its status.
 pub fn status_for(err: &anyhow::Error) -> u16 {
-    use bugle_core::BugleError as E;
+    use BugleError as E;
     match err.chain().find_map(|e| e.downcast_ref::<E>()) {
         Some(E::PermissionDenied) => 403,
         Some(E::NoSuchDisplay(_)) | Some(E::NoSuchWindow(_)) | Some(E::MediaNotFound(_)) => 404,
@@ -470,7 +522,9 @@ pub fn status_for(err: &anyhow::Error) -> u16 {
         Some(E::Unsupported(_)) => 501,
         Some(E::NoUiHost(_)) => 503,
         None => {
-            if err.chain().any(|e| e.downcast_ref::<serde_json::Error>().is_some()) {
+            if err.chain().any(|e| e.downcast_ref::<Conflict>().is_some()) {
+                409
+            } else if err.chain().any(|e| e.downcast_ref::<serde_json::Error>().is_some()) {
                 400
             } else {
                 500
@@ -482,8 +536,7 @@ pub fn status_for(err: &anyhow::Error) -> u16 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use anyhow::Context;
-    use bugle_core::BugleError;
+    use anyhow::{anyhow, Context};
 
     /// Stand-in for a crate-specific error that keeps a BugleError as its source.
     #[derive(Debug)]
@@ -561,6 +614,62 @@ pub(crate) mod tests {
         assert_eq!(status_for(&err), 400);
         let err = run(&engine, "edit_video", json!({"source": src, "smooth_cursor": true})).await.err().unwrap();
         assert_eq!(status_for(&err), 400, "the pointer is in the frames");
+    }
+
+    #[tokio::test]
+    async fn client_mistakes_are_4xx() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = bugle_core::Config::default();
+        cfg.general.save_dir = tmp.path().join("save").display().to_string();
+        cfg.general.history_path = Some(tmp.path().join("history.jsonl").display().to_string());
+        let engine = Arc::new(Engine::new(cfg, false).unwrap());
+        let gif = tmp.path().join("in.gif");
+        fixture_gif(&gif);
+        for (name, args, status, says) in [
+            ("nope", json!({}), 400, "unknown action 'nope'"),
+            ("annotate", json!({}), 400, "annotation is required"),
+            ("complete", json!({}), 400, "prompt is required"),
+            ("complete", json!({"prompt": 5}), 400, "prompt must be a string"),
+            ("complete", json!({"prompt": "hi", "provider": "whisper"}), 400, "does not support"),
+            ("delete_media", json!({}), 400, "id is required"),
+            ("record_stop", json!({}), 409, "no recording in progress"),
+            ("sync", json!({"source": gif}), 400, "no sync destination"),
+            ("sync", json!({"source": "nosuchid"}), 404, "nosuchid"),
+        ] {
+            let err = run(&engine, name, args.clone()).await.err().unwrap();
+            assert_eq!(status_for(&err), status, "{name} {args}: {err:#}");
+            assert!(format!("{err:#}").contains(says), "{name} {args}: {err:#}");
+        }
+        assert!(gif.exists());
+    }
+
+    #[tokio::test]
+    async fn describe_defaults_to_the_latest_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = bugle_core::Config::default();
+        cfg.general.save_dir = tmp.path().join("save").display().to_string();
+        cfg.general.history_path = Some(tmp.path().join("history.jsonl").display().to_string());
+        let echo = bugle_core::config::ProviderConfig {
+            kind: "command".into(),
+            command: vec!["/bin/echo".into(), "seen".into()],
+            ..Default::default()
+        };
+        cfg.ai.providers.insert("echo".into(), echo);
+        cfg.ai.default_vision = Some("echo".into());
+        let engine = Arc::new(Engine::new(cfg, false).unwrap());
+        let png = tmp.path().join("in.png");
+        image::RgbaImage::from_pixel(8, 6, image::Rgba([1, 2, 3, 255])).save(&png).unwrap();
+        run(&engine, "annotate", json!({"source": png, "annotation": {"canvas": {"padding": 2}}})).await.unwrap();
+        let out = run(&engine, "describe", json!({})).await.unwrap();
+        assert_eq!(out.json["description"], "seen");
+    }
+
+    #[test]
+    fn results_are_wrapped_into_objects() {
+        assert_eq!(json!(into_object(json!({"a": 1}))), json!({"a": 1}));
+        for v in [json!([1, 2]), json!([]), json!(null), json!("x"), json!(3), json!(true)] {
+            assert_eq!(json!(into_object(v.clone())), json!({"result": v}));
+        }
     }
 
     #[test]

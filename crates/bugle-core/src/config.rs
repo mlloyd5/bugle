@@ -689,8 +689,11 @@ impl AiConfig {
             ProviderConfig {
                 kind: "openai".into(),
                 base_url: Some("https://api.openai.com/v1".into()),
-                model: Some("gpt-4o-mini".into()),
+                model: Some("gpt-6-luna".into()),
                 api_key_env: Some("OPENAI_API_KEY".into()),
+                // Covers the model's reasoning too; OpenAI advises reserving
+                // this much for it.
+                max_tokens: 25_000,
                 ..Default::default()
             },
         );
@@ -699,8 +702,10 @@ impl AiConfig {
             ProviderConfig {
                 kind: "anthropic".into(),
                 base_url: Some("https://api.anthropic.com".into()),
-                model: Some("claude-sonnet-5-5".into()),
+                model: Some("claude-sonnet-5-6".into()),
                 api_key_env: Some("ANTHROPIC_API_KEY".into()),
+                // Covers the model's thinking too, which is always on.
+                max_tokens: 8192,
                 ..Default::default()
             },
         );

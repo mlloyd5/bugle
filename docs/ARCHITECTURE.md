@@ -196,11 +196,17 @@ HTTP endpoint (or a local command) and implements the roles its kind supports:
 
 | kind | vision | text | transcribe | wire format |
 |---|---|---|---|---|
-| `openai` | ✓ |
-| `ollama` | ✓ |
-| `anthropic` | ✓ |
-| `whisper_cpp` |  |
-| `command` | ✓ |
+| `openai` | ✓ | ✓ | ✓ | `/chat/completions`, `/audio/transcriptions` |
+| `ollama` | ✓ | ✓ |  | `/api/chat` |
+| `anthropic` | ✓ | ✓ |  | `/v1/messages` |
+| `whisper_cpp` |  |  | ✓ | `/inference` |
+| `command` | ✓ | ✓ | ✓ | a local program's `{output}` file or stdout |
+
+The `openai` kind talks to many servers. Only OpenAI's own host
+(`*.api.openai.com`) gets `max_completion_tokens` and the whisper-only check
+for transcription; every other server gets `max_tokens` and whatever model
+name is configured. A reply that ran out of tokens is an error naming the key
+to raise when it holds no text, and a warning when it was only cut short.
 
 Adding a provider kind means implementing one of the three traits
 (`VisionModel`, `TextModel`, `Transcriber`) in `providers.rs`.
@@ -430,6 +436,10 @@ recorder state machine, and exposes one method per user-facing action:
 `actions::run()` dispatches by name. `http.rs` maps them to `POST /v1/actions/{name}`
 plus REST aliases and serves `/v1/openapi.json`; `mcp.rs` is a newline-delimited
 JSON-RPC server implementing `initialize`, `ping`, `tools/list`, `tools/call`.
+Both protocols need an object as the result, so an action that returns a list
+(`list_windows`, `history`…) goes out as `{"result": [...]}`
+(`actions::into_object`): in the HTTP body and in MCP's `structuredContent`.
+MCP's text block keeps the bare JSON.
 
 ### `bugle-cli`
 Clap front end. Runs the tokio runtime on the main thread so AppKit overlays work.

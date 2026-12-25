@@ -5,11 +5,16 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
 use bugle_core::config::ProviderConfig;
-use bugle_core::{Transcript, TranscriptSegment};
+use bugle_core::{BugleError, Transcript, TranscriptSegment};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
+
+/// What a provider without its API key is told to do. The menu-bar app is
+/// usually opened from Finder, where `export`ed keys do not exist.
+const NEEDS_KEY: &str =
+    "an API key (set api_key, or name a variable that is set in api_key_env; an app opened from Finder does not see shell variables)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -116,8 +121,10 @@ impl Provider {
         if matches!(kind, Kind::OpenAi | Kind::Ollama | Kind::Anthropic) && !has(&self.cfg.model) {
             missing.push("model");
         }
-        if kind == Kind::Anthropic && self.cfg.resolve_api_key().is_none() {
-            missing.push("an API key (api_key_env or api_key)");
+        if (kind == Kind::Anthropic || kind == Kind::OpenAi && self.is_openai_api() && !self.has_auth_header())
+            && self.cfg.resolve_api_key().is_none()
+        {
+            missing.push(NEEDS_KEY);
         }
         if kind == Kind::Command && self.cfg.command.first().is_none_or(|p| p.trim().is_empty()) {
             missing.push("command");
@@ -129,6 +136,29 @@ impl Provider {
             Err(e) if kind != Kind::Command => Some(e.clone()),
             _ => None,
         }
+    }
+
+    /// Whether `base_url` is OpenAI's own API (regional hosts included)
+    /// rather than one of the many servers that speak its protocol.
+    fn is_openai_api(&self) -> bool {
+        let url = self.cfg.base_url.as_deref().and_then(|u| reqwest::Url::parse(u.trim()).ok());
+        url.as_ref().and_then(|u| u.host_str()).is_some_and(|h| h == "api.openai.com" || h.ends_with(".api.openai.com"))
+    }
+
+    fn has_auth_header(&self) -> bool {
+        self.cfg.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+    }
+
+    /// The reply stopped at `max_tokens`: an error when nothing readable came
+    /// before that (a model that thinks first can spend it all on thinking),
+    /// otherwise the cut text with a warning.
+    fn cut_reply(&self, text: String) -> Result<String> {
+        let advice = format!("raise max_tokens (now {}) in [ai.providers.{}]", self.cfg.max_tokens, self.name);
+        if text.is_empty() {
+            bail!("the reply hit max_tokens before any text was written; {advice}");
+        }
+        tracing::warn!("the reply hit max_tokens and is cut off; {advice}");
+        Ok(text)
     }
 
     fn kind_or_err(&self) -> Result<Kind> {
@@ -170,21 +200,54 @@ impl Provider {
             messages.push(json!({"role": "system", "content": s}));
         }
         messages.push(json!({"role": "user", "content": content}));
-        let body = json!({
+        let mut body = json!({
             "model": self.model_or_err()?,
             "messages": messages,
-            "max_tokens": self.cfg.max_tokens,
             "stream": false,
         });
+        body[self.openai_limit_field()] = json!(self.cfg.max_tokens);
         let mut rb = self.request(reqwest::Method::POST, self.url("chat/completions")?)?.json(&body);
         if let Some(key) = self.cfg.resolve_api_key() {
             rb = rb.bearer_auth(key);
         }
         let v: Value = send_json(rb).await?;
-        openai_message_text(&v)
+        let text = openai_message_text(&v);
+        if v["choices"][0]["finish_reason"] == "length" {
+            return self.cut_reply(text.unwrap_or_default());
+        }
+        text
+    }
+
+    /// OpenAI deprecated `max_tokens` and its reasoning models reject it;
+    /// other servers (llama.cpp, Ollama, LM Studio, vLLM…) may know only
+    /// `max_tokens`.
+    fn openai_limit_field(&self) -> &'static str {
+        if self.is_openai_api() {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        }
+    }
+
+    /// Why OpenAI's own API cannot transcribe with the configured model.
+    /// Bugle needs segment times, which OpenAI returns for whisper models
+    /// only; other servers name their models as they like and are not judged.
+    fn openai_transcribe_refusal(&self) -> Option<BugleError> {
+        let model = self.cfg.model.as_deref().unwrap_or("");
+        if !self.is_openai_api() || model.to_ascii_lowercase().starts_with("whisper") {
+            return None;
+        }
+        Some(BugleError::ProviderNotConfigured(format!(
+            "provider '{}' cannot transcribe with model '{model}': OpenAI returns the segment times Bugle needs only for whisper-1. \
+             Add a provider with model = \"whisper-1\", or run a local whisper.cpp server (kind = \"whisper_cpp\")",
+            self.name
+        )))
     }
 
     async fn openai_transcribe(&self, audio: &Path, language: Option<&str>) -> Result<Transcript> {
+        if let Some(e) = self.openai_transcribe_refusal() {
+            return Err(e.into());
+        }
         let mut form = reqwest::multipart::Form::new()
             .part("file", file_part(audio).await?)
             .text("response_format", "verbose_json")
@@ -223,7 +286,7 @@ impl Provider {
         let key = self
             .cfg
             .resolve_api_key()
-            .ok_or_else(|| anyhow!("provider '{}' needs an API key (api_key_env = \"ANTHROPIC_API_KEY\")", self.name))?;
+            .ok_or_else(|| anyhow!("provider '{}' needs {NEEDS_KEY}", self.name))?;
         let rb = self
             .request(reqwest::Method::POST, self.url("v1/messages")?)?
             .header("x-api-key", key)
@@ -233,11 +296,19 @@ impl Provider {
         let text = v["content"]
             .as_array()
             .map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
-        if text.is_empty() {
-            bail!("unexpected Anthropic response: {}", truncate(&v.to_string()));
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        match v["stop_reason"].as_str() {
+            // Any text before a refusal is incomplete and not meant for use.
+            Some("refusal") => {
+                let why = v["stop_details"]["explanation"].as_str().unwrap_or("no reason given");
+                bail!("the model refused: {}", truncate(why.trim()))
+            }
+            Some("max_tokens") => self.cut_reply(text),
+            _ if text.is_empty() => bail!("unexpected Anthropic response: {}", truncate(&v.to_string())),
+            _ => Ok(text),
         }
-        Ok(text.trim().to_string())
     }
 
     // ---- Ollama native ------------------------------------------------------
@@ -298,8 +369,12 @@ impl Provider {
             .kill_on_drop(true)
             .output();
         let out = match tokio::time::timeout(limit, child).await {
-            Ok(r) => r.with_context(|| format!("running {prog}"))?,
             Err(_) => bail!("{prog} timed out after {}s (timeout_seconds)", limit.as_secs()),
+            // Bugle.app opened from Finder has only the system PATH.
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound && !prog.contains('/') => {
+                bail!("cannot find the program '{prog}' of provider '{}'; give its absolute path in command", self.name)
+            }
+            Ok(r) => r.with_context(|| format!("running {prog}"))?,
         };
         if !out.status.success() {
             bail!("{prog} exited with {}: {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
@@ -722,6 +797,104 @@ mod tests {
         assert!(p.complete("refuse", None).await.unwrap_err().to_string().contains("refused"));
         let e = p.complete("boom", None).await.unwrap_err().to_string();
         assert!(e.contains("HTTP 400") && e.ends_with('…'), "{e}");
+    }
+
+    #[test]
+    fn only_openais_own_api_gets_max_completion_tokens() {
+        let field = |url: &str| crate::adhoc("openai", url, Some("m")).openai_limit_field();
+        for own in ["https://api.openai.com/v1", "https://api.openai.com/v1/", "https://eu.api.openai.com/v1", "https://API.OPENAI.COM/v1"] {
+            assert_eq!(field(own), "max_completion_tokens", "{own}");
+        }
+        for other in ["http://127.0.0.1:8080/v1", "http://localhost:11434/v1", "https://openrouter.ai/api/v1", "https://api.openai.com.example/v1", "https://x.example/api.openai.com", "nonsense"] {
+            assert_eq!(field(other), "max_tokens", "{other}");
+        }
+    }
+
+    #[test]
+    fn openais_own_api_needs_a_key() {
+        let cfg = |url: &str| ProviderConfig {
+            base_url: Some(url.into()),
+            model: Some("m".into()),
+            api_key_env: Some("BUGLE_TEST_SURELY_UNSET_KEY".into()),
+            ..Default::default()
+        };
+        let r = provider(cfg("https://api.openai.com/v1")).not_ready_reason().unwrap();
+        assert!(r.contains("set api_key") && r.contains("Finder"), "{r}");
+        // Local servers need none, and a key may also come as a header.
+        assert_eq!(provider(cfg("http://127.0.0.1:8080/v1")).not_ready_reason(), None);
+        let mut c = cfg("https://api.openai.com/v1");
+        c.headers.insert("Authorization".into(), "Bearer x".into());
+        assert_eq!(provider(c).not_ready_reason(), None);
+        let c = ProviderConfig { api_key: Some("k".into()), ..cfg("https://api.openai.com/v1") };
+        assert_eq!(provider(c).not_ready_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn openai_chat_model_is_refused_for_transcription() {
+        // Refused before anything is read or sent: the file does not exist.
+        let p = crate::adhoc("openai", "https://api.openai.com/v1", Some("gpt-6-luna"));
+        let e = p.transcribe(Path::new("/nonexistent.m4a"), None).await.unwrap_err();
+        assert!(matches!(e.downcast_ref::<BugleError>(), Some(BugleError::ProviderNotConfigured(_))));
+        let e = e.to_string();
+        assert!(e.contains("whisper-1") && e.contains("whisper.cpp") && e.contains("gpt-6-luna"), "{e}");
+        assert!(crate::adhoc("openai", "https://api.openai.com/v1", Some("whisper-1")).openai_transcribe_refusal().is_none());
+        assert!(crate::adhoc("openai", "http://127.0.0.1:1/v1", Some("anything")).openai_transcribe_refusal().is_none());
+    }
+
+    /// A reply that ran out of tokens: named as such, never blank or raw JSON.
+    #[tokio::test]
+    async fn replies_cut_by_max_tokens() {
+        let app = axum::Router::new()
+            .route(
+                "/chat/completions",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    assert_eq!(body["max_tokens"], 1024, "a compatible server gets max_tokens");
+                    assert!(body.get("max_completion_tokens").is_none());
+                    let content = match body["messages"][0]["content"][0]["text"].as_str() {
+                        Some("null") => json!(null),
+                        Some("cut") => json!("half an ans"),
+                        _ => json!(""),
+                    };
+                    axum::Json(json!({"choices":[{"finish_reason":"length","message":{"content":content}}]}))
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    let thinking = json!({"type":"thinking","thinking":"","signature":"s"});
+                    let text = json!({"type":"text","text":"half an ans"});
+                    axum::Json(match body["messages"][0]["content"][0]["text"].as_str() {
+                        Some("cut") => json!({"content":[thinking, text],"stop_reason":"max_tokens"}),
+                        Some("refuse") => json!({"content":[text],"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":"not that"}}),
+                        Some("fine") => json!({"content":[thinking, text],"stop_reason":"end_turn"}),
+                        _ => json!({"content":[thinking],"stop_reason":"max_tokens"}),
+                    })
+                }),
+            );
+        let base = serve(app).await;
+        let open = crate::adhoc("openai", &base, Some("m"));
+        let claude = provider(ProviderConfig {
+            kind: "anthropic".into(),
+            base_url: Some(base),
+            model: Some("m".into()),
+            api_key: Some("k".into()),
+            ..Default::default()
+        });
+        for (p, prompt, name) in [(&open, "empty", "adhoc"), (&open, "null", "adhoc"), (&claude, "empty", "p")] {
+            let e = p.complete(prompt, None).await.unwrap_err().to_string();
+            assert!(e.contains("raise max_tokens (now 1024)") && e.contains(&format!("[ai.providers.{name}]")), "{e}");
+        }
+        assert_eq!(open.complete("cut", None).await.unwrap(), "half an ans");
+        assert_eq!(claude.complete("cut", None).await.unwrap(), "half an ans");
+        assert_eq!(claude.complete("fine", None).await.unwrap(), "half an ans");
+        assert_eq!(claude.complete("refuse", None).await.unwrap_err().to_string(), "the model refused: not that");
+    }
+
+    #[tokio::test]
+    async fn a_missing_program_asks_for_its_path() {
+        let p = provider(ProviderConfig { kind: "command".into(), command: vec!["bugle-no-such-program".into()], ..Default::default() });
+        let e = p.complete("hi", None).await.unwrap_err().to_string();
+        assert!(e.contains("bugle-no-such-program") && e.contains("absolute path"), "{e}");
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@
 
 pub mod providers;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use bugle_core::config::{AiConfig, ProviderConfig};
 use bugle_core::{BugleError, Transcript};
@@ -120,7 +120,7 @@ impl Registry {
             .cloned()
             .ok_or_else(|| BugleError::ProviderNotConfigured(format!("unknown provider '{name}'")))?;
         if !p.capable(role) {
-            return Err(anyhow!("provider '{name}' (kind {}) does not support {role}", p.kind()));
+            return Err(BugleError::Invalid(format!("provider '{name}' (kind {}) does not support {role}", p.kind())).into());
         }
         if let Some(reason) = p.not_ready_reason() {
             return Err(BugleError::ProviderNotConfigured(format!("provider '{name}' is not ready: {reason}")).into());
