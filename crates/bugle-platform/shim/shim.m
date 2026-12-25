@@ -2687,6 +2687,18 @@ bugle_level_t bugle_level_at(const bugle_level_t *in, double now) {
 @implementation BugleSckStopState
 @end
 
+// The recorder's MP4 writer. It writes a movie fragment every 10 s, so what a
+// crash, a force quit or a power cut leaves behind plays up to the last one.
+// A finished file has no fragments: a single index, at its end. Asking for
+// the index first (shouldOptimizeForNetworkUse) would undo this: the writer
+// then keeps everything in a temporary file until it finishes.
+AVAssetWriter *bugle_recording_writer(NSURL *url, NSError **error) {
+    AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:error];
+    writer.movieFragmentInterval = CMTimeMake(10, 1);
+    writer.shouldOptimizeForNetworkUse = NO;
+    return writer;
+}
+
 // The test fixtures (fixtures.m) create this class with `init` and no stream,
 // call its `stream:didStopWithError:` and `stream:didOutputSampleBuffer:ofType:`
 // delegate methods, set `writer`, and call `stopCapture` and `stoppedAt`:
@@ -2957,9 +2969,8 @@ bugle_level_t bugle_level_at(const bugle_level_t *in, double now) {
     [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
     [[NSFileManager defaultManager] createDirectoryAtURL:url.URLByDeletingLastPathComponent
                              withIntermediateDirectories:YES attributes:nil error:nil];
-    self.writer = [[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:&err];
+    self.writer = bugle_recording_writer(url, &err);
     if (!self.writer) { set_error(@"AVAssetWriter: %@", err.localizedDescription); return NO; }
-    self.writer.shouldOptimizeForNetworkUse = YES;
     self.fps = fps;
 
     int32_t w = (int32_t)cfg.width, h = (int32_t)cfg.height;
@@ -3216,9 +3227,7 @@ void *bugle_sck_record_start(double x, double y, double w, double h, uint32_t wi
         }
         if (max_seconds > 0) {
             // Weak: a recording stopped before the deadline must not stay
-            // alive until it. The writer removes its temporary file (next to
-            // the output) only when it is released, so a strong reference
-            // left that file behind whenever the process exited first.
+            // alive until it, with its writer and all that holds.
             __weak BugleSckRecorder *weakRec = rec;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(max_seconds * NSEC_PER_SEC)),
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ [weakRec stopCapture]; });

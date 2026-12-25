@@ -4,11 +4,14 @@
 //! `{day}`, `{hour}`, `{minute}`, `{second}`, `{id}`, plus whatever the
 //! caller passes in `vars` (the engine supplies `{kind}`, `{label}`, `{app}`
 //! (window owner) and `{title}` (window title) where they apply). Unknown
-//! tokens are dropped. Name clashes are numbered by [`unique_path`], which
-//! appends ` 2`, ` 3`, … to the stem.
+//! tokens are dropped. A `/` makes subfolders ([`render_relative`]). Name
+//! clashes are numbered by [`unique_path`], which appends ` 2`, ` 3`, … to the
+//! stem.
 
+use crate::BugleError;
 use chrono::Local;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 pub const DEFAULT_TEMPLATE: &str = "Bugle {date} at {time}";
 
@@ -60,8 +63,37 @@ pub fn render(template: &str, vars: &HashMap<&str, String>) -> String {
     }
 }
 
+/// [`render`] for a file under a folder: the subfolder a `/` in the template
+/// makes (empty without one) and the file's stem. Values never contain a `/`
+/// (see [`sanitize`]). Folders that come out empty (a token with no value)
+/// are left out, and a template that ends in `/` names the file itself.
+///
+/// The result stays inside the folder: a template that starts with `/` or
+/// has a `..` folder is an error.
+pub fn render_relative(template: &str, vars: &HashMap<&str, String>) -> Result<(PathBuf, String), BugleError> {
+    let bad = |why: &str| BugleError::Invalid(format!("filename_template {template:?} {why}"));
+    if template.trim_start().starts_with('/') {
+        return Err(bad("must not start with '/': files go under save_dir"));
+    }
+    let rendered = render(template, vars);
+    let mut parts: Vec<&str> = rendered.split('/').map(str::trim).collect();
+    let stem = match parts.pop() {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => render(DEFAULT_TEMPLATE, vars),
+    };
+    parts.retain(|p| !p.is_empty() && *p != ".");
+    if parts.contains(&"..") {
+        return Err(bad("must not contain a '..' folder"));
+    }
+    Ok((parts.iter().collect(), stem))
+}
+
 /// Make a string safe as a filename component.
 pub fn sanitize(s: &str) -> String {
+    // A value that is all dots would name this folder or the one above.
+    if !s.trim().is_empty() && s.trim().chars().all(|c| c == '.') {
+        return "-".into();
+    }
     s.chars()
         .map(|c| if matches!(c, '/' | '\\' | ':' | '\0' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
         .collect::<String>()
@@ -131,6 +163,28 @@ mod tests {
         for t in ["", "{title}", "{nope} {}", "{", "   "] {
             let s = render(t, &vars);
             assert!(s.starts_with("Bugle ") && s.len() > "Bugle ".len(), "{t:?} -> {s:?}");
+        }
+    }
+
+    #[test]
+    fn a_slash_in_the_template_makes_subfolders() {
+        let mut vars = HashMap::new();
+        vars.insert("app", "Safari".to_string());
+        vars.insert("title", "a/b".to_string());
+        vars.insert("label", "..".to_string());
+        let year = Local::now().format("%Y").to_string();
+        let got = |t: &str| render_relative(t, &vars).unwrap();
+        assert_eq!(got("shot"), (PathBuf::new(), "shot".into()));
+        assert_eq!(got("{year}/{app}/{title}"), (PathBuf::from(&year).join("Safari"), "a-b".into()));
+        // No value for a token: no folder for it, and never the root.
+        assert_eq!(got("{nope}/shot"), (PathBuf::new(), "shot".into()));
+        assert_eq!(got("a//./b / c"), (PathBuf::from("a/b"), "c".into()));
+        let (dir, stem) = got("{year}/");
+        assert!(dir.as_os_str() == year.as_str() && stem.starts_with("Bugle "), "{stem}");
+        // A value cannot climb out; the template must not.
+        assert_eq!(got("{label}/shot"), (PathBuf::from("-"), "shot".into()));
+        for bad in ["/tmp/x", " /x", "../x", "a/../../x", "a/ .. /x"] {
+            assert!(matches!(render_relative(bad, &vars), Err(BugleError::Invalid(_))), "{bad}");
         }
     }
 

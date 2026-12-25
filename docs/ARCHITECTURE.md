@@ -27,15 +27,18 @@ Pure data: `Rect`/`Point`, `CaptureTarget`, `CaptureOptions`, `OcrResult`,
 `Transcript` (with SRT/VTT rendering), `MediaItem`/`MediaKind`, the TOML `Config`
 (including `SyncConfig`: folder *or* S3 destination, copy/move, kinds, per-kind
 `destinations`), filename
-templates (`naming`) and the JSON-lines `History`. A history line whose id is
+templates (`naming`) and the JSON-lines `History`. `Config::load_with_warnings`
+also returns a line per unknown section or key (`load_from` logs them), found
+with `serde_ignored`; a config Bugle creates is mode 0600. A history line whose id is
 already present replaces the earlier record, which is how a moved file or a new
 sync URL is stored without rewriting the file. `History::recent`
 (the CLI's `bugle history`, the menu, the quick-access panel, the editor's
 recent list and the `history` action) hides entries whose file was deleted
 outside Bugle, without writing anything, so a file put back from the Trash
-reappears with its metadata; `History::all`/`get`/`latest` (the video editor,
-`latest` resolution) still return them, and a missing file is then reported as
-such. Hidden means an absolute path whose parent directory exists (an unmounted
+reappears with its metadata; `History::all`/`get` (the video editor) still
+return them, and a missing file is then reported as such. `History::latest`
+(`latest` resolution) is the newest entry whose file exists, or plainly the
+newest when none does. Hidden means an absolute path whose parent directory exists (an unmounted
 volume keeps its entries), no synced `url`, and older than a minute. Only
 `bugle history prune` (the `history_prune` action) tombstones them, also keeping
 entries under an empty directory (an offline mount point) and videos whose
@@ -44,7 +47,10 @@ under the writer lock. `History::delete` writes a tombstone plus a
 `DELETE <id> user <time>` marker (older readers skip it), so a sync that moved
 the file meanwhile (`History::record_synced`) leaves a deleted entry deleted,
 and removes the moved file when the delete asked for the file, while an entry
-pruned mid-move (a plain tombstone) is recorded again. `audio_mix` holds the sample
+pruned mid-move (a plain tombstone) is recorded again. Deleting takes an
+explicit id (not `latest`), and never removes a file recorded with a relative
+path. Every append first ends a last line that was cut short, and a read skips
+a line it cannot parse, bad UTF-8 included. `audio_mix` holds the sample
 math for the mixed recording track (per-source gain, ducking, peak limiter),
 so it is tested on synthetic buffers without AVFoundation. `events` defines a recording's
 pointer/click event track, the `<file>.events.json` sidecar named after the
@@ -175,7 +181,9 @@ variants, which never nest a run loop.
 `Annotation` documents (serde) and a renderer. Shapes are rasterised from signed
 distance functions so strokes are anti-aliased without a vector library; text uses
 `ab_glyph` with a system font (Arial Bold → Helvetica → Geneva), one line per
-`text_lines` entry (`\n`, `\r\n`, a lone `\r`, U+2028/U+2029). The canvas
+`text_lines` entry (`\n`, `\r\n`, a lone `\r`, U+2028/U+2029). A label with
+characters that font lacks is drawn in Arial Unicode instead (CJK, symbols; no
+emoji). The canvas
 shadow blurs a one-channel mask with three box blurs (running sums), so its
 cost does not grow with the blur radius. `Shape::translate` and
 `Annotation::source_origin` (where source pixel (0, 0) lands after crop and
@@ -202,18 +210,25 @@ The orchestration layer. `Engine` owns the config, history, AI registry and the
 recorder state machine, and exposes one method per user-facing action:
 
 * `capture` — delay → `grab` (per target) → optional Retina downscale → encode →
-  history → clipboard.
+  history → clipboard. Images are encoded beside the target and renamed into
+  place, as PNG when the size is too large for WebP or JPEG; a capture that
+  cannot be saved goes to the clipboard instead. `Engine::output_path` makes
+  every recorded path absolute.
 * `scroll_capture` — grab, post scroll, settle, grab, measure shift (Vision
   registration; row-profile correlation fallback for sticky headers), append the
   new strip, repeat until the frame stops changing.
-* `record_start/stop` — GIF: a thread grabbing frames at N fps, encoded on stop.
+* `record_start/stop` — GIF: a thread grabbing frames at N fps, encoded on stop;
+  at 1 GiB of frames or 10 minutes it stops by itself, with that as
+  `MediaItem::failure`.
   Video: `screencapture -v` as a child process, stopped with SIGINT, remuxed to MP4
   with `AVAssetExportSession` passthrough — or, when system audio, `hide_cursor`
   or `cursor_events` is requested (`recordings.backend = "auto"`) or always
   (`"stream"`), the in-process
   ScreenCaptureKit recorder: one `SCStream` delivers screen and system-audio
   sample buffers, `AVAssetWriter` encodes them to H.264 + AAC straight into the
-  `.mp4` (a `.mov` request is remuxed afterwards). The microphone is an
+  `.mp4` (a `.mov` request is remuxed afterwards), with a movie fragment every
+  10 s, so what a crash leaves plays up to the last one; a finished file is a
+  plain MP4 with its index at the end. The microphone is an
   `AVCaptureSession` audio tap written as a second AAC track, retimed to the host
   clock; `export_audio_m4a` mixes both tracks when transcribing. With
   `mix_audio` (`[recordings]`, `--mix-audio`, action argument) a post-pass on the
@@ -384,7 +399,8 @@ recorder state machine, and exposes one method per user-facing action:
   the caller's thread. The destination and mode are resolved
   per kind, falling back to the default. A folder destination copies or moves
   the file (unique name on collision; a move updates the item's path). An S3
-  destination reads the credentials from the named environment variables,
+  destination takes the credentials from the named environment variables, or
+  from `access_key` / `secret_key` in its table when those are not both set,
   hand-rolls an AWS SigV4 `Authorization` header with `ring` (HMAC-SHA256,
   verified against the AWS test vectors) and talks path-style through `reqwest`
   on a throw-away single-thread runtime, so it works from the CLI's runtime, the
@@ -590,8 +606,10 @@ the app finalises it on a short-lived thread with `Engine::record_reap`,
 which announces it like a stop, and the next `record_stop` still returns
 its media record, or its finalisation error unchanged (typed, so the API
 maps it as for a failed stop), until another recording starts, for up to
-10 minutes. Quitting while a reap is still writing the file waits for it;
-an API `record_start` meanwhile fails at once with `BugleError::Busy`
+10 minutes. Quitting while a reap is still writing the file waits for it.
+(`Engine::recording_finishing` is true for any recording that has left the
+recorder but is not saved, added to history and synced yet, however it was
+stopped.) An API `record_start` meanwhile fails at once with `BugleError::Busy`
 (HTTP 409) rather than waiting or capturing alongside the save. The menu's
 own Record items instead wait for the save before opening the picker
 (`Engine::wait_for_recording_save`) and start with

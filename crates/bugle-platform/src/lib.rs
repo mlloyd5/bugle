@@ -854,7 +854,14 @@ impl Default for ToneFixture {
 /// file, which shipped binaries do not reference and so do not contain.
 #[doc(hidden)]
 pub fn write_tone_fixture(output: &Path, f: &ToneFixture) -> Result<()> {
+    write_interrupted_fixture(output, None, f)
+}
+
+/// [`write_tone_fixture`], also copying the file to `interrupted` just before
+/// it is finished: what a killed recording leaves.
+fn write_interrupted_fixture(output: &Path, interrupted: Option<&Path>, f: &ToneFixture) -> Result<()> {
     let o = path_cstr(output)?;
+    let i = interrupted.map(path_cstr).transpose()?;
     let e = unsafe {
         ffi::bugle_fixture_write_tones(
             o.as_ptr(),
@@ -864,6 +871,7 @@ pub fn write_tone_fixture(output: &Path, f: &ToneFixture) -> Result<()> {
             f.overlap as i32,
             f.delay,
             f.video as i32,
+            i.as_ref().map_or(std::ptr::null(), |i| i.as_ptr()),
         )
     };
     if !e.is_null() {
@@ -1917,6 +1925,39 @@ mod tests {
         assert_eq!((r.seen, r.peak, r.mean_square), (0, 0.0, 0.0));
     }
 
+    /// A recording cut off by a crash or a full disk left an empty file.
+    #[test]
+    fn an_unfinished_recording_plays_up_to_its_last_fragment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (whole, cut) = (tmp.path().join("whole.mp4"), tmp.path().join("cut.mp4"));
+        let f = ToneFixture { tracks: 1, seconds: 25.0, video: true, ..Default::default() };
+        write_interrupted_fixture(&whole, Some(&cut), &f).unwrap();
+        let kept = video_info(&cut).unwrap().end();
+        assert!((9.0..25.0).contains(&kept), "{kept} s of 25 are readable");
+        assert!(audio_track_count(&cut).unwrap() == 1 && video_frame(&cut, 8.0).is_ok());
+
+        // Finished, it is one plain movie: no fragments, everything there.
+        assert!((video_info(&whole).unwrap().end() - 25.0).abs() < 0.2);
+        let bytes = std::fs::read(&whole).unwrap();
+        let mut boxes = Vec::new();
+        let mut at = 0;
+        while at + 16 <= bytes.len() {
+            let size = match u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) {
+                1 => u64::from_be_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize,
+                n => n as usize,
+            };
+            boxes.push(String::from_utf8_lossy(&bytes[at + 4..at + 8]).into_owned());
+            assert!(size >= 8, "{boxes:?}");
+            at += size;
+        }
+        assert_eq!(boxes.iter().filter(|b| *b == "moov").count(), 1, "{boxes:?}");
+        assert!(!boxes.iter().any(|b| b == "moof"), "{boxes:?}");
+        // The remux of a .mov request and the audio passes read it.
+        let mov = tmp.path().join("whole.mov");
+        export_mov(&whole, &mov).unwrap();
+        assert!((video_info(&mov).unwrap().end() - 25.0).abs() < 0.2);
+    }
+
     #[test]
     fn mixes_audio_tracks_into_one() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2233,7 +2274,11 @@ mod tests {
         // So does a failed mix (the sample data is cut off) ...
         let tones = dir.path().join("tones.mp4");
         write_tone_fixture(&tones, &ToneFixture { tracks: 2, seconds: 1.0, video: true, ..Default::default() }).unwrap();
-        let full = std::fs::read(&tones).unwrap();
+        // (An export has its index first, so half of it is still a movie.)
+        let index_first = dir.path().join("index-first.mp4");
+        export_mp4(&tones, &index_first).unwrap();
+        let full = std::fs::read(&index_first).unwrap();
+        std::fs::remove_file(&index_first).unwrap();
         let cut = dir.path().join("cut.mp4");
         std::fs::write(&cut, &full[..full.len() / 2]).unwrap();
         let mixed = dir.path().join("mixed.mp4");

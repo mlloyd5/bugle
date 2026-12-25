@@ -188,6 +188,7 @@ extern "C" {
         overlap: i32,
         delay: f64,
         video: i32,
+        interrupted: *const c_char,
     ) -> *mut c_char;
     pub fn bugle_fixture_audio_level(
         format: i32,

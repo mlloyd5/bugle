@@ -434,6 +434,9 @@ fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Nam
             unique_in_dir(dir, file_name(&item.path)?)
         }
     };
+    // A move records it, and a relative `folder` would name another file from
+    // another directory.
+    let dest = crate::absolute(&dest)?;
     if is_same_file(&item.path, &dest) {
         item.synced_as = Some(file_name(&dest)?.to_string());
         return Ok(SyncReport::new("already there", label, item.path.clone(), None));
@@ -561,7 +564,7 @@ const MAX_PARTS: u64 = 10_000;
 /// Read size when hashing or streaming a file: the most of it held in memory.
 const CHUNK: usize = 256 * 1024;
 
-/// Access key pair read from the environment variables `[sync.s3]` names.
+/// Access key pair for `[sync.s3]`, see [`S3Credentials::resolve`].
 #[derive(Clone)]
 pub struct S3Credentials {
     pub access_key: String,
@@ -569,8 +572,26 @@ pub struct S3Credentials {
 }
 
 impl S3Credentials {
-    pub fn from_env(cfg: &S3Config) -> Result<Self> {
-        Ok(Self { access_key: env_var(&cfg.access_key_env)?, secret_key: env_var(&cfg.secret_key_env)? })
+    /// The environment variables `cfg` names when both are set, otherwise
+    /// its own `access_key` / `secret_key`, each falling back to its
+    /// variable. As pairs, so a stray `AWS_ACCESS_KEY_ID` is not combined
+    /// with the secret of another key.
+    pub fn resolve(cfg: &S3Config) -> Result<Self> {
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let literal = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        let need = |v: Option<String>, name: &str, key: &str| {
+            v.ok_or_else(|| {
+                anyhow!("no S3 credentials: environment variable {name} is not set and [sync.s3] has no `{key}` (an app opened from Finder does not see variables a shell profile sets)")
+            })
+        };
+        let (access, secret) = (env(&cfg.access_key_env), env(&cfg.secret_key_env));
+        if let (Some(access_key), Some(secret_key)) = (&access, &secret) {
+            return Ok(Self { access_key: access_key.clone(), secret_key: secret_key.clone() });
+        }
+        Ok(Self {
+            access_key: need(literal(&cfg.access_key).or(access), &cfg.access_key_env, "access_key")?,
+            secret_key: need(literal(&cfg.secret_key).or(secret), &cfg.secret_key_env, "secret_key")?,
+        })
     }
 }
 
@@ -622,7 +643,7 @@ pub fn upload_to_s3(cfg: &S3Config, path: &Path) -> Result<String> {
 
 /// Upload the file as `{prefix}/{name}` and return its public URL.
 pub fn upload_to_s3_as(cfg: &S3Config, path: &Path, name: &str) -> Result<String> {
-    let creds = S3Credentials::from_env(cfg)?;
+    let creds = S3Credentials::resolve(cfg)?;
     upload_with(cfg, &creds, path, name, &UploadTuning::from_config(cfg))
 }
 
@@ -1075,13 +1096,6 @@ fn range_stream(path: &Path, offset: u64, len: u64) -> impl futures::Stream<Item
     })
 }
 
-fn env_var(name: &str) -> Result<String> {
-    match std::env::var(name) {
-        Ok(v) if !v.trim().is_empty() => Ok(v),
-        _ => bail!("environment variable {name} is not set (named by [sync.s3])"),
-    }
-}
-
 /// `"bugle/"` for `""`, `"bugle"`, `"/bugle/"`; `""` stays `""`.
 fn normalise_prefix(prefix: &str) -> String {
     let p = prefix.trim().trim_matches('/');
@@ -1345,6 +1359,21 @@ mod tests {
         copied.synced_as = Some("shot.png".into());
         engine.record_sync(&copied, Some(&copied.path.clone()));
         assert!(engine.history.get(&copied.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_move_to_a_relative_folder_records_an_absolute_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(tmp.path(), SyncMode::Move);
+        let local = tempfile::Builder::new().prefix("bugle-sync-test-").tempdir_in(".").unwrap();
+        let name = local.path().file_name().unwrap();
+        engine.config.sync.folder = Some(name.to_str().unwrap().into());
+        let src = engine.config.save_dir().join("shot.png");
+        std::fs::write(&src, b"png").unwrap();
+        let mut item = MediaItem::new(MediaKind::Screenshot, &src);
+        engine.sync_item(&mut item).unwrap().unwrap();
+        assert_eq!(item.path, std::env::current_dir().unwrap().join(name).join("shot.png"));
+        assert!(item.path.is_file());
     }
 
     /// A `bugle delete` (or `DELETE /v1/media/{id}`) that lands while a sync
@@ -2429,6 +2458,37 @@ mod tests {
         assert!(s.violations.is_empty(), "{:?}", s.violations);
         assert_eq!(s.log, ["put"]);
         assert_eq!(s.objects["/captures/team/bugle/shot.png"], ("image/png".to_string(), data));
+    }
+
+    #[test]
+    fn credentials_come_from_the_environment_or_the_config() {
+        // Unique variable names: tests run in parallel in one process.
+        let mut cfg = S3Config {
+            access_key_env: "BUGLE_TEST_CRED_KEY".into(),
+            secret_key_env: "BUGLE_TEST_CRED_SECRET".into(),
+            ..Default::default()
+        };
+        let got = |cfg: &S3Config| S3Credentials::resolve(cfg).map(|c| (c.access_key, c.secret_key)).map_err(|e| e.to_string());
+        let pair = |a: &str, s: &str| Ok((a.to_string(), s.to_string()));
+        let e = got(&cfg).unwrap_err();
+        assert!(e.contains("BUGLE_TEST_CRED_KEY") && e.contains("`access_key`"), "{e}");
+        cfg.access_key = Some(" file-key ".into());
+        let e = got(&cfg).unwrap_err();
+        assert!(e.contains("BUGLE_TEST_CRED_SECRET") && e.contains("`secret_key`") && !e.contains("file-key"), "{e}");
+        cfg.secret_key = Some("file-secret".into());
+        assert_eq!(got(&cfg), pair("file-key", "file-secret"));
+
+        // One variable alone does not replace half of the config's pair…
+        std::env::set_var("BUGLE_TEST_CRED_KEY", "env-key");
+        assert_eq!(got(&cfg), pair("file-key", "file-secret"));
+        // …but completes it when the config has only the other half.
+        let half = S3Config { access_key: None, ..cfg.clone() };
+        assert_eq!(got(&half), pair("env-key", "file-secret"));
+        // Both variables win, and an empty one counts as unset.
+        std::env::set_var("BUGLE_TEST_CRED_SECRET", "");
+        assert_eq!(got(&cfg), pair("file-key", "file-secret"));
+        std::env::set_var("BUGLE_TEST_CRED_SECRET", "env-secret");
+        assert_eq!(got(&cfg), pair("env-key", "env-secret"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

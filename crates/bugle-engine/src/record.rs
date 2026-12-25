@@ -21,8 +21,8 @@ use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 pub mod marker;
@@ -51,6 +51,9 @@ pub struct RecorderState {
     /// of the slot (set with `inner` locked), so a start meanwhile
     /// answers "busy" at once instead of waiting for the save.
     saving: AtomicBool,
+    /// Recordings out of the slot whose file is not finished yet, however
+    /// they were stopped ([`Engine::recording_finishing`]).
+    finishing: AtomicUsize,
     /// Held (written) by [`Engine::hold_recording_save`], so a smoke test
     /// can look at the app while [`Engine::record_reap`] is saving; the reap
     /// takes it (read) once the file is written, before `saving` clears.
@@ -67,6 +70,27 @@ struct SavingGuard<'a>(&'a AtomicBool);
 impl Drop for SavingGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Counts a recording in [`RecorderState::finishing`] until its save ends
+/// (by an error or a panic too), then tells the UI host. Taken with the
+/// recorder slot still locked, so a recording is always visible either there
+/// or here: a quit between the two would lose it.
+struct FinishingGuard<'a>(&'a Engine);
+
+impl<'a> FinishingGuard<'a> {
+    fn new(engine: &'a Engine) -> Self {
+        engine.recorder_state.finishing.fetch_add(1, Ordering::SeqCst);
+        Self(engine)
+    }
+}
+
+impl Drop for FinishingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.recorder_state.finishing.fetch_sub(1, Ordering::SeqCst);
+        // After the count, so a host that waits for it to reach zero can.
+        self.0.recording_changed();
     }
 }
 
@@ -98,6 +122,8 @@ enum Backend {
         stop: Arc<AtomicBool>,
         /// Set by the frame loop once it stops capturing (before encoding).
         capture_done: Arc<AtomicBool>,
+        /// Why the loop stopped before it was asked to: a limit it hit.
+        capped: Arc<OnceLock<String>>,
         /// `None` once joined.
         handle: Option<std::thread::JoinHandle<Result<u64>>>,
     },
@@ -207,9 +233,10 @@ impl Active {
     }
 
     /// Why the recorder stopped capturing before it was stopped, when it
-    /// failed (only the stream recorder tells).
+    /// failed (only the stream recorder tells) or hit a GIF's limits.
     fn failure(&self) -> Option<String> {
         match &self.backend {
+            Backend::Gif { capped, .. } => capped.get().cloned(),
             Backend::Sck { rec: Some(rec), .. } => rec.probe().failure(),
             _ => None,
         }
@@ -264,9 +291,9 @@ fn gif_frame_dims(w: u32, h: u32, max_size: u32) -> (u32, u32) {
 /// Why the GIF loop must stop regardless of the caller's deadline.
 fn gif_cap_reason(bytes: u64, elapsed: f64) -> Option<String> {
     if bytes >= GIF_MAX_BYTES {
-        Some(format!("frames reached the {} MiB memory cap", GIF_MAX_BYTES >> 20))
+        Some(format!("the GIF reached its {} GiB memory limit", GIF_MAX_BYTES >> 30))
     } else if elapsed >= GIF_MAX_SECONDS {
-        Some(format!("reached the {} minute length cap", GIF_MAX_SECONDS / 60.0))
+        Some(format!("the GIF reached its {} minute length limit", GIF_MAX_SECONDS / 60.0))
     } else {
         None
     }
@@ -560,8 +587,9 @@ impl Engine {
                 bail!("a recording is already in progress");
             }
             let finished = g.take().expect("checked above");
+            let finishing = FinishingGuard::new(self);
             drop(g);
-            match self.finish(finished) {
+            match self.finish(finished, finishing) {
                 Ok(m) => tracing::info!("finalised the previous recording: {}", m.path.display()),
                 Err(e) => tracing::warn!("finalising the previous recording failed: {e:#}"),
             }
@@ -583,13 +611,14 @@ impl Engine {
             return None;
         }
         let finished = g.take().expect("checked above");
+        let finishing = FinishingGuard::new(self);
         self.recorder_state.saving.store(true, Ordering::SeqCst);
         let saving = SavingGuard(&self.recorder_state.saving);
         // Stored before the slot is seen to be free, so a `record_stop`
         // racing the finalisation finds the result once it is there.
         let mut reaped = self.recorder_state.reaped.lock().unwrap_or_else(|e| e.into_inner());
         drop(g);
-        let r = self.finish(finished);
+        let r = self.finish(finished, finishing);
         drop(self.recorder_state.save_hold.read().unwrap_or_else(|e| e.into_inner()));
         let copy = match &r {
             Ok(m) => Ok(m.clone()),
@@ -606,6 +635,18 @@ impl Engine {
     /// status reads idle meanwhile, and a [`Engine::record_start`] is busy).
     pub fn recording_saving(&self) -> bool {
         self.recorder_state.saving.load(Ordering::SeqCst)
+    }
+
+    /// Whether the file of any stopped recording is still being written,
+    /// converted, recorded in the history or synced, whoever stopped it
+    /// ([`Engine::record_stop`], a reap, or a start that found one already
+    /// ended). The status reads idle meanwhile, so this is what a front end
+    /// checks before it exits; [`UiHost::recording_changed`] is called when
+    /// it turns false.
+    ///
+    /// [`UiHost::recording_changed`]: crate::UiHost::recording_changed
+    pub fn recording_finishing(&self) -> bool {
+        self.recorder_state.finishing.load(Ordering::SeqCst) > 0
     }
 
     /// For the app's `--smoke-test` only: while the returned guard lives, an
@@ -681,7 +722,11 @@ impl Engine {
                 };
                 (d.frame, None)
             }
-            CaptureTarget::Area { rect } => (*rect, None),
+            CaptureTarget::Area { rect } => {
+                validate_record_rect(rect)?;
+                crate::capture::check_on_display(rect, &bugle_platform::displays()?)?;
+                (*rect, None)
+            }
             CaptureTarget::Window { id, title, owner } => {
                 let w = self.resolve_window(*id, title.as_deref(), owner.as_deref())?;
                 (w.frame, Some(w))
@@ -739,9 +784,10 @@ impl Engine {
                 if req.mix_audio {
                     tracing::warn!("mix_audio applies to video recordings; a GIF has no audio");
                 }
-                let output = self.output_path(req.output.as_deref(), "gif", &vars);
+                let output = self.output_path(req.output.as_deref(), "gif", &vars)?;
                 let stop = Arc::new(AtomicBool::new(false));
                 let capture_done = Arc::new(AtomicBool::new(false));
+                let capped = Arc::new(OnceLock::new());
                 let fps = gif_fps;
                 let max_size = self.config.recordings.gif_max_size;
                 let max_secs = req.max_seconds;
@@ -749,17 +795,18 @@ impl Engine {
                 let out = output.clone();
                 let stop2 = stop.clone();
                 let done2 = capture_done.clone();
+                let capped2 = capped.clone();
                 let frames2 = frames.clone();
                 let window_id = window.as_ref().map(|w| w.id);
                 let times = cursor_events.then(|| frame_times.clone());
                 let handle = std::thread::Builder::new().name("bugle-gif".into()).spawn(move || {
-                    gif_loop(rect, window_id, fps, max_size, max_secs, show_cursor, stop2, done2, frames2, times, out)
+                    gif_loop(rect, window_id, fps, max_size, max_secs, show_cursor, stop2, done2, capped2, frames2, times, out)
                 })?;
-                (output, Backend::Gif { stop, capture_done, handle: Some(handle) })
+                (output, Backend::Gif { stop, capture_done, capped, handle: Some(handle) })
             }
             RecordingFormat::Mov | RecordingFormat::Mp4 => {
                 let wants_mp4 = req.format == RecordingFormat::Mp4;
-                let output = self.output_path(req.output.as_deref(), if wants_mp4 { "mp4" } else { "mov" }, &vars);
+                let output = self.output_path(req.output.as_deref(), if wants_mp4 { "mp4" } else { "mov" }, &vars)?;
                 let microphone = req.microphone || self.config.recordings.microphone;
                 let system_audio = req.system_audio || self.config.recordings.system_audio;
                 let highlight_clicks = req.highlight_clicks || self.config.recordings.highlight_clicks;
@@ -909,17 +956,18 @@ impl Engine {
                 _ => Err(anyhow!("no recording in progress")),
             };
         };
+        let finishing = FinishingGuard::new(self);
         drop(g);
-        self.finish(active)
+        self.finish(active, finishing)
     }
 
     /// Finalise `active`, just taken out of the slot, telling the UI host
     /// once it is idle (it can show that while an MP4 export runs) and again
-    /// once the file is done.
-    fn finish(&self, active: Active) -> Result<MediaItem> {
+    /// once the file is done (`finishing` does the latter).
+    fn finish(&self, active: Active, finishing: FinishingGuard<'_>) -> Result<MediaItem> {
         self.recording_changed();
         let r = self.finalize(active);
-        self.recording_changed();
+        drop(finishing);
         r
     }
 
@@ -943,14 +991,14 @@ impl Engine {
         // here, before anything is finalised) cannot have seen it: the
         // moment it was interrupted, or seen to exit while waited for.
         let mut video_ended_at = None;
-        // Why the stream recorder stopped capturing early, if it did: kept
-        // with the result, which a reaper may hand out long after.
+        // Why the recorder stopped capturing early, if it did: kept with
+        // the result, which a reaper may hand out long after.
         let mut stopped_early = None;
         if let Some(log) = active.events.as_mut() {
             log.stop();
         }
         let kind = match &mut active.backend {
-            Backend::Gif { stop, handle, .. } => {
+            Backend::Gif { stop, capped, handle, .. } => {
                 stop.store(true, Ordering::Relaxed);
                 let h = handle.take().ok_or_else(|| anyhow!("gif recorder already stopped"))?;
                 let n = match h.join().map_err(|_| anyhow!("gif thread panicked")).and_then(|r| r) {
@@ -963,6 +1011,7 @@ impl Engine {
                 if n == 0 {
                     bail!("no frames were captured");
                 }
+                stopped_early = capped.get().cloned();
                 MediaKind::Gif
             }
             Backend::Video { child, wants_mp4 } => {
@@ -1086,6 +1135,7 @@ fn gif_loop(
     show_cursor: bool,
     stop: Arc<AtomicBool>,
     capture_done: Arc<AtomicBool>,
+    capped: Arc<OnceLock<String>>,
     frames_counter: Arc<AtomicU64>,
     frame_times: Option<Arc<Mutex<Vec<f64>>>>,
     output: PathBuf,
@@ -1106,6 +1156,7 @@ fn gif_loop(
         }
         if let Some(why) = gif_cap_reason(bytes, start.elapsed().as_secs_f64()) {
             tracing::warn!("GIF recording stopped: {why}");
+            let _ = capped.set(why);
             break;
         }
         let now = Instant::now();
@@ -1140,13 +1191,22 @@ fn gif_loop(
     if frames.is_empty() {
         return Ok(0);
     }
-    let file = std::fs::File::create(&output)?;
-    let mut enc = GifEncoder::new_with_speed(std::io::BufWriter::new(file), 10);
+    let n = frames.len() as u64;
+    write_gif(&output, frames, fps).with_context(|| format!("could not save to {}", output.display()))?;
+    Ok(n)
+}
+
+fn write_gif(output: &Path, frames: Vec<RgbaImage>, fps: u32) -> Result<()> {
+    let mut file = std::io::BufWriter::new(std::fs::File::create(output)?);
+    let mut enc = GifEncoder::new_with_speed(&mut file, 10);
     enc.set_repeat(Repeat::Infinite)?;
     let delay = Delay::from_numer_denom_ms(1000, fps);
-    let n = frames.len() as u64;
     enc.encode_frames(frames.into_iter().map(move |f| Frame::from_parts(f, 0, 0, delay)))?;
-    Ok(n)
+    // Dropping the encoder writes the trailer; the flush after it is what
+    // reports a disk that filled up at the end.
+    drop(enc);
+    std::io::Write::flush(&mut file)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1206,7 +1266,7 @@ mod tests {
             done2.store(true, Ordering::Relaxed);
             finish()
         });
-        (Backend::Gif { stop: stop.clone(), capture_done: done, handle: Some(handle) }, stop)
+        (Backend::Gif { stop: stop.clone(), capture_done: done, capped: Default::default(), handle: Some(handle) }, stop)
     }
 
     fn wait_until(mut f: impl FnMut() -> bool) {
@@ -1261,6 +1321,39 @@ mod tests {
         assert!(gif_cap_reason(GIF_MAX_BYTES - 1, GIF_MAX_SECONDS - 0.1).is_none());
         assert!(gif_cap_reason(GIF_MAX_BYTES, 1.0).unwrap().contains("memory"));
         assert!(gif_cap_reason(0, GIF_MAX_SECONDS).unwrap().contains("length"));
+        assert_eq!(gif_cap_reason(GIF_MAX_BYTES, 1.0).unwrap(), "the GIF reached its 1 GiB memory limit");
+        assert_eq!(gif_cap_reason(0, GIF_MAX_SECONDS).unwrap(), "the GIF reached its 10 minute length limit");
+    }
+
+    /// A GIF that hit a limit was reported like one that ran to its end.
+    #[test]
+    fn a_capped_gif_says_it_stopped_early() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = engine_in(tmp.path());
+        for why in [None, gif_cap_reason(GIF_MAX_BYTES, 24.0)] {
+            let release = Arc::new(AtomicBool::new(false));
+            let out = tmp.path().join("capped.gif");
+            let backend = one_frame_gif(&out, release.clone());
+            if let (Backend::Gif { capped, .. }, Some(why)) = (&backend, &why) {
+                capped.set(why.clone()).unwrap();
+            }
+            engine.install(engine.idle_recorder().unwrap(), active(backend, out, None));
+            release.store(true, Ordering::Relaxed);
+            wait_until(|| engine.record_status().state == RecordingState::Finishing);
+            assert_eq!(engine.record_status().failure, why);
+            assert_eq!(engine.record_stop().unwrap().failure, why);
+            assert_eq!(engine.history.all().unwrap().last().unwrap().failure, why, "history keeps it");
+        }
+    }
+
+    #[test]
+    fn write_gif_ends_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("a.gif");
+        write_gif(&out, vec![RgbaImage::new(4, 4); 3], 10).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"GIF89a") && bytes.ends_with(&[0x3b]));
+        assert!(write_gif(&tmp.path().join("missing/a.gif"), vec![RgbaImage::new(4, 4)], 10).is_err());
     }
 
     #[test]
@@ -1403,6 +1496,8 @@ mod tests {
     struct Watcher {
         engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
         seen: Mutex<Vec<RecordingState>>,
+        /// `recording_finishing` at each of those calls.
+        finishing: Mutex<Vec<bool>>,
     }
 
     impl crate::UiHost for Watcher {
@@ -1415,8 +1510,9 @@ mod tests {
         fn recording_changed(&self) {
             // Called without the recorder locked: reading the status here
             // (as the app does, on its main thread) must not deadlock.
-            let state = self.engine.get().and_then(std::sync::Weak::upgrade).map(|e| e.record_status().state);
-            self.seen.lock().unwrap().push(state.expect("engine alive"));
+            let engine = self.engine.get().and_then(std::sync::Weak::upgrade).expect("engine alive");
+            self.seen.lock().unwrap().push(engine.record_status().state);
+            self.finishing.lock().unwrap().push(engine.recording_finishing());
         }
     }
 
@@ -1470,6 +1566,42 @@ mod tests {
         assert_eq!(seen()[3..], [RecordingState::Active, RecordingState::Idle, RecordingState::Idle]);
     }
 
+    /// Quitting between a stop and the end of its save lost the recording:
+    /// the status is idle then and nothing else said a save was running.
+    #[test]
+    fn a_stopped_recording_is_finishing_until_it_is_saved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (engine, watcher) = watched_engine(tmp.path());
+        let slow = |fail: bool| {
+            let (gate, wait) = std::sync::mpsc::channel::<()>();
+            let out = tmp.path().join("slow.gif");
+            let out2 = out.clone();
+            let (backend, _) = gif(Default::default(), move || {
+                wait.recv()?;
+                if fail {
+                    bail!("encoder failed");
+                }
+                RgbaImage::new(4, 4).save(&out2)?;
+                Ok(1)
+            });
+            engine.install(engine.idle_recorder().unwrap(), active(backend, out, None));
+            gate
+        };
+        for fail in [false, true] {
+            watcher.finishing.lock().unwrap().clear();
+            let gate = slow(fail);
+            assert!(!engine.recording_finishing(), "still capturing");
+            let e = engine.clone();
+            let stop = std::thread::spawn(move || e.record_stop());
+            wait_until(|| engine.record_status().state == RecordingState::Idle);
+            assert!(engine.recording_finishing(), "out of the slot, not saved yet");
+            gate.send(()).unwrap();
+            assert_eq!(stop.join().unwrap().is_err(), fail);
+            assert!(!engine.recording_finishing());
+            assert_eq!(*watcher.finishing.lock().unwrap(), [false, true, false], "the host hears it end");
+        }
+    }
+
     #[test]
     fn reaping_a_finished_recording_notifies_the_ui_host() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1481,6 +1613,7 @@ mod tests {
         wait_until(|| engine.record_status().state == RecordingState::Finishing);
         drop(engine.idle_recorder().unwrap());
         assert_eq!(*watcher.seen.lock().unwrap(), vec![RecordingState::Idle, RecordingState::Idle]);
+        assert_eq!(*watcher.finishing.lock().unwrap(), [true, false]);
     }
 
     #[test]
@@ -1504,6 +1637,7 @@ mod tests {
         assert_eq!(m.path, out);
         assert_eq!(engine.record_status().state, RecordingState::Idle);
         assert_eq!(*watcher.seen.lock().unwrap(), vec![RecordingState::Active, RecordingState::Idle, RecordingState::Idle]);
+        assert_eq!(*watcher.finishing.lock().unwrap(), [false, true, false]);
         assert_eq!(engine.history.all().unwrap().len(), 1);
         assert!(engine.record_reap().is_none());
 
@@ -1841,9 +1975,11 @@ mod tests {
     fn failed_mix_keeps_the_recording() {
         let tmp = tempfile::tempdir().unwrap();
         // A real AVFoundation failure: the track headers are intact but the
-        // sample data is cut off.
+        // sample data is cut off (an export has the headers first).
         let rec = tmp.path().join("cut.mp4");
-        two_tracks_with_video(&rec);
+        let source = tempfile::Builder::new().suffix(".mp4").tempfile().unwrap();
+        two_tracks_with_video(source.path());
+        bugle_platform::export_mp4(source.path(), &rec).unwrap();
         let full = std::fs::read(&rec).unwrap();
         std::fs::write(&rec, &full[..full.len() / 2]).unwrap();
         assert_eq!(audio_track_count(&rec).unwrap(), 2, "fixture must keep its track headers");

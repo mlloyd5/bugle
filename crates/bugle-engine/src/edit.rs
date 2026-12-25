@@ -867,19 +867,23 @@ fn video_frame_size(w: u32, h: u32, fit_box: Option<(u32, u32)>) -> (u32, u32) {
 /// rounding error is carried forward (each delay ends the frame at the
 /// rounded *ideal* end time), so many short frames do not drift, and no
 /// delay is below [`GIF_MIN_DELAY_CS`].
-struct GifSink<W: std::io::Write> {
+///
+/// The encoder owns its writer and only drops it, so the sink keeps a second
+/// handle on it (hence `Clone`) to see the last write through.
+struct GifSink<W: std::io::Write + Clone> {
     enc: GifEncoder<W>,
+    out: W,
     ideal_end: f64,
     written_cs: u64,
     size: (u32, u32),
     frames: usize,
 }
 
-impl<W: std::io::Write> GifSink<W> {
-    fn new(w: W) -> Result<Self> {
-        let mut enc = GifEncoder::new_with_speed(w, 10);
+impl<W: std::io::Write + Clone> GifSink<W> {
+    fn new(out: W) -> Result<Self> {
+        let mut enc = GifEncoder::new_with_speed(out.clone(), 10);
         enc.set_repeat(Repeat::Infinite)?;
-        Ok(Self { enc, ideal_end: 0.0, written_cs: 0, size: (0, 0), frames: 0 })
+        Ok(Self { enc, out, ideal_end: 0.0, written_cs: 0, size: (0, 0), frames: 0 })
     }
 
     /// The delay (centiseconds) of the next frame lasting `secs`.
@@ -899,18 +903,36 @@ impl<W: std::io::Write> GifSink<W> {
         Ok(())
     }
 
-    /// Frame size and the duration actually written, in seconds.
-    fn finish(self) -> Result<((u32, u32), f64)> {
+    /// End the file; the frame size and the duration actually written, in
+    /// seconds.
+    fn finish(mut self) -> Result<((u32, u32), f64)> {
         if self.frames == 0 {
             return Err(BugleError::Invalid("the edit produced no frames".into()).into());
         }
+        // Dropping the encoder writes the trailer; without a checked flush a
+        // disk that filled up at the end would go unnoticed.
+        drop(self.enc);
+        self.out.flush().context("writing the output file")?;
         Ok((self.size, self.written_cs as f64 / 100.0))
     }
 }
 
-fn create_gif_sink(path: &Path) -> Result<GifSink<std::io::BufWriter<std::fs::File>>> {
+/// A buffered file with more than one handle, for [`GifSink`].
+#[derive(Clone)]
+struct SharedFile(std::rc::Rc<std::cell::RefCell<std::io::BufWriter<std::fs::File>>>);
+
+impl std::io::Write for SharedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.borrow_mut().flush()
+    }
+}
+
+fn create_gif_sink(path: &Path) -> Result<GifSink<SharedFile>> {
     let file = std::fs::File::create(path).context("creating the output file")?;
-    GifSink::new(std::io::BufWriter::new(file))
+    GifSink::new(SharedFile(std::rc::Rc::new(std::cell::RefCell::new(std::io::BufWriter::new(file)))))
 }
 
 /// Whether two paths name the same existing file.
@@ -1180,7 +1202,7 @@ impl Engine {
         if let Some(l) = &req.label {
             vars.insert("label", l.clone());
         }
-        let out = fix_output_extension(self.output_path(req.output.as_deref(), target.extension(), &vars), target);
+        let out = fix_output_extension(self.output_path(req.output.as_deref(), target.extension(), &vars)?, target);
         if same_file(&src.path, &out) {
             return Err(BugleError::Invalid(format!("the output {} is the source; choose another path", out.display())).into());
         }
@@ -1661,6 +1683,28 @@ mod tests {
         assert_eq!(video_frame_size(1000, 2000, Some((1280, 720))), (360, 720));
         assert_eq!(video_frame_size(320, 240, Some((1280, 720))), (320, 240), "never upscaled");
         assert_eq!(video_frame_size(1, 1, None), (2, 2));
+    }
+
+    /// The encoder drops its writer without checking the last write.
+    #[test]
+    fn a_gif_that_cannot_be_flushed_is_an_error() {
+        #[derive(Clone)]
+        struct FullAtTheEnd;
+        impl std::io::Write for FullAtTheEnd {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("no space left"))
+            }
+        }
+        let mut sink = GifSink::new(FullAtTheEnd).unwrap();
+        sink.push(solid(4, 4, RED), 0.1).unwrap();
+        let e = format!("{:#}", sink.finish().unwrap_err());
+        assert!(e.contains("no space left"), "{e}");
+        // A real one is whole once finished, trailer included.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::fs::read(fixture_gif(dir.path())).unwrap().ends_with(&[0x3b]));
     }
 
     #[test]
