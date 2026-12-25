@@ -15,6 +15,7 @@ use crate::Engine;
 use anyhow::{anyhow, bail, Context, Result};
 use bugle_core::config::{S3Config, SyncDestination, SyncMode};
 use bugle_core::history::SyncRecord;
+use bugle_core::naming::{reserve_path, Reserved};
 use bugle_core::{BugleError, Config, MediaItem, MediaKind};
 use ring::{digest, hmac};
 use std::io::{Read, Seek, SeekFrom};
@@ -416,12 +417,14 @@ fn same_contents(a: &Path, b: &Path) -> bool {
 fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Naming) -> Result<SyncReport> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating sync folder {}", dir.display()))?;
     let label = folder_label(dir);
+    let mut _reserved = None;
+    let mut unique = |name: &str| -> Result<PathBuf> { Ok(_reserved.insert(unique_in_dir(dir, name)?).path().to_path_buf()) };
     let dest = match naming {
         Naming::Sidecar { name, replace } => {
             let exact = dir.join(name);
             let taken = exact.exists() && !is_same_file(&item.path, &exact);
             if taken && !replace && !same_contents(&item.path, &exact) {
-                unique_in_dir(dir, name)
+                unique(name)?
             } else {
                 exact
             }
@@ -431,7 +434,7 @@ fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Nam
                 item.synced_as = Some(file_name(&item.path)?.to_string());
                 return Ok(SyncReport::new("already there", label, item.path.clone(), None));
             }
-            unique_in_dir(dir, file_name(&item.path)?)
+            unique(file_name(&item.path)?)?
         }
     };
     // A move records it, and a relative `folder` would name another file from
@@ -460,26 +463,14 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
-/// `name`, or `name 2`, `name 3`, … when it is taken.
-fn unique_in_dir(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
+/// `name`, or `name 2`, `name 3`, … when it is taken; the name is taken
+/// (see [`reserve_path`]) until the file is copied or moved there.
+fn unique_in_dir(dir: &Path, name: &str) -> Result<Reserved> {
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (name, None),
+        Some((s, e)) if !s.is_empty() => (s, e),
+        _ => (name, ""),
     };
-    for n in 2..10_000 {
-        let candidate = match ext {
-            Some(e) => dir.join(format!("{stem} {n}.{e}")),
-            None => dir.join(format!("{stem} {n}")),
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{} {}", bugle_core::media_item::short_id(), name))
+    reserve_path(dir, stem, ext).with_context(|| format!("copying to {}", dir.join(name).display()))
 }
 
 /// Rename, falling back to copy + delete across volumes.
@@ -1233,6 +1224,37 @@ mod tests {
 
     const ACCESS: &str = "AKIAIOSFODNN7EXAMPLE";
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    /// Two files of the same name synced at once each get their own there.
+    #[test]
+    fn a_shared_folder_name_is_never_used_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        let synced: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8)
+                .map(|i| {
+                    let (from, shared) = (tmp.path().join(i.to_string()), &shared);
+                    s.spawn(move || {
+                        std::fs::create_dir(&from).unwrap();
+                        let path = from.join("shot.png");
+                        std::fs::write(&path, i.to_string()).unwrap();
+                        let mode = if i % 2 == 0 { SyncMode::Copy } else { SyncMode::Move };
+                        let mut m = MediaItem::new(MediaKind::Screenshot, &path);
+                        sync_to_folder(shared, mode, &mut m, &Naming::Local).unwrap();
+                        (i.to_string(), m.synced_as.unwrap())
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (text, name) in synced {
+            assert_eq!(std::fs::read_to_string(shared.join(&name)).unwrap(), text, "{name}");
+        }
+        // A copy that fails leaves no empty file.
+        let mut gone = MediaItem::new(MediaKind::Screenshot, tmp.path().join("gone.png"));
+        assert!(sync_to_folder(&shared, SyncMode::Copy, &mut gone, &Naming::Local).is_err());
+        assert!(!shared.join("gone.png").exists());
+    }
+
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     fn h(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

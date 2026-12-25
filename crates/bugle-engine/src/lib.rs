@@ -58,6 +58,37 @@ pub trait UiHost: Send + Sync {
     fn recording_changed(&self) {}
 }
 
+/// Where [`Engine::output_name`] puts a new file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutputName {
+    /// The file the request named; one already there is replaced.
+    Given(PathBuf),
+    /// A file named by the template, numbered when the name is taken.
+    New { dir: PathBuf, stem: String },
+}
+
+impl OutputName {
+    pub(crate) fn dir(&self) -> &Path {
+        match self {
+            OutputName::Given(p) => p.parent().unwrap_or(Path::new("/")),
+            OutputName::New { dir, .. } => dir,
+        }
+    }
+
+    /// The path to write. A new name is taken with an empty file until the
+    /// real one replaces it, and freed when the guard is dropped before that.
+    pub(crate) fn reserve(self, ext: &str) -> Result<(PathBuf, Option<naming::Reserved>)> {
+        match self {
+            OutputName::Given(p) => Ok((p, None)),
+            OutputName::New { dir, stem } => {
+                let r = naming::reserve_path(&dir, &stem, ext)
+                    .with_context(|| format!("could not save to {}", dir.join(format!("{stem}.{ext}")).display()))?;
+                Ok((r.path().to_path_buf(), Some(r)))
+            }
+        }
+    }
+}
+
 /// Why a `pick_window` target fails outside the menu-bar app.
 pub const NO_UI_HOST_PICK: &str = "target kind=pick_window needs the Bugle menu-bar app or a terminal: start the Agent API \
      from its menu (or `bugle-app --serve`) instead of `bugle serve` / `bugle mcp`, run `bugle capture pick-window`, or pass \
@@ -157,7 +188,7 @@ impl Engine {
     /// Where a new file should go, honouring an explicit output path; its
     /// folder is created. Always absolute: the path is recorded in history,
     /// where a relative one would name another file from another directory.
-    pub fn output_path(&self, output: Option<&str>, ext: &str, vars: &HashMap<&str, String>) -> Result<PathBuf> {
+    pub(crate) fn output_name(&self, output: Option<&str>, vars: &HashMap<&str, String>) -> Result<OutputName> {
         let create = |dir: &Path| std::fs::create_dir_all(dir).with_context(|| format!("could not create the folder {}", dir.display()));
         let dir = match output {
             Some(o) => {
@@ -166,7 +197,7 @@ impl Engine {
                     if let Some(parent) = p.parent() {
                         create(parent)?;
                     }
-                    return Ok(p);
+                    return Ok(OutputName::Given(p));
                 }
                 p
             }
@@ -175,7 +206,7 @@ impl Engine {
         let (sub, stem) = naming::render_relative(&self.config.general.filename_template, vars)?;
         let dir = dir.join(sub);
         create(&dir)?;
-        Ok(naming::unique_path(&dir, &stem, ext))
+        Ok(OutputName::New { dir, stem })
     }
 
     /// Encode and save an image, sync it (see `[sync]`), record it in history.
@@ -201,14 +232,17 @@ impl Engine {
     ) -> Result<MediaItem> {
         let asked = choose_image_format(format.into(), self.config.screenshots.format, output);
         let format = format_that_fits(asked, img.width(), img.height());
-        let mut path = self.output_path(output, format.extension(), vars)?;
-        if format != asked && format_from_extension(&path) == Some(asked) {
+        let name = match self.output_name(output, vars)? {
             // The request named `x.webp`: an `x.png` already there may be the
             // very image this one was made from, so it is not replaced.
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            path = naming::unique_path(path.parent().unwrap_or(Path::new("/")), &stem, format.extension());
-        }
-        let path = match_extension(path, format);
+            OutputName::Given(p) if format != asked && format_from_extension(&p) == Some(asked) => OutputName::New {
+                dir: p.parent().unwrap_or(Path::new("/")).to_path_buf(),
+                stem: p.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            },
+            OutputName::Given(p) => OutputName::Given(match_extension(p, format)),
+            new => new,
+        };
+        let (path, _reserved) = name.reserve(format.extension())?;
         encode_to_path(img, format, quality, &path).with_context(|| format!("could not save to {}", path.display()))?;
         let mut m = MediaItem::new(kind, &path).with_size(img.width(), img.height());
         m.label = label;
@@ -985,24 +1019,52 @@ mod tests {
         let (dir, mut engine) = temp_engine();
         let vars = HashMap::new();
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(engine.output_path(Some("rel.png"), "png", &vars).unwrap(), cwd.join("rel.png"));
-        assert_eq!(engine.output_path(Some("./rel.png"), "png", &vars).unwrap(), cwd.join("rel.png"));
-        assert!(engine.output_path(Some(""), "png", &vars).is_err());
+        assert_eq!(engine.output_name(Some("rel.png"), &vars).unwrap(), OutputName::Given(cwd.join("rel.png")));
+        assert_eq!(engine.output_name(Some("./rel.png"), &vars).unwrap(), OutputName::Given(cwd.join("rel.png")));
+        assert!(engine.output_name(Some(""), &vars).is_err());
 
         engine.config.general.filename_template = "{year}/{nope}/shot".into();
         let year = chrono::Local::now().format("%Y").to_string();
         let out = dir.path().join("out");
-        assert_eq!(engine.output_path(None, "png", &vars).unwrap(), out.join(&year).join("shot.png"));
+        let shot = |dir: &Path| OutputName::New { dir: dir.join(&year), stem: "shot".into() };
+        assert_eq!(engine.output_name(None, &vars).unwrap(), shot(&out));
         assert!(out.join(&year).is_dir());
         let other = dir.path().join("other");
         std::fs::create_dir(&other).unwrap();
-        assert_eq!(engine.output_path(other.to_str(), "png", &vars).unwrap(), other.join(&year).join("shot.png"));
+        assert_eq!(engine.output_name(other.to_str(), &vars).unwrap(), shot(&other));
         let m = save_plain(&engine, &RgbaImage::new(2, 2), None).unwrap();
         assert_eq!(m.path, out.join(&year).join("shot.png"));
 
         engine.config.general.filename_template = "../shot".into();
         let e = save_plain(&engine, &RgbaImage::new(2, 2), None).unwrap_err();
         assert!(matches!(e.downcast_ref::<BugleError>(), Some(BugleError::Invalid(_))), "{e:#}");
+    }
+
+    /// The template's time has whole seconds, so captures in the same second
+    /// want the same name: each must still get a file of its own.
+    #[test]
+    fn captures_at_the_same_time_do_not_share_a_file() {
+        let (dir, mut engine) = temp_engine();
+        engine.config.general.filename_template = "shot".into();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for output in [None, folder.to_str()] {
+            let saved: Vec<MediaItem> = std::thread::scope(|s| {
+                let saves: Vec<_> = (1..=12u32).map(|w| (w, &engine)).map(|(w, e)| s.spawn(move || save_plain(e, &RgbaImage::new(w, 1), output).unwrap())).collect();
+                saves.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for m in &saved {
+                assert_eq!(image::image_dimensions(&m.path).unwrap().0, m.width.unwrap(), "{} holds another capture", m.path.display());
+            }
+            let in_dir = saved[0].path.parent().unwrap();
+            assert_eq!(names(in_dir).iter().filter(|n| n.ends_with(".png")).count(), 12);
+        }
+
+        // A save that fails gives its name back.
+        let before = names(&folder);
+        let e = engine.save_image(&RgbaImage::new(0, 0), MediaKind::Screenshot, ImageFormat::Png, 90, folder.to_str(), &HashMap::new(), None, None, None);
+        assert!(e.is_err());
+        assert_eq!(names(&folder), before);
     }
 
     #[test]

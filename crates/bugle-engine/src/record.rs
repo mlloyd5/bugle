@@ -104,6 +104,9 @@ struct Active {
     started: Instant,
     started_at: chrono::DateTime<chrono::Utc>,
     output: PathBuf,
+    /// Keeps the name of `output` (unless the request gave it) while
+    /// nothing is written there; frees it when nothing ever is.
+    _reserved: Option<bugle_core::naming::Reserved>,
     label: Option<String>,
     source: String,
     backend: Backend,
@@ -779,12 +782,15 @@ impl Engine {
         } else {
             None
         };
-        let (output, backend) = match req.format {
+        // A new name is taken now and written minutes later (a GIF only when
+        // it stops): nothing else may save there meanwhile.
+        let name = self.output_name(req.output.as_deref(), &vars)?;
+        let (output, reserved, backend) = match req.format {
             RecordingFormat::Gif => {
                 if req.mix_audio {
                     tracing::warn!("mix_audio applies to video recordings; a GIF has no audio");
                 }
-                let output = self.output_path(req.output.as_deref(), "gif", &vars)?;
+                let (output, reserved) = name.reserve("gif")?;
                 let stop = Arc::new(AtomicBool::new(false));
                 let capture_done = Arc::new(AtomicBool::new(false));
                 let capped = Arc::new(OnceLock::new());
@@ -802,11 +808,10 @@ impl Engine {
                 let handle = std::thread::Builder::new().name("bugle-gif".into()).spawn(move || {
                     gif_loop(rect, window_id, fps, max_size, max_secs, show_cursor, stop2, done2, capped2, frames2, times, out)
                 })?;
-                (output, Backend::Gif { stop, capture_done, capped, handle: Some(handle) })
+                (output, reserved, Backend::Gif { stop, capture_done, capped, handle: Some(handle) })
             }
             RecordingFormat::Mov | RecordingFormat::Mp4 => {
                 let wants_mp4 = req.format == RecordingFormat::Mp4;
-                let output = self.output_path(req.output.as_deref(), if wants_mp4 { "mp4" } else { "mov" }, &vars)?;
                 let microphone = req.microphone || self.config.recordings.microphone;
                 let system_audio = req.system_audio || self.config.recordings.system_audio;
                 let highlight_clicks = req.highlight_clicks || self.config.recordings.highlight_clicks;
@@ -832,6 +837,7 @@ impl Engine {
                 }
                 let both_tracks = use_sck && microphone && system_audio;
                 let audio = audio_pass(&self.config.recordings, &self.recording_levels(), req, both_tracks)?;
+                let (output, reserved) = name.reserve(if wants_mp4 { "mp4" } else { "mov" })?;
                 if use_sck {
                     // AVAssetWriter writes the MP4 container directly; a .mov
                     // request is remuxed on stop.
@@ -851,7 +857,7 @@ impl Engine {
                     if let Some(w) = rec.warnings() {
                         tracing::warn!("{w}");
                     }
-                    (output, Backend::Sck { rec: Some(rec), wants_mov: !wants_mp4, audio })
+                    (output, reserved, Backend::Sck { rec: Some(rec), wants_mov: !wants_mp4, audio })
                 } else {
                     let tmp_mov = if wants_mp4 { temp_path(&output, "mov") } else { output.clone() };
                     let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
@@ -878,6 +884,11 @@ impl Engine {
                     if let Some(s) = req.max_seconds {
                         cmd.arg("-V").arg(format!("{}", s.max(1.0) as u64));
                     }
+                    if reserved.is_some() {
+                        // It writes a file of its own; the stream recorder
+                        // clears the name itself.
+                        let _ = std::fs::remove_file(&output);
+                    }
                     cmd.arg(&tmp_mov);
                     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
                     let mut child = cmd.spawn().context("starting screencapture")?;
@@ -897,7 +908,7 @@ impl Engine {
                     if system_audio {
                         tracing::warn!("system audio capture is not supported by the screencapture backend; recording without it");
                     }
-                    (output, Backend::Video { child, wants_mp4 })
+                    (output, reserved, Backend::Video { child, wants_mp4 })
                 }
             }
         };
@@ -922,6 +933,7 @@ impl Engine {
             started: Instant::now(),
             started_at: Utc::now(),
             output,
+            _reserved: reserved,
             label: req.label.clone(),
             source,
             backend,
@@ -1220,6 +1232,7 @@ mod tests {
             started: Instant::now(),
             started_at: Utc::now(),
             output,
+            _reserved: None,
             label: None,
             source: "test".into(),
             backend,
@@ -1475,6 +1488,32 @@ mod tests {
         assert_eq!(items[0].path, out);
         assert_eq!(items[0].width, Some(4));
         assert_eq!(engine.record_status().state, RecordingState::Idle);
+    }
+
+    /// A GIF is written when it stops: until then its name is taken, and it
+    /// is free again when nothing was captured.
+    #[test]
+    fn a_recordings_name_is_taken_until_it_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(tmp.path());
+        engine.config.general.filename_template = "clip".into();
+        let start = |frames: u64| {
+            let (out, reserved) = engine.output_name(None, &HashMap::new()).unwrap().reserve("gif").unwrap();
+            let backend = if frames == 0 { gif(Default::default(), || Ok(0)).0 } else { one_frame_gif(&out, Default::default()) };
+            let a = Active { _reserved: reserved, ..active(backend, out.clone(), None) };
+            engine.install(engine.idle_recorder().unwrap(), a);
+            out
+        };
+        let out = start(1);
+        let (other, reserved) = engine.output_name(None, &HashMap::new()).unwrap().reserve("gif").unwrap();
+        assert_eq!(other, out.with_file_name("clip 2.gif"));
+        drop(reserved);
+        assert_eq!(engine.record_stop().unwrap().path, out);
+        assert!(file_nonempty(&out) && !other.exists());
+
+        assert_eq!(start(0), other);
+        assert!(engine.record_stop().is_err());
+        assert!(!other.exists());
     }
 
     #[test]

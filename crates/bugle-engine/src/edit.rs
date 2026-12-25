@@ -35,7 +35,7 @@
 //! history item).
 
 use crate::cursor_fx::{match_click_zooms, zoom_clicks, ClickZoom, Effects, MAX_ZOOM, MIN_ZOOM};
-use crate::Engine;
+use crate::{Engine, OutputName};
 use anyhow::{anyhow, Context, Result};
 use bugle_core::config::RecordingConfig;
 use bugle_core::{BugleError, EventTrack, MediaItem, MediaKind};
@@ -1202,18 +1202,21 @@ impl Engine {
         if let Some(l) = &req.label {
             vars.insert("label", l.clone());
         }
-        let out = fix_output_extension(self.output_path(req.output.as_deref(), target.extension(), &vars)?, target);
-        if same_file(&src.path, &out) {
-            return Err(BugleError::Invalid(format!("the output {} is the source; choose another path", out.display())).into());
+        let mut name = self.output_name(req.output.as_deref(), &vars)?;
+        if let OutputName::Given(out) = &mut name {
+            *out = fix_output_extension(std::mem::take(out), target);
+            if same_file(&src.path, out) {
+                return Err(BugleError::Invalid(format!("the output {} is the source; choose another path", out.display())).into());
+            }
         }
         let _slot = self.edit_slots.acquire()?;
-        let dir = out.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = &name.dir().to_path_buf();
         // Clear what killed edits left here, then hold the folder's edit lock
         // (or, without it, keep the files passed to `keep_fresh` fresh)
         // until the temporary files below are gone (dropped before it: they
         // are declared after it), so no sweep removes them meanwhile. Their
         // names must keep matching `staging::is_edit_temp_name`.
-        bugle_platform::staging::sweep_beside(&out);
+        bugle_platform::staging::sweep_beside(&dir.join("edit"));
         let edit_guard = bugle_platform::staging::guard_edit(dir);
         // Reserve a name beside the output, then let the writer create the
         // file itself so it gets normal permissions (tempfile's are 0600).
@@ -1328,6 +1331,9 @@ impl Engine {
                 (w, h, d, segs)
             }
         };
+        // A new name is taken only now: an edit that is killed leaves nothing,
+        // and one that ends meanwhile gets a name of its own.
+        let (out, _reserved) = name.reserve(target.extension())?;
         // On failure the error owns the temporary path: dropped here (the file
         // removed) rather than carried out, past the edit lock, in the error.
         tmp.persist(&out).map_err(|e| e.error).with_context(|| format!("moving the export to {}", out.display()))?;
