@@ -777,9 +777,7 @@ default button is never pressed (observed with synthetic delivery and
 reproduced on a bare panel; a hardware Return was not checked). A
 change applies to the next recordings, from the menu, hotkeys or the in-app
 API alike (`Engine::set_recording_levels`), and is written back to
-`[recordings]` with `toml_edit`, replacing only that key so the rest of the
-file and its comments stay put (through a temp file and a rename, following
-a symlinked config). Levels need both a microphone and a system-audio
+`[recordings]` by the shared config writer (below). Levels need both a microphone and a system-audio
 track; when `[recordings]` (microphone, system_audio, backend) or the macOS
 version rule that out, a disabled first line says what is missing. With `[general] system_notifications`,
 `notifications.rs` also posts to Notification Center from `App::toast` /
@@ -801,6 +799,57 @@ completes, delivered or not (a no-op when the center moved it), or as soon as
 the attachment fails; `post` removes it when the shim skips the post. As a
 backstop each post sweeps copies older than 10 minutes, and every launch sweeps
 all of them, whatever the switch.
+
+**Settings and first run.** *Settings…* opens one native window whose
+content is data: `settings.rs` turns the config and what macOS reports
+(permissions, login item, enabled system shortcuts) into JSON, the shim
+(`shim/settings.m`) draws it with standard controls and reports what the user
+does as (row id, value) pairs, and `settings.rs` maps those to edits of config
+keys. Neither side keeps settings of its own: the file is written, read back and
+shown. All writes (this window, *Audio Levels*, the Agent API token) go through
+`config_edit::set`: only the given keys change, comments stay, the result must
+load as a `Config` before it replaces the file (through a temp file and a
+rename, following a symlink), a missing file starts as `config.example.toml`,
+and a file Bugle creates, or puts a token in, is readable by its owner only.
+`settings_window.rs` puts a changed config into effect, whether the window
+or a text editor changed it (the 1 s tick compares the file's time and size,
+and reads it once two ticks saw the same, not halfway through a save):
+it builds a new `Engine` and swaps it in, together with what the app had taken
+from the old config. The worker gets the engine with each action. While the
+old engine holds a recording, a save or a capture, or serves the Agent API, the
+swap waits and the window says what for; hotkeys never wait. *Relaunch Bugle*
+starts a shell that waits for this process to end and opens the app again
+(`relaunch.rs`); it is refused, with the reason, during a recording, save,
+capture or export, while an editor has unsaved changes and while the video
+editor is open.
+
+A shortcut field takes the next key press itself: Bugle's own hotkeys are let
+go meanwhile (`shortcuts.rs`). Clashes are marked with two bindings on the same
+keys and with the enabled system shortcuts (`CopySymbolicHotKeys`, read only).
+
+The welcome view is a section of the same window without a toolbar. It opens on
+the first launch (no config, no history and no `welcome-shown` marker beside the
+history) and whenever Screen Recording is missing at launch. Nothing is requested
+at launch; the view's buttons do that. `App::permitted` checks the permission
+before each capture and recording (and Accessibility before a scrolling capture),
+ahead of any picker, and opens the view when it is missing. A running process
+may keep getting the old answer about Screen Recording after the user allows it;
+other apps' window titles becoming readable is taken as the sign that only a
+relaunch is missing.
+
+A config that does not load shows an alert with the parse error (*Open Config
+File*, *Quit*, *Use Defaults This Time*). From the bundle, `applog.rs` also
+logs to `~/Library/Logs/Bugle/bugle.log` (owner only, 1 MB, one older file
+`bugle.previous.log`), panics included; tokens and keys are not logged, and a
+mistake in the config is logged by its line number, without quoting the line.
+Starting the Agent API from the app with no `[api] token` makes a random one,
+saves it (taking the token out of the file gets a new one at the next start) and offers *Copy Agent API Token* while the API runs (`api_token.rs`).
+
+The settings step of `--smoke-test` (`settings_smoke.rs`) uses a config of its
+own and made-up permission states: it operates the window's controls, checks the
+file, the window and the config in effect after each, and checks and photographs
+every section and the welcome view in both appearances. It registers no hotkey,
+opens no System Settings pane and requests no permission.
 
 The status-bar glyph is a signed distance field (`icon/glyph.rs`) that scales
 its stroke widths with the render size, so the same drawing serves the 36 px

@@ -40,6 +40,8 @@ pub enum Target {
     MarkupEditor = 1,
     /// The open text prompt.
     Prompt = 2,
+    /// The Settings window.
+    Settings = 3,
 }
 
 /// A rectangle in window coordinates.

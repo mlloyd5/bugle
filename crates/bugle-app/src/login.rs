@@ -16,11 +16,13 @@ pub const MENU_ID: &str = "login_item";
 pub const TITLE: &str = "Open at Login";
 pub const TITLE_NEEDS_APPROVAL: &str = "Open at Login (needs approval)";
 const APPROVAL_HINT: &str = "Allow Bugle in System Settings → General → Login Items";
-const MOVE_HINT: &str = "Open at Login: move Bugle to your Applications folder first, then open it from there";
+const TEMPORARY_HINT: &str = "Open at Login: move Bugle to your Applications folder and open it from there first";
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
 pub struct LoginMenu {
     pub item: CheckMenuItem,
+    /// What macOS last said.
+    status: LoginItemStatus,
     last_refresh: Instant,
 }
 
@@ -31,7 +33,7 @@ impl LoginMenu {
             return None;
         }
         let item = CheckMenuItem::with_id(MENU_ID, TITLE, true, false, None);
-        let mut menu = Self { item, last_refresh: Instant::now() };
+        let mut menu = Self { item, status: LoginItemStatus::NotRegistered, last_refresh: Instant::now() };
         let status = menu.sync();
         tracing::debug!("open at login: {status:?}");
         Some(menu)
@@ -44,6 +46,11 @@ impl LoginMenu {
         }
     }
 
+    /// The status as of the last read, a few seconds old at most.
+    pub fn status(&self) -> LoginItemStatus {
+        self.status
+    }
+
     /// Acts on a click: unregister when enabled, send the user to System
     /// Settings when approval is pending, register otherwise. Returns a hint
     /// to show when the user still has to approve the item, or to move the
@@ -52,10 +59,11 @@ impl LoginMenu {
         let result = match login_item::status() {
             LoginItemStatus::Enabled => login_item::set_enabled(false).map(|_| None),
             LoginItemStatus::RequiresApproval => Ok(Some(())),
-            // The login item would point there after the disk image is gone.
-            _ if login_item::in_temporary_location() => {
+            // macOS would remember a place that is gone after the next eject
+            // or restart.
+            _ if bugle_platform::settings::temporary_location() => {
                 self.sync();
-                return Ok(Some(MOVE_HINT.to_string()));
+                return Ok(Some(TEMPORARY_HINT.to_string()));
             }
             _ => match login_item::set_enabled(true) {
                 Ok(LoginItemStatus::RequiresApproval) => Ok(Some(())),
@@ -84,6 +92,7 @@ impl LoginMenu {
         let status = login_item::status();
         self.item.set_checked(status.is_enabled());
         self.item.set_text(title(status));
+        self.status = status;
         status
     }
 }

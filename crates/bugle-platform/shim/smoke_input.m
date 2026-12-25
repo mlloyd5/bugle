@@ -23,7 +23,7 @@
 #include "shim.h"
 
 // Targets. Mirrored in src/smoke_input.rs.
-enum { TARGET_VIDEO_EDITOR = 0, TARGET_MARKUP_EDITOR = 1, TARGET_PROMPT = 2 };
+enum { TARGET_VIDEO_EDITOR = 0, TARGET_MARKUP_EDITOR = 1, TARGET_PROMPT = 2, TARGET_SETTINGS = 3 };
 // Mouse phases. Mirrored in src/smoke_input.rs.
 enum { PHASE_DOWN = 0, PHASE_DRAG = 1, PHASE_UP = 2 };
 
@@ -40,6 +40,7 @@ static NSWindow *target_window(int32_t target) {
         case TARGET_VIDEO_EDITOR: w = bugle_video_editor_window(); break;
         case TARGET_MARKUP_EDITOR: w = bugle_markup_editor_front_window(); break;
         case TARGET_PROMPT: w = bugle_prompt_window(); break;
+        case TARGET_SETTINGS: w = bugle_settings_window(); break;
         default: break;
     }
     return w.isVisible ? w : nil;

@@ -18,7 +18,10 @@ pub enum Command {
     EditLatest,
     OpenFolder,
     ToggleApi,
+    /// Open the Settings window (`preferences` in `[hotkeys]`).
     Preferences,
+    About,
+    CheckForUpdates,
     Quit,
 }
 
@@ -38,6 +41,8 @@ pub struct Entry {
 #[derive(Debug)]
 pub enum Slot {
     Item(Entry),
+    /// A plain item without a `[hotkeys]` name.
+    Unbound(Entry),
     Separator,
     /// The *Recent Captures* submenu, filled at run time; not bindable.
     Recent,
@@ -51,6 +56,10 @@ pub enum Slot {
 
 const fn item(name: &'static str, label: &'static str, command: Command) -> Slot {
     Slot::Item(Entry { name, label, command, menu_key: None })
+}
+
+const fn unbound(name: &'static str, label: &'static str, command: Command) -> Slot {
+    Slot::Unbound(Entry { name, label, command, menu_key: None })
 }
 
 /// The status menu, top to bottom.
@@ -75,9 +84,11 @@ pub const MENU: &[Slot] = &[
     item("open_folder", "Open History Folder", Command::OpenFolder),
     Slot::Separator,
     item("toggle_api", "Start Agent API", Command::ToggleApi),
-    item("preferences", "Preferences…", Command::Preferences),
+    Slot::Item(Entry { name: "preferences", label: "Settings…", command: Command::Preferences, menu_key: Some("cmd+,") }),
     Slot::OpenAtLogin,
     Slot::Separator,
+    unbound("about", "About Bugle", Command::About),
+    unbound("check_for_updates", "Check for Updates…", Command::CheckForUpdates),
     Slot::Item(Entry { name: "quit", label: "Quit Bugle", command: Command::Quit, menu_key: Some("cmd+q") }),
 ];
 
@@ -91,6 +102,19 @@ pub fn entries() -> impl Iterator<Item = &'static Entry> {
 
 pub fn find(name: &str) -> Option<&'static Entry> {
     entries().find(|e| e.name == name)
+}
+
+/// The entry of the menu item with this id, bindable or not.
+pub fn by_id(id: &str) -> Option<&'static Entry> {
+    MENU.iter().find_map(|s| match s {
+        Slot::Item(e) | Slot::Unbound(e) if e.name == id => Some(e),
+        _ => None,
+    })
+}
+
+/// What the menu calls `action`.
+pub fn label(action: Action) -> &'static str {
+    entries().find(|e| e.command == Command::Run(action)).map_or("Bugle", |e| e.label)
 }
 
 /// `(name, binding)` pairs from `[hotkeys]`: the named fields first, then any
@@ -176,10 +200,17 @@ mod tests {
             Action::SyncLatest,
         ] {
             assert!(entries().any(|e| e.command == Command::Run(a)), "{a:?} has no menu entry");
+            // Error messages start with it, so not the Rust name.
+            assert_eq!(find(entries().find(|e| e.command == Command::Run(a)).unwrap().name).unwrap().label, label(a));
         }
         for c in [Command::AnnotateLatest, Command::EditLatest, Command::OpenFolder, Command::ToggleApi, Command::Preferences, Command::Quit] {
             assert!(entries().any(|e| e.command == c), "{c:?} has no menu entry");
         }
+        for (id, c) in [("about", Command::About), ("check_for_updates", Command::CheckForUpdates), ("quit", Command::Quit)] {
+            assert_eq!(by_id(id).map(|e| e.command), Some(c));
+        }
+        assert!(find("about").is_none(), "not a [hotkeys] name");
+        assert_eq!(label(Action::OcrLatest), "OCR Latest");
         assert_eq!(MENU.iter().filter(|s| matches!(s, Slot::Recent)).count(), 1);
         assert_eq!(MENU.iter().filter(|s| matches!(s, Slot::AudioLevels)).count(), 1);
     }

@@ -31,7 +31,8 @@ use std::time::{Duration, Instant};
 pub(crate) fn smoke(proxy: &Proxy) -> bool {
     let mut checks = Checks::default();
     type Step = fn(&Proxy, &mut Checks);
-    let steps: [(&str, Step); 3] = [("video editor", video_editor), ("markup editor", markup_editor), ("prompt", prompt)];
+    let steps: [(&str, Step); 4] =
+        [("video editor", video_editor), ("markup editor", markup_editor), ("prompt", prompt), ("settings", crate::settings_smoke::settings)];
     for (name, step) in steps {
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(proxy, &mut checks)));
         if let Err(panic) = run {
@@ -53,13 +54,13 @@ pub(crate) fn smoke(proxy: &Proxy) -> bool {
 }
 
 #[derive(Default)]
-struct Checks {
+pub(crate) struct Checks {
     passed: usize,
     failed: usize,
 }
 
 impl Checks {
-    fn check(&mut self, what: &str, ok: bool, saw: impl Display) {
+    pub(crate) fn check(&mut self, what: &str, ok: bool, saw: impl Display) {
         if ok {
             self.passed += 1;
         } else {
@@ -69,13 +70,13 @@ impl Checks {
     }
 
     /// A step that could not run: a failed check.
-    fn skipped(&mut self, what: &str, why: impl Display) {
+    pub(crate) fn skipped(&mut self, what: &str, why: impl Display) {
         self.check(what, false, format!("skipped: {why}"));
     }
 }
 
 /// Ask `f` every 50 ms until it gives something or `within` is over.
-fn poll<T>(within: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+pub(crate) fn poll<T>(within: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
     let t0 = Instant::now();
     loop {
         if let Some(v) = f() {
