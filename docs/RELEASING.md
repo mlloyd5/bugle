@@ -8,7 +8,9 @@ build carries the builder's home folder in its panic messages, and only the host
 Before the first merge to `main` with the site in it, in the repository's Settings:
 
 * **Pages → Source: GitHub Actions**, or the *Site* workflow fails. If it already did, start it again with
-  `gh workflow run Site`.
+  `gh workflow run Site`. From then on every merge that touches the page or the guide publishes them. For the first
+  release that is before there is anything to download, so go through the steps below without a long break.
+* The bundle id is final. See [below](#the-bundle-id).
 * **Private vulnerability reporting: on**, in the security section. [`SECURITY.md`](../SECURITY.md) sends people there.
 
 ## Steps
@@ -25,7 +27,7 @@ Before the first merge to `main` with the site in it, in the repository's Settin
    recording.
 8. Open <https://mlloyd5.github.io/bugle/> and check that it is up, then publish the draft. *Check for Updates…* and the web page's download button go to the latest published release.
 
-A tag that does not match the version in `Cargo.toml`, or has no changelog section, stops the workflow.
+A tag that does not match the version in `Cargo.toml`, or has no changelog section with a date, stops the workflow.
 
 ## Signing and notarization
 

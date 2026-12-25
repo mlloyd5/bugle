@@ -351,9 +351,13 @@ fn run_action(engine: &Engine, action: Action, proxy: &Proxy) -> Result<Option<N
             }
             bugle_platform::clipboard_write_text(&text)?;
             let first = text.lines().next().unwrap_or("").to_string();
+            let (title, subtitle) = match r.truncated {
+                false => (format!("OCR copied ({} lines)", r.lines.len().max(text.lines().count())), first),
+                true => ("OCR copied, but the end is missing".into(), "The answer was cut off. Raise max_tokens of the AI provider in the config file.".into()),
+            };
             Ok(Some(Notice {
-                title: format!("OCR copied ({} lines)", r.lines.len().max(text.lines().count())),
-                subtitle: first,
+                title,
+                subtitle,
                 thumb: None,
                 open: Some(media.path.clone()),
             }))
@@ -864,10 +868,17 @@ impl App {
         self.record_running = false;
         // Before the notice below, which `send` would take off screen again.
         // As a panel it stays hidden until the new recording is over.
+        let mut overtaken = None;
         if let Some(next) = self.record_next.take() {
-            // A setting changed during the recording counts from this one on.
-            self.apply_pending();
-            self.send(next, true);
+            // An Agent API caller may have started one meanwhile: the picker
+            // would be in its picture, for an area nothing could record.
+            if self.engine.record_status().state == RecordingState::Idle {
+                // A setting changed during the recording counts from this one on.
+                self.apply_pending();
+                self.send(next, true);
+            } else {
+                overtaken = Some(next);
+            }
         }
         match result {
             Ok(Some(n)) if self.quick_show(action, &n) => {
@@ -876,6 +887,9 @@ impl App {
             Ok(Some(n)) => self.toast(&n),
             Ok(None) => {}
             Err(e) => self.toast_error(&format!("{}: {e}", commands::label(action))),
+        }
+        if let Some(next) = overtaken {
+            self.toast_error(&format!("{}: another recording has started", commands::label(next)));
         }
         self.quick_after_action();
         self.refresh_recent();

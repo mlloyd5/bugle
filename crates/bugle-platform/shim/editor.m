@@ -626,7 +626,7 @@ static NSUInteger line_count(NSString *s) {
     NSString *flat = [[s stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
         stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
     NSDictionary *attrs = @{NSFontAttributeName : f.font};
-    CGFloat widest = [f.placeholderString sizeWithAttributes:attrs].width;
+    CGFloat widest = s.length ? 0 : [f.placeholderString sizeWithAttributes:attrs].width;
     for (NSString *line in [flat componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
         widest = MAX(widest, [line sizeWithAttributes:attrs].width);
     }
@@ -677,7 +677,11 @@ static NSUInteger line_count(NSString *s) {
     f.bordered = NO;
     f.bezeled = NO;
     f.drawsBackground = YES;
-    f.backgroundColor = [NSColor colorWithWhite:0 alpha:0.35];
+    // Behind the text a tone it stands out from, whatever the picture has.
+    NSColor *rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    BOOL light = rgb && 0.299 * rgb.redComponent + 0.587 * rgb.greenComponent + 0.114 * rgb.blueComponent > 0.6;
+    f.backgroundColor = light ? [NSColor colorWithWhite:0 alpha:0.5] : [NSColor colorWithWhite:1 alpha:0.75];
+    f.appearance = [NSAppearance appearanceNamed:light ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     f.focusRingType = NSFocusRingTypeNone;
     f.placeholderString = @"Type; ⇧↩ new line, ↩ done";
     // Several lines, each as long as it is typed: the renderer does not wrap.
@@ -977,6 +981,12 @@ int32_t bugle_editor_open(const char *title, uint32_t img_w, uint32_t img_h, con
         zoom.controlSize = NSControlSizeSmall;
         zoom.font = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
         zoom.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+        // The canvas is dark in both appearances, and the picture can reach
+        // under the control: always the dark look, on a backing of its own.
+        zoom.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        zoom.wantsLayer = YES;
+        zoom.layer.backgroundColor = [NSColor colorWithWhite:0.2 alpha:0.95].CGColor;
+        zoom.layer.cornerRadius = 6;
         zoom.toolTip = @"Zoom (⌘+, ⌘−, ⌘1 actual size, ⌘0 fit; pinch)";
         [zoom addItemWithTitle:@"Fit"];
         NSArray *zoomItems = @[ @[ @"Zoom In  ⌘+", @(ZOOM_IN) ], @[ @"Zoom Out  ⌘−", @(ZOOM_OUT) ],

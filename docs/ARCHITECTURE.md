@@ -643,8 +643,10 @@ waiting settings are in effect; Quit drops it. A recording that lacks something
 it was to have (system audio, a refused microphone) says so in
 `Engine::recording_warning` and `MediaItem::warning`, and the app shows it
 (`recording_view::missing_notice`). An API
-`record_start` meanwhile fails at once with `BugleError::Busy`
-(HTTP 409) rather than waiting or capturing alongside the save. The menu's
+`record_start` while a recording that stopped by itself is being saved
+(`Engine::record_reap`) fails at once with `BugleError::Busy` (HTTP 409); after
+a normal Stop it starts at once, alongside the save, and a held *Record* then
+gives way with a toast. The menu's
 own Record items instead wait for the save before opening the picker
 (`Engine::wait_for_recording_save`) and start with
 `Engine::record_start_after_save`, so a selection is never discarded.

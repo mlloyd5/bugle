@@ -62,6 +62,8 @@ pub enum Login {
     Unbundled,
     /// Running from a disk image or a quarantine folder.
     Temporary,
+    /// macOS has not said yet (the first moments after a launch).
+    Unknown,
     Status(LoginItemStatus),
 }
 
@@ -176,6 +178,7 @@ fn login_row(facts: &Facts, label: &str) -> Value {
     let (on, usable, detail, warning) = match facts.login {
         Login::Unbundled => (false, false, Some("Available when Bugle runs from Bugle.app."), None),
         Login::Temporary => (false, false, None, Some("Quit Bugle, move it to your Applications folder and open it from there.")),
+        Login::Unknown => (false, false, None, None),
         Login::Status(LoginItemStatus::RequiresApproval) => {
             (false, true, None, Some("Allow Bugle in System Settings → General → Login Items."))
         }
@@ -712,6 +715,8 @@ mod tests {
         let r = row(&Config::default(), &f, GENERAL, LOGIN);
         assert_eq!(r["enabled"], false);
         assert!(r["warning"].as_str().unwrap().contains("Applications"));
+        f.login = Login::Unknown;
+        assert_eq!(login_row(&f, "")["enabled"], json!(false), "a click would toggle a state nobody saw");
         f.login = Login::Status(LoginItemStatus::Enabled);
         assert_eq!(row(&Config::default(), &f, GENERAL, LOGIN)["value"], "true");
 

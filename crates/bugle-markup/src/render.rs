@@ -569,7 +569,10 @@ fn blur_region(img: &mut RgbaImage, x0: u32, y0: u32, w: u32, h: u32, sigma: f32
 
 fn redact(img: &mut RgbaImage, r: &Rect, mode: RedactStyle, strength: f32) {
     let Some((x0, y0, w, h)) = clamp_rect(img, r) else { return };
-    let auto_block = ((w.min(h) as f32) / 8.0).clamp(6.0, 24.0);
+    // Coarse enough that a line of text, whose box is about as tall as the
+    // line, comes out two or three blocks tall: smaller ones stay legible,
+    // above all on a Retina capture.
+    let auto_block = ((w.min(h) as f32) / 3.0).clamp(12.0, 32.0);
     match mode {
         RedactStyle::Pixelate => pixelate_region(img, x0, y0, w, h, if strength > 0.0 { strength as u32 } else { auto_block as u32 }),
         RedactStyle::Blur => blur_region(img, x0, y0, w, h, if strength > 0.0 { strength } else { auto_block / 1.5 }),
@@ -1213,6 +1216,23 @@ mod tests {
         let doc = Annotation { crop: Some(Rect::new(10.0, 10.0, 100.0, 50.0)), scale: Some(0.5), ..Default::default() };
         let out = render(&base(), &doc).unwrap();
         assert_eq!((out.width(), out.height()), (50, 25));
+    }
+
+    #[test]
+    fn a_pixelated_line_of_text_is_a_few_blocks_tall() {
+        for h in [16, 28, 44, 60] {
+            let mut img = RgbaImage::from_pixel(400, 100, Rgba([255; 4]));
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                *p = Rgba([(x * 37 + y * y * 11) as u8, (y * 23) as u8, 0, 255]);
+            }
+            let doc: Annotation = serde_json::from_value(serde_json::json!({
+                "shapes": [{"type":"redact","rect":{"x":0,"y":0,"w":300,"h":h}}]
+            }))
+            .unwrap();
+            let out = render(&img, &doc).unwrap();
+            let rows = 1 + (1..h).filter(|&y| (0..300).any(|x| out.get_pixel(x, y) != out.get_pixel(x, y - 1))).count();
+            assert!(rows <= 4, "{h} px: {rows} rows of blocks");
+        }
     }
 
     #[test]

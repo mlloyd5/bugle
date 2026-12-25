@@ -88,7 +88,7 @@ Bugle never overwrites a file that it cannot read.
 
 **A hotkey that cannot be used** is skipped, and the app tells you.
 
-**Sync settings that contradict each other**, such as a folder and a bucket at the same time, turn off sync for the captures concerned. The app does not show a notice for this. Look in **Settings…**, **Sync**, or in the log. The `bugle` command prints a warning.
+**Sync settings that contradict each other**, such as a folder and a bucket at the same time, turn off sync for the captures concerned. The app shows a notice when it starts or reads the file again, and **Settings…**, **Sync** shows the reason too. The `bugle` command prints a warning.
 
 In both cases the rest of the file still works.
 

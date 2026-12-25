@@ -293,7 +293,7 @@ impl App {
         let login = match &self.items.login {
             None => Login::Unbundled,
             Some(_) if platform::temporary_location() => Login::Temporary,
-            Some(l) => Login::Status(l.status()),
+            Some(l) => l.status().map_or(Login::Unknown, Login::Status),
         };
         let waiting = |h: Holding| {
             (h.waiting().to_string(), (h == Holding::Api).then_some((settings::RELAUNCH, "Relaunch Bugle")))

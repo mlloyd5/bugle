@@ -47,8 +47,11 @@ int bugle_other_copy_running(void) {
 
 /// SMAppServiceStatus of the main app: 0 not registered, 1 enabled,
 /// 2 requires approval, 3 not found.
+/// Can be called from any thread.
 int bugle_login_item_status(void) {
-    return (int)SMAppService.mainAppService.status;
+    @autoreleasepool {
+        return (int)SMAppService.mainAppService.status;
+    }
 }
 
 /// Registers (enabled != 0) or unregisters the app as a login item. Returns

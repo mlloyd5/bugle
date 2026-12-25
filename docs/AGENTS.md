@@ -636,7 +636,7 @@ HTTP statuses. Over MCP the same reasons arrive as `isError` results without a s
 | 401 | no token or a wrong one |
 | 403 | no Screen Recording access, or no Accessibility access for `scroll_capture`; a `Host` that is not loopback; a web page on another origin without a token |
 | 404 | unknown action, media id, file, display or window; a media item whose file is gone |
-| 409 | the user cancelled; `busy:` (a picker is open, a recording is being saved, two edits are running); `record_start` while recording; `record_stop` with nothing recording |
+| 409 | the user cancelled; `busy:` (a picker is open, a recording that stopped by itself is being saved, two edits are running); `record_start` while recording; `record_stop` with nothing recording |
 | 413 | the body is larger than 2 MB |
 | 415 | no `Content-Type: application/json` |
 | 500 | everything else |
