@@ -836,20 +836,29 @@ pub fn encode_to_path(img: &RgbaImage, format: ImageFormat, quality: u8, path: &
 }
 
 fn encode_into(img: &RgbaImage, format: ImageFormat, quality: u8, file: &mut std::fs::File) -> Result<()> {
-    let dynimg = DynamicImage::ImageRgba8(img.clone());
     let mut w = std::io::BufWriter::new(file);
     match format {
-        ImageFormat::Png => dynimg.write_to(&mut w, image::ImageFormat::Png)?,
+        ImageFormat::Png => img.write_to(&mut w, image::ImageFormat::Png)?,
         ImageFormat::Jpeg => {
             let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality.clamp(1, 100));
-            dynimg.to_rgb8().write_with_encoder(enc)?;
+            on_white(img).write_with_encoder(enc)?;
         }
-        ImageFormat::Webp => dynimg.write_to(&mut w, image::ImageFormat::WebP)?,
-        ImageFormat::Tiff => dynimg.write_to(&mut w, image::ImageFormat::Tiff)?,
+        ImageFormat::Webp => img.write_to(&mut w, image::ImageFormat::WebP)?,
+        ImageFormat::Tiff => img.write_to(&mut w, image::ImageFormat::Tiff)?,
     }
     // A buffer that is only dropped hides an error in the last write.
     std::io::Write::flush(&mut w)?;
     Ok(())
+}
+
+/// `img` over white, for a format without transparency: dropping the alpha
+/// alone shows the color behind it, black around a shadow or rounded corners.
+fn on_white(img: &RgbaImage) -> image::RgbImage {
+    image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b, a] = img.get_pixel(x, y).0;
+        let over = |c: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255) as u8;
+        image::Rgb([over(r), over(g), over(b)])
+    })
 }
 
 /// PNG-encode, downscaling so the long edge is at most `max_edge` pixels
@@ -1012,6 +1021,22 @@ mod tests {
         encode_to_path(&RgbaImage::new(5, 5), ImageFormat::Png, 90, &at("link.png")).unwrap();
         assert!(std::fs::symlink_metadata(at("link.png")).unwrap().is_symlink());
         assert_eq!((image::image_dimensions(at("a.png")).unwrap(), mode(&at("a.png"))), ((5, 5), 0o640));
+    }
+
+    #[test]
+    fn transparency_is_white_in_a_jpeg() {
+        let px = |a| RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, a]));
+        assert_eq!(on_white(&px(0)).get_pixel(0, 0).0, [255; 3]);
+        assert_eq!(on_white(&px(255)).get_pixel(0, 0).0, [0; 3]);
+        assert_eq!(on_white(&px(102)).get_pixel(0, 0).0, [153; 3]);
+        assert_eq!(on_white(&RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]))).get_pixel(0, 0).0, [10, 20, 30]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (jpg, png) = (dir.path().join("a.jpg"), dir.path().join("a.png"));
+        encode_to_path(&RgbaImage::new(16, 16), ImageFormat::Jpeg, 90, &jpg).unwrap();
+        assert!(image::open(&jpg).unwrap().to_rgb8().pixels().all(|p| p.0.iter().all(|c| *c > 250)));
+        encode_to_path(&RgbaImage::new(16, 16), ImageFormat::Png, 90, &png).unwrap();
+        assert_eq!(image::open(&png).unwrap().to_rgba8().get_pixel(0, 0).0[3], 0);
     }
 
     #[test]

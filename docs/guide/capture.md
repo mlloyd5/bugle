@@ -107,7 +107,7 @@ To use another format, open **Settings…** and choose **Captures**:
 | Format | Good for |
 |---|---|
 | PNG | Text and app windows. Nothing is lost. This is the default |
-| JPEG | Photos and small files. You can set the quality from 1 to 100. It cannot store transparency, so turn off the window shadow, which would turn black |
+| JPEG | Photos and small files. You can set the quality from 1 to 100. It cannot store transparency, so the area around a window's shadow becomes white |
 | WebP | Web pages |
 | TIFF | Apps that ask for it |
 
