@@ -27,6 +27,7 @@ extern "C" {
     fn bugle_smoke_key(target: i32, key_code: u16, chars: *const c_char, chars_ignoring: *const c_char, mods: u64) -> i32;
     fn bugle_smoke_pick_popup(target: i32, x: f64, y: f64, index: i32) -> i32;
     fn bugle_smoke_paste(target: i32, text: *const c_char) -> i32;
+    fn bugle_video_editor_smoke_question(button: i32) -> i32;
     fn bugle_video_editor_smoke_rect(which: i32, out: *mut f64) -> i32;
     fn bugle_editor_smoke_point(x: f64, y: f64, out: *mut f64) -> i32;
     fn bugle_prompt_smoke_text(buf: *mut c_char, cap: usize) -> i32;
@@ -324,6 +325,20 @@ pub enum VideoEditorPart {
     Smooth = 8,
     PresetMenu = 9,
     Export = 10,
+}
+
+/// A button of the question the video editor asks before it closes with
+/// changes that were not exported, for [`video_editor_question`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEditorAnswer {
+    Export = 0,
+    Cancel = 1,
+    Discard = 2,
+}
+
+/// Whether that question is up; if so, `answer` is clicked.
+pub fn video_editor_question(answer: Option<VideoEditorAnswer>) -> bool {
+    on_main(move || unsafe { bugle_video_editor_smoke_question(answer.map_or(-1, |a| a as i32)) } == 1)
 }
 
 /// Where `part` of the open video editor is, in window coordinates.

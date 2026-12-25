@@ -111,16 +111,26 @@ The notice says **(sync failed)** after the file name. The capture is safe: the 
 2. Click **Sync** in the panel, or choose **Sync Latest** in the menu, to try again.
 3. If it fails again, Bugle shows the reason. It is also in the [log file](#look-in-the-log-file).
 
-If **Sync Latest** is gray, Bugle has no destination it can use. Open **Settings… → Sync** and choose a folder. If you see a warning there that the file sets both `folder` and `s3`, the config file has two destinations: remove one. [Sync your captures](sync.md) explains both.
+If **Sync Latest** is gray, Bugle has no destination it can use. Open **Settings… → Sync** and choose a folder. If you see a warning there that the file sets both `folder` and `s3`, which Bugle also says when it starts, the config file has two destinations: remove one. [Sync your captures](sync.md) explains both.
 
 ## An agent cannot connect
 
 - **The connection is refused.** The Agent API runs only after you choose **Start Agent API** in the menu, and it stops when you quit Bugle.
 - **`401 missing or invalid token`.** Choose **Copy Agent API Token** in the menu and give the token to the agent. It goes in the header `Authorization: Bearer <token>`.
-- **Bugle says "Agent API stopped".** Another program may use port 4848, for example a `bugle serve` you started earlier. Stop it, or set another address with `bind` under `[api]` in the config.
+- **Bugle says "Could not start the Agent API".** Another program may use port 4848, for example a `bugle serve` you started earlier. Stop it, or set another address with `bind` under `[api]` in the config.
 - **The agent uses `bugle mcp` and gets no pictures.** The permissions are those of the app that started the command. Allow that app under **Screen & System Audio Recording**.
 
 [Connect an agent](agents.md) has the full setup.
+
+## Bugle does not quit
+
+Something would be lost. Bugle brings the window forward and says what to do:
+
+- **An editor has annotations you have not saved.** Save them or close the window. See [Annotate a capture](annotate.md).
+- **The video editor has changes you have not exported.** Click **Export**, or close the window and choose **Discard**.
+- **An export is running.** Wait until it is done.
+
+If a recording is still being saved, Bugle quits by itself afterwards.
 
 ## Bugle can't read its config file
 

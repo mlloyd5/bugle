@@ -119,7 +119,7 @@ If Bugle cannot save a picture, for example because the disk is full, it puts th
 
 ## Find earlier captures
 
-Open **Recent Captures** in the menu to see the last five items. Click one to open it. Choose **Open History Folder** to see the folder with all your files.
+Open **Recent Captures** in the menu to see the last five items. Click one to open it. Choose **Open Save Folder** to see the folder with all your files.
 
 If you delete or move a file in Finder, it drops out of the list after a moment. Bugle does not delete old captures by itself.
 

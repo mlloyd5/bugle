@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 pub const RUNNING_TITLE: &str = "Bugle is already running";
 pub const RUNNING_HINT: &str = "Its icon is in the menu bar, at the top right of the screen. A full menu bar can hide it.";
+/// For a second copy: the first may be the one to be rid of (on the disk
+/// image, in Downloads).
+const OTHER_COPY_HINT: &str = "To use this copy instead, quit the running one from its icon in the menu bar first.";
 
 /// When another copy of the app runs, say so and return `true`: this process
 /// should then end. Only for the app bundle, so a binary built from source
@@ -18,7 +21,7 @@ pub fn gave_way() -> bool {
     }
     tracing::info!("another copy of Bugle is running; this one ends");
     bugle_platform::app_bootstrap();
-    bugle_platform::toast_show(None, RUNNING_TITLE, RUNNING_HINT, None, 4.0);
+    bugle_platform::toast_show(None, RUNNING_TITLE, OTHER_COPY_HINT, None, 4.0);
     let t = Instant::now();
     while t.elapsed() < Duration::from_millis(4300) {
         bugle_platform::run_loop_once(Duration::from_millis(100));

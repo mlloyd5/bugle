@@ -36,7 +36,8 @@ impl Saving {
     /// (any stopped recording), and whether a Record action is with the
     /// worker (its `Done` not handled yet). A Record waits for a reap only,
     /// and one that is no longer waiting (the save is over; the picker is
-    /// up) is not shown.
+    /// up) is not shown. One chosen while the app's own Stop still saves is
+    /// kept back by the app ([`waits_for_stop`]) and shows as waiting too.
     pub fn of(reaping: bool, finishing: bool, record_running: bool) -> Saving {
         match (reaping, finishing, record_running) {
             (true, _, true) => Saving::RecordWaits,
@@ -179,13 +180,23 @@ pub fn command(action: Action, shown: &RecordingView) -> Step {
     Step::Send { action, record }
 }
 
+/// A hotkey pressed again this soon is one press too many, not a new command.
+const DOUBLE_PRESS: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Whether a command (`record`: a Record) chosen while the worker has been at
+/// `running` for `elapsed` is kept until that is done: a Record while the
+/// recording just stopped is saved, as it waits for any other save.
+pub fn waits_for_stop(record: bool, running: Action, elapsed: std::time::Duration) -> bool {
+    record && running == Action::StopRecording && elapsed >= DOUBLE_PRESS
+}
+
 /// What to say to a command that is dropped because the worker has been at
 /// `running` for `elapsed`. Nothing for a second press right after the first,
 /// nor during a scrolling capture or the start of a recording, which would
 /// have the toast in the picture.
 pub fn busy_note(running: Action, elapsed: std::time::Duration) -> Option<&'static str> {
     let filming = matches!(running, Action::ScrollCapture | Action::RecordVideo | Action::RecordGif | Action::RecordWindow);
-    let quiet = filming || elapsed < std::time::Duration::from_millis(600);
+    let quiet = filming || elapsed < DOUBLE_PRESS;
     (!quiet).then_some("Still finishing the last action")
 }
 
@@ -393,8 +404,17 @@ mod tests {
         let v = shown(Saving::of(false, true, false));
         assert_eq!(v.title.as_deref(), Some(SAVING_TITLE));
         assert_eq!(command(Action::StopRecording, &v), Step::Toast("Saving the previous recording…".into()));
-        // A Record does not wait for that one.
+        // A Record does not wait for one the Agent API stopped.
         assert_eq!(Saving::of(false, true, true), Saving::Previous);
+    }
+
+    #[test]
+    fn a_record_waits_for_the_save_of_a_stop() {
+        let ms = std::time::Duration::from_millis;
+        assert!(waits_for_stop(true, Action::StopRecording, ms(2000)));
+        assert!(!waits_for_stop(true, Action::StopRecording, ms(150)), "Stop pressed twice");
+        assert!(!waits_for_stop(false, Action::StopRecording, ms(2000)), "a capture or another Stop");
+        assert!(!waits_for_stop(true, Action::OcrLatest, ms(2000)));
     }
 
     #[test]

@@ -17,6 +17,14 @@ int bugle_running_in_app_bundle(void) {
     return (b.bundleIdentifier != nil && [b.bundlePath.pathExtension isEqualToString:@"app"]) ? 1 : 0;
 }
 
+/// The bundle identifier when the process runs from a `.app` bundle (free
+/// with bugle_free), else NULL.
+char *bugle_bundle_id(void) {
+    @autoreleasepool {
+        return bugle_running_in_app_bundle() ? strdup(NSBundle.mainBundle.bundleIdentifier.UTF8String) : NULL;
+    }
+}
+
 /// 1 when another process of this login session runs a copy of this app: the
 /// same bundle identifier and executable name (the `bugle` command inside the
 /// bundle shares the identifier), from any location, launched before this one.

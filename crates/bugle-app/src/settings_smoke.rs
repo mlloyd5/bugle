@@ -211,6 +211,9 @@ fn controls(proxy: &Proxy, c: &mut Checks, path: &Path) {
     if !on("recordings.highlight_clicks") {
         change(proxy, c, path, "recordings.highlight_clicks", click, "true", |g| g.recordings.highlight_clicks);
     }
+    if !on("recordings.cursor_events") {
+        change(proxy, c, path, "recordings.cursor_events", click, "true", |g| g.recordings.cursor_events);
+    }
 
     // One taken by macOS, one twice: both warnings on show.
     let twice = [Edit::set(&["hotkeys", "capture_area"], "cmd+shift+4"), Edit::set(&["hotkeys", "stop_recording"], "ctrl+alt+9"), Edit::set(&["hotkeys", "annotate_latest"], "ctrl+alt+9")];
@@ -269,6 +272,8 @@ fn api(proxy: &Proxy, c: &mut Checks, path: &Path) {
     c.check("the menu offers the token while it runs", copy_item(), "");
     // Its toast says where the token is; waited out below, later steps want
     // none.
+    // It comes once the server listens; let it fade in.
+    poll(SOON, || (!smoke_shots::toast_ids().is_empty()).then_some(()));
     std::thread::sleep(Duration::from_millis(300));
     let toast: Vec<u32> = smoke_shots::toast_ids().into_iter().collect();
     smoke_shots::shoot_notices("api-started", &toast);

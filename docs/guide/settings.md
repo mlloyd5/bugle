@@ -22,6 +22,8 @@ If Bugle cannot write a change, the row says **Not saved** and gives the reason.
 
 If the config file has a mistake, Bugle keeps the settings it has and shows a notice with the line. The window cannot save a change until you correct the file. See [Mistakes in the file](config.md#mistakes-in-the-file).
 
+If the sync part of the file cannot work, for example because it names both a folder and a bucket, Bugle shows a notice when it starts or reads the file again. The section **Sync** shows the reason too.
+
 ## General
 
 | Row | What it does | At first |
@@ -37,7 +39,7 @@ If the config file has a mistake, Bugle keeps the settings it has and shows a no
 
 **Open Bugle when you log in** can show a message:
 
-- **Move Bugle to your Applications folder first.** Bugle runs from the disk image or from a temporary place. Quit it, drag it to Applications and open it there.
+- **Quit Bugle, move it to your Applications folder and open it from there.** Bugle runs from the disk image or from a temporary place, so macOS could not find it at the next login.
 - **Allow Bugle in System Settings → General → Login Items.** macOS has the entry switched off. Switch it on there.
 
 ## Captures
@@ -59,12 +61,15 @@ These rows apply to screenshots.
 | **Record the Mac's own sound** | Records what your Mac plays. Needs macOS 14 or later. | off |
 | **Video:** | **24**, **30** or **60 frames per second**. More frames look smoother and make larger files. | **30 frames per second** |
 | **Highlight mouse clicks** | Marks each click in the video. | off |
+| **Save clicks for zooming later** | Saves your clicks and the path of the pointer in a small file next to each recording. The [video editor](video-editor.md#zoom-in-on-clicks) can then zoom in on them. On and grey if `hide_cursor` is on in the config file. | off |
 
 GIFs have no sound, and none of the rows here changes their speed or size. For that, see [Recordings](config.md#recordings) in the config file.
 
-> The choice next to **Video:** works only when Bugle uses its own recorder. That is the case when **Record the Mac's own sound** is on. Otherwise the recorder of macOS makes the video and picks the speed itself. To always use Bugle's recorder, on macOS 14 or later, set `backend = "stream"` in the [config file](config.md#recordings).
+> The choice next to **Video:** works only when Bugle uses its own recorder. That is the case when **Record the Mac's own sound** or **Save clicks for zooming later** is on. Otherwise the recorder of macOS makes the video and picks the speed itself. The row says so. To always use Bugle's recorder, on macOS 14 or later, set `backend = "stream"` in the [config file](config.md#recordings).
 
-On macOS 14, clicks cannot be highlighted while the Mac's own sound is recorded. The window then says **Needs macOS 15 when the Mac's own sound is recorded.**
+On macOS 14, Bugle's own recorder cannot highlight clicks. The row then says **Needs macOS 15** and names the setting that turns that recorder on.
+
+If the config file has `backend = "system"`, the Mac's own sound is not recorded, even if the row is on. The row shows a warning.
 
 If the window says **macOS does not let Bugle use the microphone. Allow it under Permissions.**, open the section [Permissions](#permissions).
 
@@ -142,7 +147,7 @@ Each row says **Allowed** or **Not allowed**. **Microphone:** can also say **Not
 
 macOS applies a change to **Screen Recording:** only after Bugle restarts. The row then says **Allowed once Bugle relaunches**. Click **Relaunch Bugle**.
 
-Bugle does not relaunch during a capture, a recording, a save or an export, while an editor has unsaved changes, or while the video editor is open. The window says what to finish first.
+Bugle does not relaunch during a capture, a recording, a save or an export, or while an editor has unsaved changes. In the video editor, those are changes you have not exported. The window says what to finish first.
 
 If a permission is on in System Settings and Bugle still says **Not allowed**, see [Troubleshooting](troubleshooting.md).
 

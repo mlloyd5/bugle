@@ -425,8 +425,12 @@ impl Editor {
                 EditorMenu { title, tip: "Arrow style".into(), items, enabled: true }
             }
             Some(StyleTarget::Redact(r)) => {
-                let (title, items) = choices(&REDACT_STYLES, r);
-                EditorMenu { title, tip: "Redaction style".into(), items, enabled: true }
+                let (title, mut items) = choices(&REDACT_STYLES, r);
+                // Below the choices, whose place in the menu is their index.
+                items.push(EditorMenuItem::Separator);
+                items.push(EditorMenuItem::Heading("Pixelate and Blur are not safe for secrets".into()));
+                let tip = "Redaction style. Pixelate and Blur are not safe for secrets: use Black out for passwords and keys";
+                EditorMenu { title, tip: tip.into(), items, enabled: true }
             }
             None => EditorMenu {
                 title: "Style".into(),
@@ -1724,7 +1728,11 @@ mod tests {
     fn redaction_styles_come_from_the_style_menu() {
         let mut e = editor();
         pick(&mut e, Tool::Redact);
-        assert_eq!(e.menus()[MENU_STYLE].title, "Pixelate");
+        let style = &e.menus()[MENU_STYLE];
+        assert_eq!(style.title, "Pixelate");
+        assert!(style.tip.contains("not safe for secrets"));
+        assert!(matches!(style.items.last(), Some(EditorMenuItem::Heading(h)) if h.contains("not safe")));
+        assert_eq!(menu(&mut e, MENU_STYLE, style.items.len() - 1), Effects::default(), "a note, not a choice");
         menu(&mut e, MENU_STYLE, 2);
         drag(&mut e, pt(100.0, 100.0), pt(200.0, 150.0));
         assert!(matches!(&e.shapes[0], Shape::Redact { mode: RedactStyle::BlackOut, .. }));

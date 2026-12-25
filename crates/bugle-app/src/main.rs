@@ -82,6 +82,10 @@ struct Cli {
     /// path.
     #[arg(long, hide = true, value_name = "SOURCE")]
     edit_video: Option<String>,
+    /// Bugle's own *Relaunch Bugle* in the welcome view opened it: show that
+    /// it worked.
+    #[arg(long, hide = true)]
+    relaunched: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +136,8 @@ enum AppEvent {
     HotKey(u32),
     Ui(UiRequest),
     Done(Action, Result<Option<Notice>, String>),
+    /// The Agent API server of this [`ApiHandle::generation`] listens.
+    ApiStarted(u64),
     /// The Agent API server of this [`ApiHandle::generation`] ended.
     ApiStopped(u64, Option<String>),
     /// The engine started or stopped a recording, from whichever thread
@@ -469,23 +475,43 @@ fn file_name(p: &std::path::Path) -> String {
 struct ApiHandle {
     /// Which start this server came from ([`App::on_api_stopped`]).
     generation: u64,
+    /// It listens ([`AppEvent::ApiStarted`] came): it ending before that
+    /// means it could not start.
+    listening: bool,
+    /// What to tell the user about its token once it does; `None` when that
+    /// would take a notice that matters more off screen.
+    about_token: Option<&'static str>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-fn start_api(engine: Arc<Engine>, token: String, proxy: Proxy, generation: u64) -> Result<ApiHandle> {
+/// Start the Agent API on a thread of its own, which `send`s
+/// [`AppEvent::ApiStarted`] once the port is bound, and
+/// [`AppEvent::ApiStopped`] when the server ends (with the error when it
+/// never got that far).
+fn start_api(
+    engine: Arc<Engine>,
+    (token, about_token): (String, &'static str),
+    generation: u64,
+    send: impl Fn(AppEvent) + Clone + Send + 'static,
+) -> Result<ApiHandle> {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let bind = engine.config.api.bind.clone();
     let cors = engine.config.api.cors;
     std::thread::Builder::new().name("bugle-api".into()).spawn(move || {
         let res = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-            Ok(rt) => rt.block_on(bugle_api::http::serve_with_shutdown(engine, &bind, Some(token), cors, async {
-                let _ = rx.await;
-            })),
+            Ok(rt) => {
+                let started = send.clone();
+                rt.block_on(bugle_api::http::serve_with_shutdown(engine, &bind, Some(token), cors, async move {
+                    // The server first asks whether to stop once it listens.
+                    started(AppEvent::ApiStarted(generation));
+                    let _ = rx.await;
+                }))
+            }
             Err(e) => Err(e.into()),
         };
-        proxy.send(AppEvent::ApiStopped(generation, res.err().map(|e| format!("{e:#}"))));
+        send(AppEvent::ApiStopped(generation, res.err().map(|e| format!("{e:#}"))));
     })?;
-    Ok(ApiHandle { generation, shutdown: Some(tx) })
+    Ok(ApiHandle { generation, listening: false, about_token: Some(about_token), shutdown: Some(tx) })
 }
 
 /// Whether the server of start `generation` is one that `api` replaced: it
@@ -593,6 +619,10 @@ struct App {
     /// yet), which first waits for a save in progress: shown as
     /// [`recording_view::Saving::RecordWaits`].
     record_running: bool,
+    /// A Record chosen while the worker was still saving after a Stop: it
+    /// goes to the worker once that is done ([`App::on_done`]). Shown as
+    /// [`recording_view::Saving::RecordWaits`] too.
+    record_next: Option<Action>,
     /// The action last handed to the worker, and when.
     last_action: Option<(Action, Instant)>,
     /// Quit was chosen while a recording was being saved: it goes on once
@@ -683,6 +713,12 @@ impl App {
         }
         let overlay = bugle_platform::select_rect_active() || bugle_platform::window_pick_active();
         if self.busy || overlay {
+            let waits = self.last_action.is_some_and(|(running, since)| recording_view::waits_for_stop(record, running, since.elapsed()));
+            if waits && !overlay && !self.quit_when_saved {
+                tracing::debug!("{action:?} waits for the save");
+                self.record_next = Some(action);
+                return self.update_recording_ui();
+            }
             tracing::debug!("ignoring {action:?}: busy");
             let note = saving_note.or_else(|| {
                 let (running, since) = self.last_action?;
@@ -693,6 +729,12 @@ impl App {
             }
             return;
         }
+        self.send(action, record);
+    }
+
+    /// Hand `action` to the worker, which is free. `record`: as in
+    /// [`recording_view::Step::Send`].
+    fn send(&mut self, action: Action, record: bool) {
         self.quick_before_action(action);
         self.busy = true;
         self.last_action = Some((action, Instant::now()));
@@ -736,7 +778,6 @@ impl App {
         }
     }
 
-    /// *Open at Login* was clicked (not a [`Command`]: it has no hotkey).
     /// The answer to an *Audio Levels* prompt (`None`: cancelled).
     fn on_audio_prompt(&mut self, field: audio_menu::Field, text: Option<String>) {
         tracing::info!("audio prompt for {field:?} answered: {}", if text.is_some() { "OK" } else { "cancelled" });
@@ -756,6 +797,7 @@ impl App {
         }
     }
 
+    /// *Open at Login* was clicked (not a [`Command`]: it has no hotkey).
     fn toggle_login(&mut self) {
         match self.items.login.as_mut().map(login::LoginMenu::toggle) {
             Some(Ok(Some(msg))) => self.toast_error(&msg),
@@ -820,6 +862,13 @@ impl App {
         }
         // Started, failed or cancelled: no Record waits any more.
         self.record_running = false;
+        // Before the notice below, which `send` would take off screen again.
+        // As a panel it stays hidden until the new recording is over.
+        if let Some(next) = self.record_next.take() {
+            // A setting changed during the recording counts from this one on.
+            self.apply_pending();
+            self.send(next, true);
+        }
         match result {
             Ok(Some(n)) if self.quick_show(action, &n) => {
                 notifications::post(&n.title, &n.subtitle, n.open.as_deref(), n.thumb.as_deref())
@@ -837,11 +886,14 @@ impl App {
         let st = self.engine.record_status();
         // Every recording change (the Agent API's too) and tick comes here.
         self.own_recording = recording_view::still_own(self.own_recording.take(), &st);
-        let saving = recording_view::Saving::of(
-            self.engine.recording_saving(),
-            self.engine.recording_finishing(),
-            self.record_running,
-        );
+        let saving = match self.record_next {
+            Some(_) => recording_view::Saving::RecordWaits,
+            None => recording_view::Saving::of(
+                self.engine.recording_saving(),
+                self.engine.recording_finishing(),
+                self.record_running,
+            ),
+        };
         let shown = recording_view::view(&st, saving, &self.other_recordings, chrono::Utc::now());
         if self.recording_shown.as_ref() != Some(&shown) {
             let before = self.recording_shown.as_ref();
@@ -1040,26 +1092,29 @@ impl App {
             self.settings.api_switched_off();
             return;
         }
-        let (token, about_token) = match self.api_token() {
+        let token = match self.api_token() {
             Ok(t) => t,
-            Err(e) => return self.toast_error(&format!("could not start API: {e:#}")),
+            Err(e) => return self.toast_error(&format!("Could not start the Agent API: {e:#}")),
         };
         self.api_generation += 1;
-        match start_api(self.engine.clone(), token, self.proxy.clone(), self.api_generation) {
+        let proxy = self.proxy.clone();
+        match start_api(self.engine.clone(), token, self.api_generation, move |e| proxy.send(e)) {
             Ok(h) => {
                 self.api = Some(h);
                 self.items.api.set_text("Stop Agent API");
                 self.api_started();
-                bugle_platform::toast_show(
-                    None,
-                    "Agent API running",
-                    &format!("http://{}/v1\n{about_token}", self.engine.config.api.bind),
-                    None,
-                    5.0,
-                );
             }
-            Err(e) => self.toast_error(&format!("could not start API: {e:#}")),
+            Err(e) => self.toast_error(&format!("Could not start the Agent API: {e:#}")),
         }
+    }
+
+    /// The server just started listens: only now is that said.
+    fn on_api_started(&mut self, generation: u64) {
+        let Some(api) = self.api.as_mut().filter(|a| a.generation == generation) else { return };
+        api.listening = true;
+        let Some(about_token) = api.about_token else { return };
+        let text = format!("http://{}/v1\n{about_token}", self.engine.config.api.bind);
+        bugle_platform::toast_show(None, "Agent API running", &text, None, 5.0);
     }
 
     fn on_api_stopped(&mut self, generation: u64, err: Option<String>) {
@@ -1067,11 +1122,15 @@ impl App {
             tracing::debug!("an Agent API server that was replaced has ended ({err:?})");
             return;
         }
-        self.api = None;
+        let listened = self.api.take().is_none_or(|a| a.listening);
         self.api_ended();
         self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
         if let Some(e) = err {
-            self.toast_error(&format!("Agent API stopped: {e}"));
+            self.toast_error(&if listened {
+                format!("Agent API stopped: {e}")
+            } else {
+                format!("Could not start the Agent API at {}: {e}", self.engine.config.api.bind)
+            });
         }
     }
 
@@ -1082,7 +1141,11 @@ impl App {
             bugle_platform::video_editor_focus();
             return self.toast_error("Edit Video: an export is running; quit once it has finished");
         }
-        // Closing that window would ask; quitting must not discard more.
+        // Closing these windows would ask; quitting must not discard more.
+        if video_editor_window::unsaved() {
+            bugle_platform::video_editor_focus();
+            return self.toast_error("Edit Video: export or close the open recording first, then quit");
+        }
         if let Some(window) = editor_window::unsaved() {
             bugle_platform::editor_focus(window);
             return self.toast_error("Annotate: save or close the open editor first, then quit");
@@ -1092,6 +1155,8 @@ impl App {
         // while: exiting now would lose it.
         if self.saving_recording() {
             self.quit_when_saved = true;
+            // It would open its picker just as Bugle quits.
+            self.record_next = None;
             bugle_platform::toast_show(None, "Bugle", "Saving the recording, then quitting", None, 5.0);
             return;
         }
@@ -1304,6 +1369,7 @@ fn main() -> Result<()> {
         worker_tx,
         busy: false,
         record_running: false,
+        record_next: None,
         last_action: None,
         quit_when_saved: false,
         api: None,
@@ -1334,10 +1400,15 @@ fn main() -> Result<()> {
     }
     tracing::info!("Bugle is in the menu bar (saving to {})", engine.config.save_dir().display());
     app.hotkeys_skipped(&hotkey_warnings);
-    app.config_ignored(&config_warnings);
+    let problems = settings_window::config_problems(&engine.config, config_warnings);
+    app.config_ignored(&problems);
+    if let Some(api) = app.api.as_mut().filter(|_| !(hotkey_warnings.is_empty() && problems.is_empty())) {
+        // There is one toast at a time, and the API's comes a moment later.
+        api.about_token = None;
+    }
 
     if !cli.smoke_test {
-        app.welcome_at_launch(first_launch);
+        app.welcome_at_launch(first_launch, cli.relaunched);
     }
 
     if let Some(source) = cli.annotate.clone() {
@@ -1374,6 +1445,7 @@ fn main() -> Result<()> {
                 }
                 AppEvent::Ui(req) => app.on_ui(req),
                 AppEvent::Done(action, result) => app.on_done(action, result),
+                AppEvent::ApiStarted(generation) => app.on_api_started(generation),
                 AppEvent::ApiStopped(generation, err) => app.on_api_stopped(generation, err),
                 AppEvent::RecordingChanged => app.on_recording_changed(),
                 AppEvent::RecordStarted(own) => app.own_recording = Some(own),
@@ -1758,10 +1830,35 @@ mod tests {
 
     #[test]
     fn a_replaced_api_server_ending_leaves_the_new_one_alone() {
-        let handle = |generation| ApiHandle { generation, shutdown: None };
+        let handle = |generation| ApiHandle { generation, listening: true, about_token: None, shutdown: None };
         assert!(replaced(Some(&handle(2)), 1), "stopped and started again meanwhile");
         assert!(!replaced(Some(&handle(2)), 2), "it stopped by itself, or never bound");
         assert!(!replaced(None, 2), "stopped by the user");
+    }
+
+    #[test]
+    fn the_api_is_running_only_once_its_port_is_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |bind: String| {
+            let mut config = Config::default();
+            config.general.save_dir = dir.path().join("shots").display().to_string();
+            config.general.history_path = Some(dir.path().join("history.jsonl").display().to_string());
+            config.api.bind = bind;
+            let (tx, rx) = mpsc::channel();
+            let engine = Arc::new(Engine::new(config, false).unwrap());
+            let api = start_api(engine, ("secret".into(), ""), 7, move |e| tx.send(e).unwrap()).unwrap();
+            (api, rx)
+        };
+        let next = |rx: &Receiver<AppEvent>| rx.recv_timeout(Duration::from_secs(60)).unwrap();
+
+        let (api, rx) = start("127.0.0.1:0".into());
+        assert!(matches!(next(&rx), AppEvent::ApiStarted(7)));
+        api.stop();
+        assert!(matches!(next(&rx), AppEvent::ApiStopped(7, None)));
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_api, rx) = start(taken.local_addr().unwrap().to_string());
+        assert!(matches!(next(&rx), AppEvent::ApiStopped(7, Some(_))), "never said to be running");
     }
 
     #[test]

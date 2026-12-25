@@ -152,6 +152,14 @@ pub fn first_launch(cfg: &Config, config_path: &Path) -> bool {
     !config_path.exists() && !cfg.history_path().exists() && !welcome_marker(cfg).exists()
 }
 
+/// What to tell the user about the config file just read: a `[sync]` nothing
+/// can sync with, then the sections and keys Bugle does not know (`unknown`),
+/// which otherwise just seem not to work.
+pub fn config_problems(cfg: &Config, unknown: Vec<String>) -> Vec<String> {
+    let sync = cfg.sync.validate().err().map(|e| format!("{e:#}. Nothing syncs there until this is corrected"));
+    sync.into_iter().chain(unknown).collect()
+}
+
 /// The permission `action` cannot do without and macOS has not given.
 fn missing_permission(action: Action, screen: bool, accessibility: bool) -> Option<Welcome> {
     match action {
@@ -175,8 +183,6 @@ enum Holding {
     Api,
     Export,
     Unsaved,
-    /// Its edits exist only while it is open; whether there are any that
-    /// were not exported is not tracked.
     VideoEditor,
 }
 
@@ -189,7 +195,7 @@ impl Holding {
             Holding::Capture => "Finish the capture first, then relaunch Bugle.",
             Holding::Export => "A video export is running. Relaunch Bugle once it is done.",
             Holding::Unsaved => "An editor has unsaved changes. Save or close it, then relaunch Bugle.",
-            Holding::VideoEditor => "The video editor is open. Export what you need and close it, then relaunch Bugle.",
+            Holding::VideoEditor => "The video editor has changes that are not exported. Export or close it, then relaunch Bugle.",
             // Its callers reconnect.
             Holding::Api => "",
         }
@@ -232,9 +238,10 @@ impl App {
     }
 
     /// At launch, once the menu is up: the welcome view on a first launch
-    /// and while Screen Recording is missing. Nothing is asked of macOS here;
-    /// its buttons do that.
-    pub(crate) fn welcome_at_launch(&mut self, first: bool) {
+    /// and while Screen Recording is missing, and once more after a relaunch
+    /// from it (`relaunched`), where it says that Bugle is ready. Nothing is
+    /// asked of macOS here; its buttons do that.
+    pub(crate) fn welcome_at_launch(&mut self, first: bool, relaunched: bool) {
         if first {
             // Not a failure worth a word: the view then shows once more.
             let marker = welcome_marker(&self.engine.config);
@@ -242,6 +249,8 @@ impl App {
             self.show_welcome(Welcome::First);
         } else if !bugle_platform::screen_access_preflight() {
             tracing::warn!("Screen Recording permission not granted");
+            self.show_welcome(Welcome::ScreenRecording);
+        } else if relaunched {
             self.show_welcome(Welcome::ScreenRecording);
         }
     }
@@ -429,8 +438,8 @@ impl App {
         }
     }
 
-    /// Tell the user about sections and keys Bugle does not know: a misspelled
-    /// one otherwise just seems not to work.
+    /// Tell the user about what in the config file does not work
+    /// ([`config_problems`]).
     pub(crate) fn config_ignored(&self, warnings: &[String]) {
         for w in warnings {
             tracing::warn!("{}: {w}", self.config_path.display());
@@ -492,7 +501,7 @@ impl App {
     fn holding_config(&self) -> Option<Holding> {
         if self.engine.record_status().state != RecordingState::Idle {
             Some(Holding::Recording)
-        } else if self.engine.recording_saving() || self.reaping.load(std::sync::atomic::Ordering::SeqCst) {
+        } else if self.saving_recording() || self.reaping.load(std::sync::atomic::Ordering::SeqCst) {
             Some(Holding::Saving)
         } else if self.busy || bugle_platform::select_rect_active() || bugle_platform::window_pick_active() {
             Some(Holding::Capture)
@@ -503,7 +512,7 @@ impl App {
         }
     }
 
-    fn apply_pending(&mut self) {
+    pub(crate) fn apply_pending(&mut self) {
         if !self.settings.pending || self.holding_config().is_some() {
             return;
         }
@@ -573,8 +582,9 @@ impl App {
         match Config::load_with_warnings(&self.config_path) {
             Ok((cfg, warnings)) => {
                 tracing::info!("the config file changed");
+                let problems = config_problems(&cfg, warnings);
                 self.config_changed(cfg);
-                self.config_ignored(&warnings);
+                self.config_ignored(&problems);
             }
             Err(e) => self.config_error("The config file has a mistake; Bugle keeps the settings it has.", &e),
         }
@@ -602,10 +612,10 @@ impl App {
     fn holding_relaunch(&self) -> Option<Holding> {
         if video_editor_window::export_running() {
             Some(Holding::Export)
+        } else if video_editor_window::unsaved() {
+            Some(Holding::VideoEditor)
         } else if platform::unsaved_window() {
             Some(Holding::Unsaved)
-        } else if bugle_platform::video_editor_active() {
-            Some(Holding::VideoEditor)
         } else {
             self.holding_config().filter(|h| *h != Holding::Api)
         }
@@ -619,7 +629,8 @@ impl App {
             return;
         }
         let launch = self.settings.launch.clone();
-        match relaunch::spawn(launch.config.as_deref(), launch.serve || self.api.is_some()) {
+        let from_welcome = self.settings.section == settings::WELCOME;
+        match relaunch::spawn(launch.config.as_deref(), launch.serve || self.api.is_some(), from_welcome) {
             Ok(()) => {
                 tracing::info!("relaunching");
                 self.quit(control_flow);
@@ -826,6 +837,16 @@ mod tests {
         // Deleted for good: the defaults apply.
         assert!(!w.settled(None));
         assert!(w.settled(None));
+    }
+
+    #[test]
+    fn a_sync_that_cannot_work_is_a_problem_of_the_file() {
+        let unknown = vec!["unknown key".to_string()];
+        assert_eq!(config_problems(&Config::default(), unknown.clone()), unknown);
+        let both = "[sync]\nfolder = \"/tmp/x\"\n[sync.s3]\nbucket = \"b\"\nendpoint = \"https://s3.example.com\"\n";
+        let problems = config_problems(&toml::from_str(both).unwrap(), unknown);
+        assert_eq!(problems.len(), 2);
+        assert!(problems[0].starts_with("[sync] sets both `folder` and `s3`"), "the toast shows the first: {problems:?}");
     }
 
     #[test]

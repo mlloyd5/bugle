@@ -38,7 +38,7 @@ There is no undo in this window. Use **Restore**, or drag the tabs back.
 
 ## Zoom in on clicks
 
-The editor can zoom in on the place you click and move out again. For this it needs a list of your clicks, which Bugle saves only if you ask for it before you record. [Clicks and the pointer](record.md#clicks-and-the-pointer) shows how. Without the list, the **Zoom** and **Click** menus are gray. They are also gray if you changed the size of a window while you recorded it.
+The editor can zoom in on the place you click and move out again. For this it needs a list of your clicks, which Bugle saves only if you ask for it before you record. Turn on **Save clicks for zooming later** in **Settings… → Recording**. [Clicks and the pointer](record.md#clicks-and-the-pointer) says more. Without the list, the **Zoom** and **Click** menus are gray. They are also gray if you changed the size of a window while you recorded it.
 
 Choose **1.5×**, **2×**, **2.5×** or **3×** in the **Zoom** menu. It applies to every click. The picture zooms in just before the click, stays there for a second and a half, and zooms out again. If the next click comes soon, the view moves over to it.
 
@@ -51,7 +51,7 @@ You can also leave **Zoom** at **Off** and set a value for a few clicks only.
 
 ## Smooth pointer
 
-**Smooth pointer** redraws the pointer along a calmer path, without small shakes. It works only with recordings made with `hide_cursor`, because the original pointer must not be in the picture. For those recordings it is on when you open the editor.
+**Smooth pointer** redraws the pointer along a calmer path, without small shakes. It works only with recordings made with `hide_cursor = true` in the [config file](record.md#clicks-and-the-pointer), because the original pointer must not be in the picture. For those recordings it is on when you open the editor.
 
 If you turn off both **Smooth pointer** and every zoom, such a recording is exported without a pointer.
 
@@ -97,13 +97,15 @@ You cannot quit Bugle from its menu while an export runs.
 | Delete | Restore the cut at the playhead |
 | Esc | Pause, or give up the cut you started |
 | ⌘E | Export |
-| ⌘W | Close the window |
+| ⌘W | Close the window. Bugle asks first if you have changes that are not exported |
 
 ## What is not saved
 
 Your cuts, zooms and choices exist only while the window is open.
 
-> Closing the window throws them away, and Bugle does not ask first. Quitting Bugle does the same. Export before you close.
+If you close the window with changes you have not exported, Bugle asks **Export your changes?** Choose **Export**, **Cancel** to go on, or **Discard** to lose them. If you changed nothing, the window closes at once.
+
+**Quit Bugle** does not work while there are such changes. Bugle tells you to export or close first. Logging out or restarting the Mac does not wait for you, and the changes are lost.
 
 You cannot change the cuts, the zoom or the smooth pointer in an exported file. Start again from the original recording, which Bugle never changes.
 

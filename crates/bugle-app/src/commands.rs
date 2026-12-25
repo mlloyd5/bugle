@@ -81,7 +81,7 @@ pub const MENU: &[Slot] = &[
     item("pin_latest", "Pin Latest", Command::Run(Action::PinLatest)),
     item("sync_latest", "Sync Latest", Command::Run(Action::SyncLatest)),
     Slot::Recent,
-    item("open_folder", "Open History Folder", Command::OpenFolder),
+    item("open_folder", "Open Save Folder", Command::OpenFolder),
     Slot::Separator,
     item("toggle_api", "Start Agent API", Command::ToggleApi),
     Slot::Item(Entry { name: "preferences", label: "Settings…", command: Command::Preferences, menu_key: Some("cmd+,") }),

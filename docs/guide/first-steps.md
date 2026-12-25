@@ -10,7 +10,7 @@ The first time you open Bugle, a window with the heading **Welcome to Bugle** ap
 2. In System Settings, turn on **Bugle** in the list **Screen & System Audio Recording**. Older versions of macOS call the list **Screen Recording**.
 3. Go back to the welcome window and click **Relaunch Bugle**. macOS applies the change only after Bugle restarts.
 
-The welcome window does not come back after that. Bugle is ready and waits in the menu bar. If the window does come back, the permission is still missing: repeat the steps.
+Bugle opens again with the window **Bugle is ready**, which shows where to find it and the main shortcuts. Close it when you have read it; it does not come back. If the window still asks for **Screen Recording**, the permission is missing: repeat the steps.
 
 The other permissions can wait:
 
@@ -74,7 +74,7 @@ Click the small picture to open the file. The panel closes when you click a butt
 
 Bugle saves everything in the folder **Bugle** inside your Pictures folder. A file is named after the date and time, for example `Bugle 2026-01-31 at 14.05.09.png`.
 
-- **Open History Folder** in the menu opens the save folder.
+- **Open Save Folder** in the menu opens the save folder.
 - **Recent Captures** in the menu lists the last five. Click one to open it.
 - To use another folder, open **Settings… → General** and click **Choose…** next to **Save to:**.
 
