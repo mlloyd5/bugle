@@ -245,15 +245,35 @@ fn recording(cfg: &Config, facts: &Facts) -> Vec<Value> {
     }
     let rates: Vec<(String, String)> = rates.iter().map(|f| (f.to_string(), format!("{f} frames per second"))).collect();
     let rates: Vec<(&str, &str)> = rates.iter().map(|(v, t)| (v.as_str(), t.as_str())).collect();
-    // Only the in-app recorder, which system audio needs, draws clicks
-    // itself, and only from macOS 15 on.
-    let clicks_need_15 = facts.macos < 15 && (r.system_audio || r.backend == RecordingBackend::StreamCapture);
+    // As the engine picks the recorder. Only Bugle's own uses the frame rate,
+    // and it draws clicks from macOS 15 on.
+    let clicks_saved = r.cursor_events || r.hide_cursor;
+    let own_recorder = facts.system_audio_available
+        && match r.backend {
+            RecordingBackend::StreamCapture => true,
+            RecordingBackend::SystemRecorder => false,
+            RecordingBackend::Auto => r.system_audio || clicks_saved,
+        };
+    let no_clicks = (own_recorder && facts.macos < 15).then_some(if r.system_audio {
+        "Needs macOS 15 when the Mac's own sound is recorded."
+    } else if clicks_saved {
+        "Needs macOS 15 when clicks are saved or the pointer is left out."
+    } else {
+        "Needs macOS 15 with recordings.backend = \"stream\" in the config file."
+    });
     let no_system_audio = if !facts.system_audio_available {
         Some("Needs macOS 14 or later.")
     } else if r.backend == RecordingBackend::SystemRecorder {
-        Some("Not with recordings.backend = \"system\" in the config file.")
+        Some("Not recorded with recordings.backend = \"system\" in the config file.")
     } else {
         None
+    };
+    let rate = if own_recorder {
+        None
+    } else if no_system_audio.is_some() {
+        Some("Not used: macOS makes the recording and picks the rate.")
+    } else {
+        Some("Used when the Mac's own sound is recorded or clicks are saved. Otherwise macOS picks the rate.")
     };
     vec![
         with(
@@ -263,14 +283,21 @@ fn recording(cfg: &Config, facts: &Facts) -> Vec<Value> {
         ),
         with(
             enabled(check("recordings.system_audio", "", "Record the Mac's own sound", r.system_audio), no_system_audio.is_none()),
-            "detail",
+            // Asked for in the file: recordings go on without it.
+            if r.system_audio { "warning" } else { "detail" },
             no_system_audio.map(str::to_string),
         ),
-        popup("recordings.video_fps", "Video:", &fps, &rates),
+        with(popup("recordings.video_fps", "Video:", &fps, &rates), "detail", rate.map(str::to_string)),
         with(
             check("recordings.highlight_clicks", "Pointer:", "Highlight mouse clicks", r.highlight_clicks),
             "detail",
-            clicks_need_15.then(|| "Needs macOS 15 when the Mac's own sound is recorded.".to_string()),
+            no_clicks.map(str::to_string),
+        ),
+        with(
+            // Leaving the pointer out saves the clicks too.
+            enabled(check("recordings.cursor_events", "", "Save clicks for zooming later", clicks_saved), !r.hide_cursor),
+            "detail",
+            "The video editor can then zoom in on them. Writes a small file next to each recording.".to_string(),
         ),
     ]
 }
@@ -478,7 +505,7 @@ pub fn change(id: &str, value: &str) -> Result<Vec<Edit>, String> {
     match id {
         "general.copy_to_clipboard" | "general.shutter_sound" | "quick_access.enabled" | "screenshots.window_shadow"
         | "screenshots.downscale_retina" | "recordings.microphone" | "recordings.system_audio" | "recordings.highlight_clicks"
-        | "sync.enabled" => set(flag()?.into()),
+        | "recordings.cursor_events" | "sync.enabled" => set(flag()?.into()),
         "quick_access.position" | "screenshots.format" | "sync.mode" => set(value.into()),
         "screenshots.jpeg_quality" | "recordings.video_fps" => {
             set(value.parse::<i64>().map_err(|_| format!("{id}: expected a number"))?.into())
@@ -550,6 +577,7 @@ mod tests {
             (RECORDING, "recordings.system_audio", "true", "true"),
             (RECORDING, "recordings.video_fps", "60", "60"),
             (RECORDING, "recordings.highlight_clicks", "true", "true"),
+            (RECORDING, "recordings.cursor_events", "true", "true"),
             (SHORTCUTS, "hotkeys.capture_window", "13:12", "⌃⌥W"),
             (SHORTCUTS, "hotkeys.record_window", "15:12", "⌃⌥R"),
             (SHORTCUTS, "hotkeys.capture_area", "", ""),
@@ -645,6 +673,37 @@ mod tests {
         f.screen = ScreenAccess::Granted;
         assert_eq!(row(&cfg, &f, WELCOME, "header")["title"], "Bugle is ready");
         assert_eq!(row(&cfg, &f, PERMISSIONS, "screen")["button"], "");
+    }
+
+    #[test]
+    fn recording_rows_say_what_the_recorder_in_use_cannot_do() {
+        let says = |toml: &str, f: &Facts, id: &str, key: &str| {
+            let cfg: Config = toml::from_str(&format!("[recordings]\n{toml}\n")).unwrap();
+            row(&cfg, f, RECORDING, &format!("recordings.{id}"))[key].as_str().unwrap_or_default().to_string()
+        };
+        let rate = |toml: &str, f: &Facts| says(toml, f, "video_fps", "detail");
+        let new = facts();
+        assert!(rate("", &new).contains("Otherwise macOS picks the rate"));
+        for own in ["system_audio = true", "cursor_events = true", "hide_cursor = true", "backend = \"stream\""] {
+            assert_eq!(rate(own, &new), "", "{own}");
+        }
+        let system = "backend = \"system\"\nsystem_audio = true";
+        assert!(rate(system, &new).starts_with("Not used"));
+        assert!(says(system, &new, "system_audio", "warning").contains("backend = \"system\""));
+        assert_eq!(says("", &new, "system_audio", "warning"), "");
+
+        let on_14 = Facts { macos: 14, ..facts() };
+        let clicks = |toml: &str, f: &Facts| says(toml, f, "highlight_clicks", "detail");
+        assert_eq!(clicks("", &on_14), "", "the recorder of macOS draws them");
+        assert!(clicks("system_audio = true", &on_14).contains("own sound"));
+        assert!(clicks("cursor_events = true", &on_14).contains("clicks are saved"));
+        assert!(clicks("hide_cursor = true", &on_14).contains("pointer is left out"));
+        assert!(clicks("backend = \"stream\"", &on_14).contains("stream"));
+        assert_eq!(clicks("system_audio = true", &new), "");
+        // Without Bugle's own recorder nothing chooses it.
+        let on_13 = Facts { macos: 13, system_audio_available: false, ..facts() };
+        assert_eq!(clicks("cursor_events = true", &on_13), "");
+        assert!(rate("cursor_events = true", &on_13).starts_with("Not used"));
     }
 
     #[test]

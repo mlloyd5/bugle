@@ -48,7 +48,7 @@ The **Style** menu works when the arrow or redact tool is active, or when you ha
 - Arrows can be **Standard**, **Double-headed**, **Slim** or **Tapered**.
 - Redactions can be **Pixelate**, **Blur**, **Black out** or **Secure blur**.
 
-The menu shows the name of the current style.
+The menu shows the name of the current style. For redactions it also warns that **Pixelate** and **Blur** are not safe for secrets.
 
 ## Move, change and delete
 

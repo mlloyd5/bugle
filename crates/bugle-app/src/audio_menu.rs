@@ -256,11 +256,11 @@ pub fn amount_label(db: f32) -> String {
 /// (`sck_available`: macOS 14 or later).
 pub fn requirement(cfg: &RecordingConfig, sck_available: bool) -> Option<&'static str> {
     if cfg.backend == RecordingBackend::SystemRecorder {
-        Some("Needs recordings.backend = \"auto\" or \"stream\"")
+        Some("Needs recordings.backend = \"auto\" or \"stream\" in the config file")
     } else if !sck_available {
         Some("Needs macOS 14 or later")
     } else if !(cfg.microphone && cfg.system_audio) {
-        Some("Needs microphone and system_audio on in [recordings]")
+        Some("Needs “Record the microphone” and “Record the Mac's own sound” on in Settings → Recording")
     } else {
         None
     }
@@ -643,7 +643,7 @@ mod tests {
     fn requirement_names_what_the_config_lacks() {
         let both = RecordingConfig { microphone: true, system_audio: true, ..Default::default() };
         assert_eq!(requirement(&both, true), None);
-        assert!(requirement(&RecordingConfig::default(), true).unwrap().contains("microphone and system_audio"));
+        assert!(requirement(&RecordingConfig::default(), true).unwrap().contains("Settings → Recording"));
         let sys_only = RecordingConfig { system_audio: true, ..Default::default() };
         assert!(requirement(&sys_only, true).is_some());
         assert!(requirement(&both, false).unwrap().contains("macOS 14"));

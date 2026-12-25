@@ -38,7 +38,7 @@ There is no undo in this window. Use **Restore**, or drag the tabs back.
 
 ## Zoom in on clicks
 
-The editor can zoom in on the place you click and move out again. For this it needs a list of your clicks, which Bugle saves only if you ask for it before you record. [Clicks and the pointer](record.md#clicks-and-the-pointer) shows how. Without the list, the **Zoom** and **Click** menus are gray. They are also gray if you changed the size of a window while you recorded it.
+The editor can zoom in on the place you click and move out again. For this it needs a list of your clicks, which Bugle saves only if you ask for it before you record. Turn on **Save clicks for zooming later** in **Settings… → Recording**. [Clicks and the pointer](record.md#clicks-and-the-pointer) says more. Without the list, the **Zoom** and **Click** menus are gray. They are also gray if you changed the size of a window while you recorded it.
 
 Choose **1.5×**, **2×**, **2.5×** or **3×** in the **Zoom** menu. It applies to every click. The picture zooms in just before the click, stays there for a second and a half, and zooms out again. If the next click comes soon, the view moves over to it.
 
@@ -51,7 +51,7 @@ You can also leave **Zoom** at **Off** and set a value for a few clicks only.
 
 ## Smooth pointer
 
-**Smooth pointer** redraws the pointer along a calmer path, without small shakes. It works only with recordings made with `hide_cursor`, because the original pointer must not be in the picture. For those recordings it is on when you open the editor.
+**Smooth pointer** redraws the pointer along a calmer path, without small shakes. It works only with recordings made with `hide_cursor = true` in the [config file](record.md#clicks-and-the-pointer), because the original pointer must not be in the picture. For those recordings it is on when you open the editor.
 
 If you turn off both **Smooth pointer** and every zoom, such a recording is exported without a pointer.
 

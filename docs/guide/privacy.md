@@ -48,7 +48,7 @@ The **history** has one line for each capture: the file's path, the time, the si
 
 The **log** has actions, file names and errors. It has no tokens and no keys. Only your user account can read it.
 
-If you turn on `cursor_events` or `hide_cursor` in the config file, Bugle also writes the pointer's positions and clicks to a file next to each recording. It never records what you type on the keyboard. Both are off by default.
+If you turn on **Save clicks for zooming later** in the **Recording** settings, or `hide_cursor` in the config file, Bugle also writes the pointer's positions and clicks to a file next to each recording. It never records what you type on the keyboard. Both are off by default.
 
 > When Bugle creates the config file, only your user account can read it. If you made the file yourself, run `chmod 600` on it.
 

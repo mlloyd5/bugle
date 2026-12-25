@@ -96,15 +96,16 @@ The pointer is always in a recording, unless you turn it off as shown below.
 
 To show where you click, open **Settings…**, choose **Recording** and turn on **Highlight mouse clicks**. This works for videos, not for GIFs. When Bugle uses its own recorder, it needs macOS 15 or later. [Frames per second](#frames-per-second) lists when that is, for example when you record the Mac's own sound.
 
-Bugle can also save a list of your pointer positions and clicks next to the recording. The [video editor](video-editor.md#zoom-in-on-clicks) uses it to zoom in where you click. Turn it on in the [config file](config.md):
+Bugle can also save a list of your pointer positions and clicks next to the recording. The [video editor](video-editor.md#zoom-in-on-clicks) uses it to zoom in where you click. Turn on **Save clicks for zooming later** in the same section before you record. The list is a small file that ends in `.events.json`. It never contains what you type.
+
+The editor can also draw the pointer along a smoother path. For that, the pointer must be left out of the recording. This needs macOS 14 or later and a line in the [config file](config.md):
 
 ```toml
 [recordings]
-cursor_events = true   # allows zooming in on clicks later
 hide_cursor = true     # leaves the pointer out, so the editor can draw a smoother one
 ```
 
-You can use the first line alone. The second one includes the first. Leaving the pointer out of a video needs macOS 14 or later. The list is a small file that ends in `.events.json`. It never contains what you type.
+This saves the clicks too, so **Save clicks for zooming later** is then on and gray.
 
 > With `hide_cursor`, the recorded video has no pointer in it. You get the pointer back when you export the recording from the video editor.
 
@@ -112,7 +113,7 @@ You can use the first line alone. The second one includes the first. Leaving the
 
 **Video:** in the **Recording** settings offers 24, 30 and 60 frames per second. macOS has a recorder of its own, and Bugle uses that one for a plain recording. It picks its own speed, so this setting then has no effect.
 
-The setting applies when Bugle uses its own recorder. That happens when you record the Mac's own sound or use `cursor_events` or `hide_cursor`. To use Bugle's recorder every time, on macOS 14 or later, add this to the [config file](config.md):
+The setting applies when Bugle uses its own recorder. That happens when you record the Mac's own sound, turn on **Save clicks for zooming later** or use `hide_cursor`. To use Bugle's recorder every time, on macOS 14 or later, add this to the [config file](config.md):
 
 ```toml
 [recordings]

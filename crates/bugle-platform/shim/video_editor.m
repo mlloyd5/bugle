@@ -508,12 +508,14 @@ int32_t bugle_video_editor_open(const char *title, double duration, uint32_t w, 
         e.uncutButton = vbutton(@"Restore", @"Restore the cut under the playhead, or drop the cut being marked (Delete)", e, VCMD_UNCUT);
 
         NSTextField *zoomLabel = [NSTextField labelWithString:@"Zoom"];
-        e.zoomPopup = vpopup(zoom_labels, n_zoom, e, @selector(zoomPicked:), @"Zoom in on clicks (needs a recording made with cursor events)");
+        e.zoomPopup = vpopup(zoom_labels, n_zoom, e, @selector(zoomPicked:),
+                             @"Zoom in on clicks, in recordings made with “Save clicks for zooming later” on in Settings → Recording");
         NSTextField *clickLabel = [NSTextField labelWithString:@"Click"];
         e.clickPopup = vpopup(click_labels, n_click, e, @selector(clickZoomPicked:),
                               @"Zoom of the click at the playhead (the markers under the timeline)");
         e.smoothBox = [NSButton checkboxWithTitle:@"Smooth pointer" target:e action:@selector(smoothToggled:)];
-        e.smoothBox.toolTip = @"Draw the pointer along a smoothed path (recordings made with the pointer hidden)";
+        e.smoothBox.toolTip =
+            @"Draw the pointer along a smoothed path, in recordings made with hide_cursor = true under [recordings] in the config file";
         e.smoothBox.refusesFirstResponder = YES;
         e.presetPopup = vpopup(preset_labels, n_presets, e, @selector(presetPicked:), @"Export format");
         e.exportButton = vbutton(@"Export", @"Export the clip as a new recording (⌘E)", e, VCMD_EXPORT);
