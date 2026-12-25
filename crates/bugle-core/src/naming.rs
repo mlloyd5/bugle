@@ -11,6 +11,7 @@
 use crate::BugleError;
 use chrono::Local;
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TEMPLATE: &str = "Bugle {date} at {time}";
@@ -132,7 +133,7 @@ pub fn reserve_path(dir: &Path, stem: &str, ext: &str) -> std::io::Result<Reserv
     let mut taken = None;
     for p in candidates(dir, stem, ext) {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(_) => return Ok(Reserved(p)),
+            Ok(f) => return Ok(Reserved { file: file_id(&f.metadata()?), path: p }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken = Some(e),
             Err(e) => return Err(e),
         }
@@ -140,21 +141,31 @@ pub fn reserve_path(dir: &Path, stem: &str, ext: &str) -> std::io::Result<Reserv
     Err(taken.unwrap_or_else(|| std::io::ErrorKind::AlreadyExists.into()))
 }
 
-/// A name taken by [`reserve_path`]. When it is dropped with the file still
-/// empty (nothing was saved) the file is removed.
+/// A name taken by [`reserve_path`]. When it is dropped with that empty file
+/// still there (nothing was saved) the file is removed; one that someone else
+/// made there since (the saved file was moved on by a sync, which freed the
+/// name) is not.
 #[derive(Debug)]
-pub struct Reserved(PathBuf);
+pub struct Reserved {
+    path: PathBuf,
+    file: (u64, u64),
+}
+
+/// The device and inode of a file.
+fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
+    (m.dev(), m.ino())
+}
 
 impl Reserved {
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for Reserved {
     fn drop(&mut self) {
-        if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.is_file() && m.len() == 0) {
-            let _ = std::fs::remove_file(&self.0);
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file() && m.len() == 0 && file_id(&m) == self.file) {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -180,6 +191,15 @@ mod tests {
         drop(all);
         let left: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
         assert_eq!(left, [written]);
+
+        // Saved and moved away: the name is someone else's when they take it.
+        let first = reserve_path(dir, "moved", "png").unwrap();
+        std::fs::write(first.path(), b"x").unwrap();
+        std::fs::rename(first.path(), dir.join("elsewhere")).unwrap();
+        let second = reserve_path(dir, "moved", "png").unwrap();
+        assert_eq!(first.path(), second.path());
+        drop(first);
+        assert!(second.path().exists());
 
         // A name taken by a link to nothing is taken.
         std::os::unix::fs::symlink("nowhere", dir.join("link")).unwrap();
