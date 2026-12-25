@@ -31,7 +31,7 @@ While Bugle records, the menu bar shows a dot and the time, for example `● 0:4
 
 The menu bar shows **Saving…** for a moment. Then a panel appears in the corner with the finished recording. Click **Edit** to trim it. [Edit a recording](video-editor.md) explains how. The other buttons are described under [The panel in the corner](capture.md#the-panel-in-the-corner).
 
-Wait until **Saving…** is gone before you start the next recording. Until then Bugle only says **Saving the previous recording…**.
+You can choose the next recording while the menu bar shows **Saving…**. Bugle asks what to record as soon as the first one is saved. Only one recording can wait.
 
 If the menu says **Recording in another Bugle process**, the recording was started from the command line or by an agent. Stop it there.
 

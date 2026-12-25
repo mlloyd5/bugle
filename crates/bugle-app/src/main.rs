@@ -618,6 +618,10 @@ struct App {
     /// yet), which first waits for a save in progress: shown as
     /// [`recording_view::Saving::RecordWaits`].
     record_running: bool,
+    /// A Record chosen while the worker was still saving after a Stop: it
+    /// goes to the worker once that is done ([`App::on_done`]). Shown as
+    /// [`recording_view::Saving::RecordWaits`] too.
+    record_next: Option<Action>,
     /// The action last handed to the worker, and when.
     last_action: Option<(Action, Instant)>,
     /// Quit was chosen while a recording was being saved: it goes on once
@@ -708,6 +712,12 @@ impl App {
         }
         let overlay = bugle_platform::select_rect_active() || bugle_platform::window_pick_active();
         if self.busy || overlay {
+            let waits = self.last_action.is_some_and(|(running, since)| recording_view::waits_for_stop(record, running, since.elapsed()));
+            if waits && !overlay {
+                tracing::debug!("{action:?} waits for the save");
+                self.record_next = Some(action);
+                return self.update_recording_ui();
+            }
             tracing::debug!("ignoring {action:?}: busy");
             let note = saving_note.or_else(|| {
                 let (running, since) = self.last_action?;
@@ -718,6 +728,12 @@ impl App {
             }
             return;
         }
+        self.send(action, record);
+    }
+
+    /// Hand `action` to the worker, which is free. `record`: as in
+    /// [`recording_view::Step::Send`].
+    fn send(&mut self, action: Action, record: bool) {
         self.quick_before_action(action);
         self.busy = true;
         self.last_action = Some((action, Instant::now()));
@@ -845,6 +861,11 @@ impl App {
         }
         // Started, failed or cancelled: no Record waits any more.
         self.record_running = false;
+        // Before the notice below, which `send` would take off screen again.
+        // As a panel it stays hidden until the new recording is over.
+        if let Some(next) = self.record_next.take().filter(|_| !self.quit_when_saved) {
+            self.send(next, true);
+        }
         match result {
             Ok(Some(n)) if self.quick_show(action, &n) => {
                 notifications::post(&n.title, &n.subtitle, n.open.as_deref(), n.thumb.as_deref())
@@ -862,11 +883,14 @@ impl App {
         let st = self.engine.record_status();
         // Every recording change (the Agent API's too) and tick comes here.
         self.own_recording = recording_view::still_own(self.own_recording.take(), &st);
-        let saving = recording_view::Saving::of(
-            self.engine.recording_saving(),
-            self.engine.recording_finishing(),
-            self.record_running,
-        );
+        let saving = match self.record_next {
+            Some(_) => recording_view::Saving::RecordWaits,
+            None => recording_view::Saving::of(
+                self.engine.recording_saving(),
+                self.engine.recording_finishing(),
+                self.record_running,
+            ),
+        };
         let shown = recording_view::view(&st, saving, &self.other_recordings, chrono::Utc::now());
         if self.recording_shown.as_ref() != Some(&shown) {
             let before = self.recording_shown.as_ref();
@@ -1339,6 +1363,7 @@ fn main() -> Result<()> {
         worker_tx,
         busy: false,
         record_running: false,
+        record_next: None,
         last_action: None,
         quit_when_saved: false,
         api: None,
