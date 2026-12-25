@@ -429,6 +429,13 @@ impl App {
         }
     }
 
+    /// `toast_error`, without its copy of the config line going to the log.
+    pub(crate) fn config_error(&self, what: &str, error: &anyhow::Error) {
+        let (shown, logged) = config_edit::report(what, error);
+        tracing::warn!("{logged}");
+        self.show_error(&shown);
+    }
+
     /// The file was just written by Bugle itself.
     fn note_own_write(&mut self) {
         self.settings.watch.know(stamp(&self.config_path));
@@ -553,10 +560,7 @@ impl App {
                 tracing::info!("the config file changed");
                 self.config_changed(cfg);
             }
-            Err(e) => {
-                tracing::warn!("the config file changed: {}", config_edit::for_log(&e));
-                self.toast_error(&format!("The config file has a mistake; Bugle keeps the settings it has.\n{}", config_edit::explain(&e)));
-            }
+            Err(e) => self.config_error("The config file has a mistake; Bugle keeps the settings it has.", &e),
         }
     }
 

@@ -630,6 +630,10 @@ impl App {
 
     fn toast_error(&self, msg: &str) {
         tracing::warn!("{msg}");
+        self.show_error(msg);
+    }
+
+    fn show_error(&self, msg: &str) {
         bugle_platform::toast_show(None, "Bugle", msg, None, 5.0);
         notifications::post("Bugle", msg, None, None);
     }
@@ -712,7 +716,7 @@ impl App {
         self.engine.set_recording_levels(self.items.audio.levels());
         match audio_menu::persist(&self.config_path, change) {
             Ok(cfg) => self.saved_config(cfg),
-            Err(e) => self.toast_error(&format!("Audio Levels: the change applies until Bugle quits but was not saved: {}", config_edit::explain(&e))),
+            Err(e) => self.config_error("Audio Levels: the change applies until Bugle quits but was not saved.", &e),
         }
     }
 

@@ -80,12 +80,16 @@ fn mistake(cause: &str) -> Option<(String, String, String)> {
         }
     }
     let mut why = why.join("\n");
+    // `invalid type: string "<the value>", expected …`: the value may belong to
+    // a key on another line, so what the line says does not matter here.
+    if let Some((_, wanted)) = why.rsplit_once(", expected ").filter(|_| why.starts_with("invalid ")) {
+        why = format!("expected {wanted}");
+    }
     let lower = line.to_lowercase();
     if ["token", "key", "secret", "password", "auth", "cookie", "header"].iter().any(|s| lower.contains(s)) {
         if let Some((key, _)) = line.split_once('=') {
             line = format!("{} = …", key.trim());
         }
-        // "invalid type: string "<the value>", expected …"
         if let Some((_, wanted)) = why.rsplit_once(", expected ") {
             why = format!("expected {wanted}");
         }
@@ -110,6 +114,11 @@ pub fn for_log(error: &anyhow::Error) -> String {
         mistake(&text).map_or(text, |(number, _, why)| format!("line {number}: {}", why.replace('\n', " ")))
     };
     error.chain().map(|e| part(&e)).collect::<Vec<_>>().join(": ")
+}
+
+/// `what` went wrong because of the config: the text to show and the one to log.
+pub fn report(what: &str, error: &anyhow::Error) -> (String, String) {
+    (format!("{what}\n{}", explain(error)), format!("{what} {}", for_log(error)))
 }
 
 /// `text` with `edits` applied, and the config that gives.
@@ -278,6 +287,12 @@ mod tests {
         assert!(log.ends_with("line 2: unknown variant `jpg`, expected one of `png`, `jpeg`, `webp`, `tiff`"), "{log}");
         assert!(log.contains("config.toml") && !log.contains('\n'), "{log}");
         assert_eq!(for_log(&anyhow!("disk full").context("writing")), "writing: disk full");
+        // A value on a line that does not say what it is.
+        for text in ["[api]\ntoken = [\n  \"hunter22\" oops\n]\n", "[api]\ntoken = [\n  \"hunter22\",\n]\n", "[api]\ncors = \"hunter22\"\n"] {
+            std::fs::write(&path, text).unwrap();
+            let (_, log) = report("Not read.", &Config::load_from(&path).unwrap_err());
+            assert!(log.starts_with("Not read. ") && log.contains("line ") && !log.contains("hunter22"), "{log}");
+        }
     }
 
     #[test]
