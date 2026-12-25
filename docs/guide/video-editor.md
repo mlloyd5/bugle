@@ -97,13 +97,15 @@ You cannot quit Bugle from its menu while an export runs.
 | Delete | Restore the cut at the playhead |
 | Esc | Pause, or give up the cut you started |
 | ⌘E | Export |
-| ⌘W | Close the window |
+| ⌘W | Close the window. Bugle asks first if you have changes that are not exported |
 
 ## What is not saved
 
 Your cuts, zooms and choices exist only while the window is open.
 
-> Closing the window throws them away, and Bugle does not ask first. Quitting Bugle does the same. Export before you close.
+If you close the window with changes you have not exported, Bugle asks **Export your changes?** Choose **Export**, **Cancel** to go on, or **Discard** to lose them. If you changed nothing, the window closes at once.
+
+**Quit Bugle** does not work while there are such changes. Bugle tells you to export or close first. Logging out or restarting the Mac does not wait for you, and the changes are lost.
 
 You cannot change the cuts, the zoom or the smooth pointer in an exported file. Start again from the original recording, which Bugle never changes.
 

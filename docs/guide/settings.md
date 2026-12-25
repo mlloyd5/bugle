@@ -142,7 +142,7 @@ Each row says **Allowed** or **Not allowed**. **Microphone:** can also say **Not
 
 macOS applies a change to **Screen Recording:** only after Bugle restarts. The row then says **Allowed once Bugle relaunches**. Click **Relaunch Bugle**.
 
-Bugle does not relaunch during a capture, a recording, a save or an export, while an editor has unsaved changes, or while the video editor is open. The window says what to finish first.
+Bugle does not relaunch during a capture, a recording, a save or an export, or while an editor has unsaved changes. In the video editor, those are changes you have not exported. The window says what to finish first.
 
 If a permission is on in System Settings and Bugle still says **Not allowed**, see [Troubleshooting](troubleshooting.md).
 

@@ -19,7 +19,8 @@
 // ends a cut at the playhead, Delete restores the cut under the playhead
 // (or drops the one being marked), ← / → step one frame, ↑ / Home go to the
 // in point, ↓ / End go to the out point, Esc pauses (or drops a cut being
-// marked), ⌘E exports, ⌘W closes.
+// marked), ⌘E exports, ⌘W closes (asking first when there are changes that
+// were not exported).
 //
 // Main thread only; needs a running AppKit loop. One video editor at a time.
 
@@ -109,7 +110,10 @@ typedef enum { DRAG_NONE, DRAG_PLAYHEAD, DRAG_IN, DRAG_OUT } DragKind;
 @property(nonatomic) void *ctx;
 @property(nonatomic) bugle_video_editor_free_t freeCtx;
 @property(nonatomic) BOOL busy;
+@property(nonatomic) BOOL unsaved;
 @property(nonatomic) BOOL closing;
+/// The question asked before closing, while it is up.
+@property(nonatomic, strong) NSAlert *question;
 - (void)emit:(int32_t)kind value:(double)value arg:(int32_t)arg;
 - (void)command:(int32_t)cmd;
 - (void)teardown;
@@ -381,7 +385,26 @@ typedef enum { DRAG_NONE, DRAG_PLAYHEAD, DRAG_IN, DRAG_OUT } DragKind;
         NSBeep();
         return NO;
     }
-    [self teardown];
+    if (!self.unsaved) {
+        [self teardown];
+        return NO;
+    }
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Export your changes?";
+    alert.informativeText = @"Exporting writes a new file; the original recording is left as it is.";
+    [alert addButtonWithTitle:@"Export"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Discard"];
+    self.question = alert;
+    __weak BugleVideoEditor *weak = self;
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse r) {
+                      BugleVideoEditor *e = weak;
+                      e.question = nil;
+                      if (!e || e.closing) return;
+                      if (r == NSAlertFirstButtonReturn) [e command:VCMD_EXPORT];
+                      else if (r == NSAlertThirdButtonReturn) [e teardown];
+                  }];
     return NO;
 }
 
@@ -393,6 +416,7 @@ typedef enum { DRAG_NONE, DRAG_PLAYHEAD, DRAG_IN, DRAG_OUT } DragKind;
     __attribute__((objc_precise_lifetime)) BugleVideoEditor *keep = self;
     if (g_video_editor == self) g_video_editor = nil;
     NSWindow *w = self.window;
+    if (w.attachedSheet) [w endSheet:w.attachedSheet];
     w.delegate = nil;
     [w orderOut:nil];
     void *ctx = self.ctx;
@@ -610,10 +634,10 @@ void bugle_video_editor_set_frame(const uint8_t *rgba, uint32_t w, uint32_t h) {
 /// Replace the state of every control. `cuts` holds `n_cuts` removed ranges
 /// as pairs of seconds; `cut_mark` is where a cut being marked starts (NAN:
 /// none). `time_text` is the line next to the play button. A busy window (an export is running) disables its controls
-/// and refuses to close.
+/// and refuses to close; one with `unsaved` changes (not exported) asks first.
 void bugle_video_editor_set_state(double playhead, double in_point, double out_point, const double *cuts, int32_t n_cuts,
                                   double cut_mark, int32_t can_uncut, int32_t playing, int32_t zoom, int32_t smooth,
-                                  int32_t preset, int32_t can_zoom, int32_t can_smooth, int32_t busy, int32_t click_zoom,
+                                  int32_t preset, int32_t can_zoom, int32_t can_smooth, int32_t busy, int32_t unsaved, int32_t click_zoom,
                                   const char *time_text) {
     @autoreleasepool {
         BugleVideoEditor *e = g_video_editor;
@@ -637,6 +661,8 @@ void bugle_video_editor_set_state(double playhead, double in_point, double out_p
         if (e.clickPopup.numberOfItems > 0) [e.clickPopup selectItemAtIndex:onClick ? click_zoom : 0];
         e.smoothBox.state = smooth ? NSControlStateValueOn : NSControlStateValueOff;
         e.busy = busy != 0;
+        e.unsaved = unsaved != 0;
+        e.window.documentEdited = e.unsaved;
         BOOL on = !e.busy;
         e.playButton.enabled = on;
         e.inButton.enabled = on;
@@ -727,7 +753,7 @@ int32_t bugle_video_editor_track_frame(double *out) {
     return found;
 }
 
-/// Close the video editor. Safe to call from inside the callback.
+/// Close the video editor without asking. Safe to call from inside the callback.
 void bugle_video_editor_close(void) {
     @autoreleasepool {
         __attribute__((objc_precise_lifetime)) BugleVideoEditor *e = g_video_editor;
@@ -754,6 +780,19 @@ void bugle_video_editor_focus(void) {
 void bugle_video_editor_inject(int32_t kind, double value, int32_t arg) {
     @autoreleasepool {
         [g_video_editor emit:kind value:value arg:arg];
+    }
+}
+
+/// Smoke test: whether the question asked before closing is up (1 or 0); with
+/// `button` 0 to 2 (Export, Cancel, Discard) that button is clicked. Main
+/// thread only.
+int32_t bugle_video_editor_smoke_question(int32_t button) {
+    @autoreleasepool {
+        BugleVideoEditor *e = g_video_editor;
+        if (!e.question || !e.window.attachedSheet) return 0;
+        NSArray<NSButton *> *buttons = e.question.buttons;
+        if (button >= 0 && button < (int32_t)buttons.count) [buttons[button] performClick:nil];
+        return 1;
     }
 }
 

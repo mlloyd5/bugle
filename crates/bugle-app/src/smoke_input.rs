@@ -20,7 +20,7 @@ use crate::video_editor::{CLICK_ZOOMS, PRESETS};
 use crate::video_editor_window::{self, VideoEditorMsg};
 use crate::{AppEvent, Proxy};
 use bugle_markup::Shape;
-use bugle_platform::smoke_input::{self as input, Key, Mods, Paste, PopupPick, Target, VideoEditorPart};
+use bugle_platform::smoke_input::{self as input, Key, Mods, Paste, PopupPick, Target, VideoEditorAnswer, VideoEditorPart};
 use image::RgbaImage;
 use std::fmt::Display;
 use std::sync::mpsc;
@@ -94,7 +94,8 @@ pub(crate) fn poll<T>(within: Duration, mut f: impl FnMut() -> Option<T>) -> Opt
 /// it and a drag does not, the in and out handles); the keys Space, I, O, C,
 /// Delete, forward delete, the arrows, Home, End and Esc; the Set In, Set
 /// Out, Cut, Restore and play buttons and the Smooth pointer check box; the
-/// preset, zoom and click-zoom menus; and ⌘W, or ⌘E with
+/// preset, zoom and click-zoom menus; and ⌘W, which must ask about the changes
+/// (answered with Cancel, then with Discard), or ⌘E with
 /// `BUGLE_SMOKE_SAVE` (which exports). The Export button is not clicked.
 fn video_editor(proxy: &Proxy, c: &mut Checks) {
     const T: Target = Target::VideoEditor;
@@ -301,9 +302,20 @@ fn video_editor(proxy: &Proxy, c: &mut Checks) {
         let closed = poll(Duration::from_secs(15), || (!active()).then_some(())).is_some();
         c.check(&format!("⌘E exports, and the window closes when written (key route {route:?})"), closed, format!("after {:.1}s", t0.elapsed().as_secs_f64()));
     } else {
-        let route = input::key(T, Key::Char('w'), Mods::COMMAND);
+        let answer = |a: VideoEditorAnswer| {
+            input::key(T, Key::Char('w'), Mods::COMMAND);
+            let asked = poll(Duration::from_secs(2), || input::video_editor_question(None).then_some(())).is_some();
+            // Let the sheet slide in: it takes no click before.
+            std::thread::sleep(Duration::from_millis(500));
+            asked && input::video_editor_question(Some(a))
+        };
+        let asked = answer(VideoEditorAnswer::Cancel);
+        let gone = poll(Duration::from_secs(2), || (!input::video_editor_question(None)).then_some(())).is_some();
+        std::thread::sleep(Duration::from_millis(500));
+        c.check("⌘W asks about the changes, and Cancel keeps the window", asked && gone && active(), format!("asked {asked}, answered {gone}"));
+        let asked = answer(VideoEditorAnswer::Discard);
         let closed = poll(Duration::from_secs(2), || (!active()).then_some(())).is_some();
-        c.check(&format!("⌘W closes the window (key route {route:?})"), closed, format!("after {:.1}s", t0.elapsed().as_secs_f64()));
+        c.check("⌘W and Discard close the window", asked && closed, format!("asked {asked}, after {:.1}s", t0.elapsed().as_secs_f64()));
     }
     cleanup();
     // The export's quick-access panel goes with the step.

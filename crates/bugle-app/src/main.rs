@@ -1086,7 +1086,11 @@ impl App {
             bugle_platform::video_editor_focus();
             return self.toast_error("Edit Video: an export is running; quit once it has finished");
         }
-        // Closing that window would ask; quitting must not discard more.
+        // Closing these windows would ask; quitting must not discard more.
+        if video_editor_window::unsaved() {
+            bugle_platform::video_editor_focus();
+            return self.toast_error("Edit Video: export or close the open recording first, then quit");
+        }
         if let Some(window) = editor_window::unsaved() {
             bugle_platform::editor_focus(window);
             return self.toast_error("Annotate: save or close the open editor first, then quit");

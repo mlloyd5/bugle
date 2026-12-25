@@ -122,6 +122,16 @@ If **Sync Latest** is gray, Bugle has no destination it can use. Open **Settings
 
 [Connect an agent](agents.md) has the full setup.
 
+## Bugle does not quit
+
+Something would be lost. Bugle brings the window forward and says what to do:
+
+- **An editor has annotations you have not saved.** Save them or close the window. See [Annotate a capture](annotate.md).
+- **The video editor has changes you have not exported.** Click **Export**, or close the window and choose **Discard**.
+- **An export is running.** Wait until it is done.
+
+If a recording is still being saved, Bugle quits by itself afterwards.
+
 ## Bugle can't read its config file
 
 The config file has a mistake, and the message names the line. You see it when Bugle starts. Click one of these:
