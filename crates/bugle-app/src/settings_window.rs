@@ -512,7 +512,7 @@ impl App {
         }
     }
 
-    fn apply_pending(&mut self) {
+    pub(crate) fn apply_pending(&mut self) {
         if !self.settings.pending || self.holding_config().is_some() {
             return;
         }

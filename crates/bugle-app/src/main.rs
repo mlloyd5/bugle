@@ -478,8 +478,9 @@ struct ApiHandle {
     /// It listens ([`AppEvent::ApiStarted`] came): it ending before that
     /// means it could not start.
     listening: bool,
-    /// What to tell the user about its token once it does.
-    about_token: &'static str,
+    /// What to tell the user about its token once it does; `None` when that
+    /// would take a notice that matters more off screen.
+    about_token: Option<&'static str>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -510,7 +511,7 @@ fn start_api(
         };
         send(AppEvent::ApiStopped(generation, res.err().map(|e| format!("{e:#}"))));
     })?;
-    Ok(ApiHandle { generation, listening: false, about_token, shutdown: Some(tx) })
+    Ok(ApiHandle { generation, listening: false, about_token: Some(about_token), shutdown: Some(tx) })
 }
 
 /// Whether the server of start `generation` is one that `api` replaced: it
@@ -713,7 +714,7 @@ impl App {
         let overlay = bugle_platform::select_rect_active() || bugle_platform::window_pick_active();
         if self.busy || overlay {
             let waits = self.last_action.is_some_and(|(running, since)| recording_view::waits_for_stop(record, running, since.elapsed()));
-            if waits && !overlay {
+            if waits && !overlay && !self.quit_when_saved {
                 tracing::debug!("{action:?} waits for the save");
                 self.record_next = Some(action);
                 return self.update_recording_ui();
@@ -863,7 +864,9 @@ impl App {
         self.record_running = false;
         // Before the notice below, which `send` would take off screen again.
         // As a panel it stays hidden until the new recording is over.
-        if let Some(next) = self.record_next.take().filter(|_| !self.quit_when_saved) {
+        if let Some(next) = self.record_next.take() {
+            // A setting changed during the recording counts from this one on.
+            self.apply_pending();
             self.send(next, true);
         }
         match result {
@@ -1109,7 +1112,8 @@ impl App {
     fn on_api_started(&mut self, generation: u64) {
         let Some(api) = self.api.as_mut().filter(|a| a.generation == generation) else { return };
         api.listening = true;
-        let text = format!("http://{}/v1\n{}", self.engine.config.api.bind, api.about_token);
+        let Some(about_token) = api.about_token else { return };
+        let text = format!("http://{}/v1\n{about_token}", self.engine.config.api.bind);
         bugle_platform::toast_show(None, "Agent API running", &text, None, 5.0);
     }
 
@@ -1151,6 +1155,8 @@ impl App {
         // while: exiting now would lose it.
         if self.saving_recording() {
             self.quit_when_saved = true;
+            // It would open its picker just as Bugle quits.
+            self.record_next = None;
             bugle_platform::toast_show(None, "Bugle", "Saving the recording, then quitting", None, 5.0);
             return;
         }
@@ -1394,7 +1400,12 @@ fn main() -> Result<()> {
     }
     tracing::info!("Bugle is in the menu bar (saving to {})", engine.config.save_dir().display());
     app.hotkeys_skipped(&hotkey_warnings);
-    app.config_ignored(&settings_window::config_problems(&engine.config, config_warnings));
+    let problems = settings_window::config_problems(&engine.config, config_warnings);
+    app.config_ignored(&problems);
+    if let Some(api) = app.api.as_mut().filter(|_| !(hotkey_warnings.is_empty() && problems.is_empty())) {
+        // There is one toast at a time, and the API's comes a moment later.
+        api.about_token = None;
+    }
 
     if !cli.smoke_test {
         app.welcome_at_launch(first_launch, cli.relaunched);
@@ -1819,7 +1830,7 @@ mod tests {
 
     #[test]
     fn a_replaced_api_server_ending_leaves_the_new_one_alone() {
-        let handle = |generation| ApiHandle { generation, listening: true, about_token: "", shutdown: None };
+        let handle = |generation| ApiHandle { generation, listening: true, about_token: None, shutdown: None };
         assert!(replaced(Some(&handle(2)), 1), "stopped and started again meanwhile");
         assert!(!replaced(Some(&handle(2)), 2), "it stopped by itself, or never bound");
         assert!(!replaced(None, 2), "stopped by the user");
