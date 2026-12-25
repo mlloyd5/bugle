@@ -5,12 +5,13 @@
 
 use crate::color::Color;
 use crate::model::*;
-use ab_glyph::{FontVec, PxScale};
+use ab_glyph::{Font, FontVec, PxScale};
 use anyhow::{anyhow, Context, Result};
 use bugle_core::{Point, Rect};
 use image::{imageops, GenericImageView, Rgba, RgbaImage};
 use imageproc::drawing::{draw_text_mut, text_size, Blend};
 use std::path::Path;
+use std::sync::OnceLock;
 
 const FONT_CANDIDATES: &[(&str, u32)] = &[
     ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
@@ -21,16 +22,36 @@ const FONT_CANDIDATES: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
 ];
 
+/// Used for labels with characters the main font lacks (Chinese, Japanese,
+/// Korean, symbols): the one system font that covers them all in outlines
+/// `ab_glyph` can read. It has no emoji.
+const FALLBACK_FONT: &str = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
+
 /// Rendering defaults (filled from `MarkupConfig`).
 pub struct Renderer {
     pub font: FontVec,
     pub defaults: Style,
+    /// [`FALLBACK_FONT`] (23 MB), read by the first label that needs it.
+    fallback: OnceLock<Option<FontVec>>,
 }
 
 impl Renderer {
     pub fn new(font_path: Option<&Path>, defaults: Style) -> Result<Self> {
         let font = load_font(font_path)?;
-        Ok(Self { font, defaults })
+        Ok(Self { font, defaults, fallback: OnceLock::new() })
+    }
+
+    /// The font to measure and draw `text` with: the main one, unless the
+    /// fallback has more of its characters. One font per label, so its lines
+    /// match.
+    fn font_for(&self, text: &str) -> &FontVec {
+        let missing = |f: &FontVec| text.chars().filter(|c| !c.is_whitespace() && !c.is_control() && f.glyph_id(*c).0 == 0).count();
+        let lacking = missing(&self.font);
+        if lacking == 0 {
+            return &self.font;
+        }
+        let fallback = self.fallback.get_or_init(|| load_font(Some(Path::new(FALLBACK_FONT))).ok());
+        fallback.as_ref().filter(|f| missing(f) < lacking).unwrap_or(&self.font)
     }
 
     pub fn with_defaults() -> Result<Self> {
@@ -51,9 +72,11 @@ impl Renderer {
         };
         doc.output_size(img.width(), img.height())?;
         let base = doc.style.merged(&self.defaults);
+        // The configured color is for strokes; a marker pen is yellow.
+        let marker = doc.style.color.unwrap_or(Color::YELLOW);
         let mut counter = 0u32;
         for shape in &doc.shapes {
-            self.draw_shape(&mut img, shape, &base, &mut counter)?;
+            self.draw_shape(&mut img, shape, &base, marker, &mut counter)?;
         }
         if let Some(canvas) = &doc.canvas {
             img = apply_canvas(&img, canvas)?;
@@ -69,7 +92,7 @@ impl Renderer {
         Ok(img)
     }
 
-    fn draw_shape(&self, img: &mut RgbaImage, shape: &Shape, base: &Style, counter: &mut u32) -> Result<()> {
+    fn draw_shape(&self, img: &mut RgbaImage, shape: &Shape, base: &Style, marker: Color, counter: &mut u32) -> Result<()> {
         match shape {
             Shape::Rectangle { rect, radius, style } => {
                 let st = style.merged(base);
@@ -122,7 +145,7 @@ impl Renderer {
             }
             Shape::Highlight { rect, style } => {
                 let st = style.merged(base);
-                let c = st.color.unwrap_or(Color::YELLOW);
+                let c = style.color.unwrap_or(marker);
                 multiply_rect(img, rect, c, apply_opacity(c, &st));
             }
             Shape::Counter { at, number, style } => {
@@ -184,9 +207,10 @@ impl Renderer {
 
     fn draw_text(&self, img: &mut RgbaImage, at: Point, text: &str, size: f32, color: Color, background: Option<Color>) {
         let scale = PxScale::from(size);
+        let font = self.font_for(text);
         let line_h = (size * 1.25).round() as f64;
         let lines = text_lines(text);
-        let widths: Vec<u32> = lines.iter().map(|l| text_size(scale, &self.font, l).0).collect();
+        let widths: Vec<u32> = lines.iter().map(|l| text_size(scale, font, l).0).collect();
         let max_w = widths.iter().copied().max().unwrap_or(0) as f64;
         let total_h = line_h * lines.len().max(1) as f64;
         if let Some(bg) = background {
@@ -203,7 +227,7 @@ impl Renderer {
                 at.x.round() as i32,
                 (at.y + i as f64 * line_h).round() as i32,
                 scale,
-                &self.font,
+                font,
                 line,
             );
         }
@@ -404,7 +428,8 @@ fn draw_arrow(img: &mut RgbaImage, from: Point, to: Point, style: ArrowStyle, wi
     }
     let (ux, uy) = (dx / len, dy / len);
     let (nx, ny) = (-uy, ux);
-    let head_len = (w * 4.0).clamp(10.0, len * 0.5);
+    // Not `clamp`: it panics when half a short arrow is less than 10 px.
+    let head_len = (w * 4.0).max(10.0).min(len * 0.5);
     let head_w = match style {
         ArrowStyle::Slim => w * 2.5,
         ArrowStyle::Fancy => w * 4.0,
@@ -544,7 +569,10 @@ fn blur_region(img: &mut RgbaImage, x0: u32, y0: u32, w: u32, h: u32, sigma: f32
 
 fn redact(img: &mut RgbaImage, r: &Rect, mode: RedactStyle, strength: f32) {
     let Some((x0, y0, w, h)) = clamp_rect(img, r) else { return };
-    let auto_block = ((w.min(h) as f32) / 8.0).clamp(6.0, 24.0);
+    // Coarse enough that a line of text, whose box is about as tall as the
+    // line, comes out two or three blocks tall: smaller ones stay legible,
+    // above all on a Retina capture.
+    let auto_block = ((w.min(h) as f32) / 3.0).clamp(12.0, 32.0);
     match mode {
         RedactStyle::Pixelate => pixelate_region(img, x0, y0, w, h, if strength > 0.0 { strength as u32 } else { auto_block as u32 }),
         RedactStyle::Blur => blur_region(img, x0, y0, w, h, if strength > 0.0 { strength } else { auto_block / 1.5 }),
@@ -566,7 +594,7 @@ fn redact(img: &mut RgbaImage, r: &Rect, mode: RedactStyle, strength: f32) {
 }
 
 fn crop(src: &RgbaImage, r: Rect) -> Result<RgbaImage> {
-    let (x0, y0, w, h) = clamp_rect(src, &r).ok_or_else(|| anyhow!("crop rect {r} is outside the image"))?;
+    let (x0, y0, w, h) = clamp_rect(src, &r).ok_or_else(|| invalid("crop", format!("{r} is outside the image ({}x{})", src.width(), src.height())))?;
     Ok(src.view(x0, y0, w, h).to_image())
 }
 
@@ -731,6 +759,29 @@ mod tests {
         // Something was drawn on the padded background.
         let corner = out.get_pixel(2, 2);
         assert!(corner.0[3] == 255);
+    }
+
+    /// The built-in stroke color is red, which made a highlight red too.
+    #[test]
+    fn a_highlight_is_yellow_unless_the_document_has_a_color() {
+        let drawn = |doc: serde_json::Value| {
+            let doc = serde_json::from_value(doc).unwrap();
+            render(&RgbaImage::from_pixel(20, 20, Rgba([255; 4])), &doc).unwrap().get_pixel(10, 10).0
+        };
+        let rect = serde_json::json!({"x":0,"y":0,"w":20,"h":20});
+        let of = |c: &str| drawn(serde_json::json!({"shapes": [{"type":"highlight","rect":rect,"color":c}]}));
+        assert_ne!(of("yellow"), of("red"));
+        assert_eq!(drawn(serde_json::json!({"shapes": [{"type":"highlight","rect":rect}]})), of("yellow"));
+        let styled = serde_json::json!({"style":{"color":"green"},"shapes": [{"type":"highlight","rect":rect}]});
+        assert_eq!(drawn(styled), of("green"));
+    }
+
+    #[test]
+    fn a_crop_outside_the_image_is_an_invalid_request() {
+        let doc = serde_json::from_value(serde_json::json!({"crop":{"x":500,"y":0,"w":10,"h":10}})).unwrap();
+        let e = render(&base(), &doc).unwrap_err();
+        assert!(matches!(e.downcast_ref::<bugle_core::BugleError>(), Some(bugle_core::BugleError::Invalid(_))), "{e}");
+        assert!(e.to_string().contains("crop") && e.to_string().contains("200x120"), "{e}");
     }
 
     #[test]
@@ -947,6 +998,33 @@ mod tests {
     }
 
     #[test]
+    fn labels_fall_back_to_a_font_with_their_characters() {
+        let r = Renderer::with_defaults().unwrap();
+        for text in ["Hello", "Žluťoučký kůň", "Привет", "a\nb\tc", ""] {
+            assert!(std::ptr::eq(r.font_for(text), &r.font), "{text:?}");
+        }
+        assert!(r.fallback.get().is_none(), "not read until a label needs it");
+        for text in ["日本語", "漢字 kanji", "한국어", "done ✓"] {
+            let f = r.font_for(text);
+            assert!(!std::ptr::eq(f, &r.font), "{text:?}");
+            assert!(text.chars().filter(|c| !c.is_whitespace()).all(|c| f.glyph_id(c).0 != 0), "{text:?}");
+        }
+        // Neither font has emoji: the label keeps the main one.
+        assert!(std::ptr::eq(r.font_for("ok 👍"), &r.font));
+
+        // Drawn with it: two different characters are not the same empty box.
+        let draw = |text: &str| {
+            let doc: Annotation = serde_json::from_value(serde_json::json!({
+                "shapes": [{"type":"text","at":{"x":10,"y":10},"text":text,"font_size":40,"color":"black"}]
+            }))
+            .unwrap();
+            r.render(&base(), &doc).unwrap()
+        };
+        assert!(inked(&draw("日"), (0, 0, 200, 120)) > 50);
+        assert_ne!(draw("日"), draw("本"));
+    }
+
+    #[test]
     fn multi_line_labels_draw_every_line() {
         // 20 px font: lines start 25 px apart. A lone `\r` (as some text
         // fields send it) breaks the line too.
@@ -989,6 +1067,24 @@ mod tests {
         assert!(inked(&slim, shaft) < inked(&standard, shaft));
         assert!(inked(&fancy, (25, 50, 20, 20)) < inked(&standard, (25, 50, 20, 20)));
         assert_ne!(standard, fancy);
+    }
+
+    /// Arrows shorter than 20 px panicked, which failed every render of the
+    /// document they were in.
+    #[test]
+    fn short_arrows_render() {
+        for style in ["standard", "fancy", "slim", "double"] {
+            for len in 1..=25 {
+                for (dx, dy) in [(len, 0), (0, -len), (len, len)] {
+                    let doc: Annotation = serde_json::from_value(serde_json::json!({
+                        "shapes": [{"type":"arrow","from":{"x":60,"y":60},"to":{"x":60 + dx,"y":60 + dy},"arrow":style}]
+                    }))
+                    .unwrap();
+                    let out = render(&base(), &doc).unwrap();
+                    assert!(inked(&out, (0, 0, 200, 120)) > 0, "{style} arrow {dx},{dy} drew nothing");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1120,6 +1216,23 @@ mod tests {
         let doc = Annotation { crop: Some(Rect::new(10.0, 10.0, 100.0, 50.0)), scale: Some(0.5), ..Default::default() };
         let out = render(&base(), &doc).unwrap();
         assert_eq!((out.width(), out.height()), (50, 25));
+    }
+
+    #[test]
+    fn a_pixelated_line_of_text_is_a_few_blocks_tall() {
+        for h in [16, 28, 44, 60] {
+            let mut img = RgbaImage::from_pixel(400, 100, Rgba([255; 4]));
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                *p = Rgba([(x * 37 + y * y * 11) as u8, (y * 23) as u8, 0, 255]);
+            }
+            let doc: Annotation = serde_json::from_value(serde_json::json!({
+                "shapes": [{"type":"redact","rect":{"x":0,"y":0,"w":300,"h":h}}]
+            }))
+            .unwrap();
+            let out = render(&img, &doc).unwrap();
+            let rows = 1 + (1..h).filter(|&y| (0..300).any(|x| out.get_pixel(x, y) != out.get_pixel(x, y - 1))).count();
+            assert!(rows <= 4, "{h} px: {rows} rows of blocks");
+        }
     }
 
     #[test]

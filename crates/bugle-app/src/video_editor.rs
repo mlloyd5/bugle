@@ -190,6 +190,19 @@ impl VideoEditor {
         self.busy
     }
 
+    /// Whether an export would write something else than it would have when the
+    /// editor opened: work that closing the window loses.
+    pub fn has_unsaved(&self) -> bool {
+        let r = self.request();
+        r.start.is_some()
+            || r.end.is_some()
+            || !r.cuts.is_empty()
+            || r.zoom.is_some()
+            || !r.click_zooms.is_empty()
+            || r.smooth_cursor != self.caps.smooth
+            || self.preset != 0
+    }
+
     /// While an export runs every event is ignored.
     pub fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
@@ -514,6 +527,7 @@ impl VideoEditor {
             can_zoom: self.caps.zoom,
             can_smooth: self.caps.smooth,
             busy: self.busy,
+            unsaved: self.has_unsaved(),
             click_zoom: self.selected_click().map(|i| self.click_zoom[i]),
             clicks: (0..self.clicks.len())
                 .map(|i| ClickMarker { t: self.clicks[i], level: self.click_level(i), selected: Some(i) == self.selected_click() })
@@ -805,6 +819,41 @@ mod tests {
         assert!((quiet[0] - 0.1).abs() < 1e-6 && (quiet[1] - 0.5).abs() < 1e-6, "quiet stays quiet: {quiet:?}");
         assert_eq!(waveform_levels(&[f32::NAN, 2.0]), vec![0.0, 1.0]);
         assert!(waveform_levels(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_what_an_export_would_keep_is_unsaved() {
+        let now = Instant::now();
+        // A hidden pointer starts smoothed: not a change.
+        let mut e = editor(ALL);
+        assert!(!e.has_unsaved() && !e.state().unsaved);
+        // Looking around is none either, nor is a cut only started.
+        for ev in [E::Seek(3.0), E::Command(C::PlayPause), E::Command(C::Escape), E::Command(C::StepForward), E::Command(C::Cut)] {
+            e.handle(ev, now);
+            assert!(!e.has_unsaved(), "{ev:?}");
+        }
+        e.handle(E::Seek(4.0), now);
+        e.handle(E::Command(C::Cut), now);
+        assert!(e.has_unsaved() && e.state().unsaved);
+        e.handle(E::Command(C::Uncut), now);
+        assert!(!e.has_unsaved(), "restored: as it was opened");
+        let gif = PRESETS.iter().position(|p| *p == ExportPreset::Gif).unwrap();
+        let changes = [
+            (E::SetIn(1.0), E::SetIn(0.0)),
+            (E::SetOut(9.0), E::SetOut(10.0)),
+            (E::Zoom(2), E::Zoom(0)),
+            (E::Smooth(false), E::Smooth(true)),
+            (E::Preset(gif), E::Preset(0)),
+        ];
+        for (change, back) in changes {
+            e.handle(change, now);
+            assert!(e.has_unsaved(), "{change:?}");
+            e.handle(back, now);
+            assert!(!e.has_unsaved(), "{back:?}");
+        }
+        e.handle(E::Seek(2.0), now);
+        e.handle(E::ClickZoom(3), now);
+        assert!(e.has_unsaved(), "one click zoomed");
     }
 
     #[test]

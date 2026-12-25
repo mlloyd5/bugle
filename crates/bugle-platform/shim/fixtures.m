@@ -3,9 +3,20 @@
 // object from the CLI and app binaries.
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include "shim.h"
+
+void bugle_fixture_overlay_frame(double x, double y, double w, double h, double *out) {
+    @autoreleasepool {
+        NSRect f = bugle_overlay_window([NSWindow class], NSMakeRect(x, y, w, h)).frame;
+        out[0] = f.origin.x;
+        out[1] = f.origin.y;
+        out[2] = f.size.width;
+        out[3] = f.size.height;
+    }
+}
 
 static char *fixture_error(NSString *fmt, ...) {
     va_list ap;
@@ -40,7 +51,7 @@ static BOOL ready_to_append(AVAssetWriter *writer, AVAssetWriterInput *in, NSStr
 }
 
 char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double seconds, double amplitude, int32_t overlap,
-                                double delay, int32_t video) {
+                                double delay, int32_t video, const char *interrupted) {
     @autoreleasepool {
         if (tracks < 1 || tracks > 8 || !(seconds > 0 && seconds <= 60) || !(delay >= 0 && delay < seconds)) {
             return fixture_error(@"bad tone fixture parameters");
@@ -48,10 +59,8 @@ char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double sec
         NSURL *out = [NSURL fileURLWithPath:[NSString stringWithUTF8String:out_path]];
         [[NSFileManager defaultManager] removeItemAtURL:out error:nil];
         NSError *err = nil;
-        AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:out fileType:AVFileTypeMPEG4 error:&err];
+        AVAssetWriter *writer = bugle_recording_writer(out, &err);
         if (!writer) return fixture_error(@"AVAssetWriter: %@", err.localizedDescription);
-        // Header first, like the recorder's own files.
-        writer.shouldOptimizeForNetworkUse = YES;
         NSDictionary *aac = @{
             AVFormatIDKey: @(kAudioFormatMPEG4AAC),
             AVSampleRateKey: @48000,
@@ -179,6 +188,22 @@ char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double sec
             NSString *why = failure ?: writer.error.localizedDescription ?: @"append failed";
             [writer cancelWriting];
             return fixture_error(@"writing the tone fixture failed: %@", why);
+        }
+        if (interrupted) {
+            // The writer works behind the appends: wait until the file stops
+            // growing, then take it as it is, as a killed process leaves it.
+            NSFileManager *fm = [NSFileManager defaultManager];
+            unsigned long long size = 0;
+            for (int same = 0, i = 0; same < 5 && i < 100; i++) {
+                usleep(100 * 1000);
+                unsigned long long now = [fm attributesOfItemAtPath:out.path error:nil].fileSize;
+                same = now == size ? same + 1 : 0;
+                size = now;
+            }
+            if (![fm copyItemAtPath:out.path toPath:[NSString stringWithUTF8String:interrupted] error:&err]) {
+                [writer cancelWriting];
+                return fixture_error(@"could not copy the unfinished file: %@", err.localizedDescription);
+            }
         }
         for (AVAssetWriterInput *in in inputs) [in markAsFinished];
         [vin markAsFinished];

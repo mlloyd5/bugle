@@ -1,7 +1,8 @@
 //! Sync step: after a file is saved, copy or move it into a folder that
 //! Dropbox / iCloud Drive mirrors, or upload it to an S3-compatible bucket
 //! with SigV4-signed requests. Nothing here talks to a hosted sharing
-//! service; credentials are read from the environment and never stored.
+//! service. S3 credentials come from the config (`access_key`, `secret_key`)
+//! or the environment and are only used to sign requests.
 //!
 //! Each media kind can have its own destination (`[sync.destinations.*]`).
 //! Subtitle sidecars (`clip.srt` / `clip.vtt`) follow their video to the
@@ -15,6 +16,7 @@ use crate::Engine;
 use anyhow::{anyhow, bail, Context, Result};
 use bugle_core::config::{S3Config, SyncDestination, SyncMode};
 use bugle_core::history::SyncRecord;
+use bugle_core::naming::{reserve_path, Reserved};
 use bugle_core::{BugleError, Config, MediaItem, MediaKind};
 use ring::{digest, hmac};
 use std::io::{Read, Seek, SeekFrom};
@@ -164,7 +166,7 @@ impl Engine {
             anyhow!(
                 "no sync destination configured for {}: set [sync] folder or [sync.s3] in {}",
                 kind_name(item.kind),
-                Config::default_path().display()
+                self.config_path.clone().unwrap_or_else(Config::default_path).display()
             )
         })?;
         self.record_sync(&item, recorded.as_deref());
@@ -416,12 +418,14 @@ fn same_contents(a: &Path, b: &Path) -> bool {
 fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Naming) -> Result<SyncReport> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating sync folder {}", dir.display()))?;
     let label = folder_label(dir);
+    let mut _reserved = None;
+    let mut unique = |name: &str| -> Result<PathBuf> { Ok(_reserved.insert(unique_in_dir(dir, name)?).path().to_path_buf()) };
     let dest = match naming {
         Naming::Sidecar { name, replace } => {
             let exact = dir.join(name);
             let taken = exact.exists() && !is_same_file(&item.path, &exact);
             if taken && !replace && !same_contents(&item.path, &exact) {
-                unique_in_dir(dir, name)
+                unique(name)?
             } else {
                 exact
             }
@@ -431,16 +435,19 @@ fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Nam
                 item.synced_as = Some(file_name(&item.path)?.to_string());
                 return Ok(SyncReport::new("already there", label, item.path.clone(), None));
             }
-            unique_in_dir(dir, file_name(&item.path)?)
+            unique(file_name(&item.path)?)?
         }
     };
+    // A move records it, and a relative `folder` would name another file from
+    // another directory.
+    let dest = crate::absolute(&dest)?;
     if is_same_file(&item.path, &dest) {
         item.synced_as = Some(file_name(&dest)?.to_string());
         return Ok(SyncReport::new("already there", label, item.path.clone(), None));
     }
     let action = match mode {
         SyncMode::Copy => {
-            std::fs::copy(&item.path, &dest).with_context(|| format!("copying to {}", dest.display()))?;
+            copy_file(&item.path, &dest).with_context(|| format!("copying to {}", dest.display()))?;
             "copied"
         }
         SyncMode::Move => {
@@ -457,26 +464,23 @@ fn is_same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
-/// `name`, or `name 2`, `name 3`, … when it is taken.
-fn unique_in_dir(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
+/// `name`, or `name 2`, `name 3`, … when it is taken; the name is taken
+/// (see [`reserve_path`]) until the file is copied or moved there.
+fn unique_in_dir(dir: &Path, name: &str) -> Result<Reserved> {
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (name, None),
+        Some((s, e)) if !s.is_empty() => (s, e),
+        _ => (name, ""),
     };
-    for n in 2..10_000 {
-        let candidate = match ext {
-            Some(e) => dir.join(format!("{stem} {n}.{e}")),
-            None => dir.join(format!("{stem} {n}")),
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{} {}", bugle_core::media_item::short_id(), name))
+    reserve_path(dir, stem, ext).with_context(|| format!("copying to {}", dir.join(name).display()))
+}
+
+/// Copy under a hidden name beside `to`, then rename into place: a copy that
+/// fails leaves no part of a file there, and on one APFS volume the copy is a
+/// clone (instant, no extra space), which macOS makes only at a free name.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = tempfile::TempPath::try_from_path(to.with_file_name(format!(".bugle-sync-{}", bugle_core::media_item::short_id())))?;
+    std::fs::copy(from, &tmp)?;
+    tmp.persist(to).map_err(|e| e.error)
 }
 
 /// Rename, falling back to copy + delete across volumes.
@@ -491,7 +495,7 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
     if !move_hooks::force_copy() && std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    std::fs::copy(from, to).with_context(|| format!("copying to {}", to.display()))?;
+    copy_file(from, to).with_context(|| format!("copying to {}", to.display()))?;
     move_hooks::after_copy();
     match std::fs::remove_file(from) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -561,7 +565,7 @@ const MAX_PARTS: u64 = 10_000;
 /// Read size when hashing or streaming a file: the most of it held in memory.
 const CHUNK: usize = 256 * 1024;
 
-/// Access key pair read from the environment variables `[sync.s3]` names.
+/// Access key pair for `[sync.s3]`, see [`S3Credentials::resolve`].
 #[derive(Clone)]
 pub struct S3Credentials {
     pub access_key: String,
@@ -569,8 +573,26 @@ pub struct S3Credentials {
 }
 
 impl S3Credentials {
-    pub fn from_env(cfg: &S3Config) -> Result<Self> {
-        Ok(Self { access_key: env_var(&cfg.access_key_env)?, secret_key: env_var(&cfg.secret_key_env)? })
+    /// The environment variables `cfg` names when both are set, otherwise
+    /// its own `access_key` / `secret_key`, each falling back to its
+    /// variable. As pairs, so a stray `AWS_ACCESS_KEY_ID` is not combined
+    /// with the secret of another key.
+    pub fn resolve(cfg: &S3Config) -> Result<Self> {
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let literal = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        let need = |v: Option<String>, name: &str, key: &str| {
+            v.ok_or_else(|| {
+                anyhow!("no S3 credentials: environment variable {name} is not set and [sync.s3] has no `{key}` (an app opened from Finder does not see variables a shell profile sets)")
+            })
+        };
+        let (access, secret) = (env(&cfg.access_key_env), env(&cfg.secret_key_env));
+        if let (Some(access_key), Some(secret_key)) = (&access, &secret) {
+            return Ok(Self { access_key: access_key.clone(), secret_key: secret_key.clone() });
+        }
+        Ok(Self {
+            access_key: need(literal(&cfg.access_key).or(access), &cfg.access_key_env, "access_key")?,
+            secret_key: need(literal(&cfg.secret_key).or(secret), &cfg.secret_key_env, "secret_key")?,
+        })
     }
 }
 
@@ -622,7 +644,7 @@ pub fn upload_to_s3(cfg: &S3Config, path: &Path) -> Result<String> {
 
 /// Upload the file as `{prefix}/{name}` and return its public URL.
 pub fn upload_to_s3_as(cfg: &S3Config, path: &Path, name: &str) -> Result<String> {
-    let creds = S3Credentials::from_env(cfg)?;
+    let creds = S3Credentials::resolve(cfg)?;
     upload_with(cfg, &creds, path, name, &UploadTuning::from_config(cfg))
 }
 
@@ -897,7 +919,7 @@ async fn multipart_upload(
     let empty = sha256_hex(b"");
     // A create whose response was lost and is then retried leaves the
     // first upload open and unknown to us; a bucket lifecycle rule for
-    // incomplete multipart uploads cleans those up (see the README).
+    // incomplete multipart uploads cleans those up (see docs/guide/sync.md, Large files).
     let reply = with_retry(tuning, "create multipart upload", |_| {
         send(client, target, Call::new("POST", vec![("uploads", "")], &empty).content_type(content_type))
     })
@@ -1075,13 +1097,6 @@ fn range_stream(path: &Path, offset: u64, len: u64) -> impl futures::Stream<Item
     })
 }
 
-fn env_var(name: &str) -> Result<String> {
-    match std::env::var(name) {
-        Ok(v) if !v.trim().is_empty() => Ok(v),
-        _ => bail!("environment variable {name} is not set (named by [sync.s3])"),
-    }
-}
-
 /// `"bugle/"` for `""`, `"bugle"`, `"/bugle/"`; `""` stays `""`.
 fn normalise_prefix(prefix: &str) -> String {
     let p = prefix.trim().trim_matches('/');
@@ -1219,6 +1234,38 @@ mod tests {
 
     const ACCESS: &str = "AKIAIOSFODNN7EXAMPLE";
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
+    /// Two files of the same name synced at once each get their own there.
+    #[test]
+    fn a_shared_folder_name_is_never_used_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        let synced: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8)
+                .map(|i| {
+                    let (from, shared) = (tmp.path().join(i.to_string()), &shared);
+                    s.spawn(move || {
+                        std::fs::create_dir(&from).unwrap();
+                        let path = from.join("shot.png");
+                        std::fs::write(&path, i.to_string()).unwrap();
+                        let mode = if i % 2 == 0 { SyncMode::Copy } else { SyncMode::Move };
+                        let mut m = MediaItem::new(MediaKind::Screenshot, &path);
+                        sync_to_folder(shared, mode, &mut m, &Naming::Local).unwrap();
+                        (i.to_string(), m.synced_as.unwrap())
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for (text, name) in synced {
+            assert_eq!(std::fs::read_to_string(shared.join(&name)).unwrap(), text, "{name}");
+        }
+        // A copy that fails leaves nothing.
+        let mut gone = MediaItem::new(MediaKind::Screenshot, tmp.path().join("gone.png"));
+        assert!(sync_to_folder(&shared, SyncMode::Copy, &mut gone, &Naming::Local).is_err());
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 8);
+    }
+
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
     fn h(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1345,6 +1392,21 @@ mod tests {
         copied.synced_as = Some("shot.png".into());
         engine.record_sync(&copied, Some(&copied.path.clone()));
         assert!(engine.history.get(&copied.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_move_to_a_relative_folder_records_an_absolute_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_in(tmp.path(), SyncMode::Move);
+        let local = tempfile::Builder::new().prefix("bugle-sync-test-").tempdir_in(".").unwrap();
+        let name = local.path().file_name().unwrap();
+        engine.config.sync.folder = Some(name.to_str().unwrap().into());
+        let src = engine.config.save_dir().join("shot.png");
+        std::fs::write(&src, b"png").unwrap();
+        let mut item = MediaItem::new(MediaKind::Screenshot, &src);
+        engine.sync_item(&mut item).unwrap().unwrap();
+        assert_eq!(item.path, std::env::current_dir().unwrap().join(name).join("shot.png"));
+        assert!(item.path.is_file());
     }
 
     /// A `bugle delete` (or `DELETE /v1/media/{id}`) that lands while a sync
@@ -2429,6 +2491,37 @@ mod tests {
         assert!(s.violations.is_empty(), "{:?}", s.violations);
         assert_eq!(s.log, ["put"]);
         assert_eq!(s.objects["/captures/team/bugle/shot.png"], ("image/png".to_string(), data));
+    }
+
+    #[test]
+    fn credentials_come_from_the_environment_or_the_config() {
+        // Unique variable names: tests run in parallel in one process.
+        let mut cfg = S3Config {
+            access_key_env: "BUGLE_TEST_CRED_KEY".into(),
+            secret_key_env: "BUGLE_TEST_CRED_SECRET".into(),
+            ..Default::default()
+        };
+        let got = |cfg: &S3Config| S3Credentials::resolve(cfg).map(|c| (c.access_key, c.secret_key)).map_err(|e| e.to_string());
+        let pair = |a: &str, s: &str| Ok((a.to_string(), s.to_string()));
+        let e = got(&cfg).unwrap_err();
+        assert!(e.contains("BUGLE_TEST_CRED_KEY") && e.contains("`access_key`"), "{e}");
+        cfg.access_key = Some(" file-key ".into());
+        let e = got(&cfg).unwrap_err();
+        assert!(e.contains("BUGLE_TEST_CRED_SECRET") && e.contains("`secret_key`") && !e.contains("file-key"), "{e}");
+        cfg.secret_key = Some("file-secret".into());
+        assert_eq!(got(&cfg), pair("file-key", "file-secret"));
+
+        // One variable alone does not replace half of the config's pair…
+        std::env::set_var("BUGLE_TEST_CRED_KEY", "env-key");
+        assert_eq!(got(&cfg), pair("file-key", "file-secret"));
+        // …but completes it when the config has only the other half.
+        let half = S3Config { access_key: None, ..cfg.clone() };
+        assert_eq!(got(&half), pair("env-key", "file-secret"));
+        // Both variables win, and an empty one counts as unset.
+        std::env::set_var("BUGLE_TEST_CRED_SECRET", "");
+        assert_eq!(got(&cfg), pair("file-key", "file-secret"));
+        std::env::set_var("BUGLE_TEST_CRED_SECRET", "env-secret");
+        assert_eq!(got(&cfg), pair("env-key", "env-secret"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,10 +6,14 @@
 //! so the menu stays responsive, and the worker asks the main thread to show
 //! the selection overlay or pin windows through [`UiHost`].
 
+mod api_token;
+mod applog;
 mod audio_menu;
 mod commands;
+mod config_edit;
 mod editor_window;
 mod icon;
+mod instance;
 mod level_meter;
 mod login;
 mod login_smoke;
@@ -22,13 +26,18 @@ mod quick_panel;
 mod recent_probe;
 mod reap_smoke;
 mod recording_view;
+mod relaunch;
 mod saving_smoke;
+mod settings;
+mod settings_smoke;
+mod settings_window;
+mod shortcuts;
 mod smoke_input;
 mod smoke_shots;
 mod video_editor;
 mod video_editor_window;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bugle_core::{
     CaptureOptions, CaptureRequest, CaptureTarget, Config, MediaKind, OcrOptions, RecordRequest, RecordingFormat,
     RecordingState, Rect, ScrollCaptureRequest, WindowInfo,
@@ -36,7 +45,7 @@ use bugle_core::{
 use commands::{Command, Slot};
 use bugle_engine::{Engine, UiHost};
 use clap::Parser;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -51,7 +60,7 @@ use tray_icon::{TrayIcon, TrayIconBuilder};
 #[derive(Parser, Debug)]
 #[command(name = "bugle-app", version, about = "Bugle menu-bar app: status item, global hotkeys, in-app overlays.")]
 struct Cli {
-    /// Config file (default ~/.config/bugle/config.toml or $BUGLE_CONFIG).
+    /// Config file (default "~/Library/Application Support/bugle/config.toml" or $BUGLE_CONFIG).
     #[arg(long, env = "BUGLE_CONFIG")]
     config: Option<PathBuf>,
     /// Start the agent API (HTTP) at launch.
@@ -73,6 +82,10 @@ struct Cli {
     /// path.
     #[arg(long, hide = true, value_name = "SOURCE")]
     edit_video: Option<String>,
+    /// Bugle's own *Relaunch Bugle* in the welcome view opened it: show that
+    /// it worked.
+    #[arg(long, hide = true)]
+    relaunched: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +136,10 @@ enum AppEvent {
     HotKey(u32),
     Ui(UiRequest),
     Done(Action, Result<Option<Notice>, String>),
-    ApiStopped(Option<String>),
+    /// The Agent API server of this [`ApiHandle::generation`] listens.
+    ApiStarted(u64),
+    /// The Agent API server of this [`ApiHandle::generation`] ended.
+    ApiStopped(u64, Option<String>),
     /// The engine started or stopped a recording, from whichever thread
     /// (the app's own Agent API included): redraw the recording state now.
     RecordingChanged,
@@ -143,6 +159,13 @@ enum AppEvent {
     /// Toggle or re-read *Open at Login* and report what it shows
     /// (`--smoke-test`).
     LoginItem(login_smoke::Request),
+    /// A control of the Settings window was used: its id and new value
+    /// ([`App::on_settings`]).
+    Settings(String, String),
+    /// Something a background thread could not do, to tell the user.
+    Problem(String),
+    /// Open or change the Settings window (`--smoke-test`).
+    SettingsSmoke(settings_window::SmokeRequest),
     Quit,
 }
 
@@ -198,8 +221,10 @@ impl UiHost for AppUiHost {
 // Worker thread: runs engine actions one at a time
 // ---------------------------------------------------------------------------
 
-fn worker(engine: Arc<Engine>, rx: Receiver<Action>, proxy: Proxy) {
-    for action in rx {
+/// Each action comes with the engine to run it on: changed settings replace
+/// the app's ([`App::adopt`]).
+fn worker(rx: Receiver<(Arc<Engine>, Action)>, proxy: Proxy) {
+    for (engine, action) in rx {
         let result = run_action(&engine, action, &proxy).map_err(|e| format!("{e:#}"));
         proxy.send(AppEvent::Done(action, result));
     }
@@ -295,12 +320,14 @@ fn run_action(engine: &Engine, action: Action, proxy: &Proxy) -> Result<Option<N
             if let Some(own) = recording_view::OwnRecording::of(&status) {
                 proxy.send(AppEvent::RecordStarted(own));
             }
-            Ok(Some(Notice {
-                title: format!("Recording {}", if format == RecordingFormat::Gif { "GIF" } else { "video" }),
-                subtitle: status.output.as_deref().map(|p| file_name(std::path::Path::new(p))).unwrap_or_default(),
-                thumb: None,
-                open: None,
-            }))
+            // Nothing to say: the status item counts, and a notice would be
+            // on screen (so possibly in the picture) as the recording begins.
+            // Sound that will be missing is worth that; checked after the
+            // start, which is what asks for the microphone the first time.
+            let microphone = engine.config.recordings.microphone && format != RecordingFormat::Gif;
+            let access = if microphone { bugle_platform::microphone_access() } else { "" };
+            Ok(recording_view::missing_notice(access, engine.recording_warning().as_deref())
+                .map(|(title, subtitle)| Notice { title, subtitle, thumb: None, open: None }))
         }
         Action::StopRecording => {
             let media = engine.record_stop()?;
@@ -324,9 +351,13 @@ fn run_action(engine: &Engine, action: Action, proxy: &Proxy) -> Result<Option<N
             }
             bugle_platform::clipboard_write_text(&text)?;
             let first = text.lines().next().unwrap_or("").to_string();
+            let (title, subtitle) = match r.truncated {
+                false => (format!("OCR copied ({} lines)", r.lines.len().max(text.lines().count())), first),
+                true => ("OCR copied, but the end is missing".into(), "The answer was cut off. Raise max_tokens of the AI provider in the config file.".into()),
+            };
             Ok(Some(Notice {
-                title: format!("OCR copied ({} lines)", r.lines.len().max(text.lines().count())),
-                subtitle: first,
+                title,
+                subtitle,
                 thumb: None,
                 open: Some(media.path.clone()),
             }))
@@ -416,20 +447,26 @@ fn capture(engine: &Engine, target: CaptureTarget) -> Result<Option<Notice>> {
 }
 
 /// Toast subtitle for a saved item: the object URL after an upload, the
-/// file name plus the sync folder after a copy/move, else the file name.
+/// file name plus the sync folder after a copy/move, else the file name
+/// (saying so when a sync should have happened and did not).
 fn saved_subtitle(engine: &Engine, item: &bugle_core::MediaItem) -> String {
+    let destination = engine.config.sync.applies_to(item.kind).then(|| engine.sync_destination_label_for(item.kind)).flatten();
+    sync_subtitle(item, destination.as_deref())
+}
+
+/// [`saved_subtitle`] for an item that `[sync]` sends to `destination`. The
+/// engine only logs a failed sync; the item tells whether it happened.
+fn sync_subtitle(item: &bugle_core::MediaItem, destination: Option<&str>) -> String {
     if let Some(url) = &item.url {
         return url.clone();
     }
     let name = file_name(&item.path);
-    if engine.config.sync.applies_to(item.kind) {
-        if let Some(label) = engine.sync_destination_label_for(item.kind) {
-            return format!("{name} → {label}");
-        }
+    match destination {
+        Some(label) if item.synced_as.is_some() => format!("{name} → {label}"),
+        Some(_) => format!("{name} (sync failed)"),
+        None => name,
     }
-    name
 }
-
 
 fn file_name(p: &std::path::Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
@@ -440,24 +477,52 @@ fn file_name(p: &std::path::Path) -> String {
 // ---------------------------------------------------------------------------
 
 struct ApiHandle {
+    /// Which start this server came from ([`App::on_api_stopped`]).
+    generation: u64,
+    /// It listens ([`AppEvent::ApiStarted`] came): it ending before that
+    /// means it could not start.
+    listening: bool,
+    /// What to tell the user about its token once it does; `None` when that
+    /// would take a notice that matters more off screen.
+    about_token: Option<&'static str>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-fn start_api(engine: Arc<Engine>, proxy: Proxy) -> Result<ApiHandle> {
+/// Start the Agent API on a thread of its own, which `send`s
+/// [`AppEvent::ApiStarted`] once the port is bound, and
+/// [`AppEvent::ApiStopped`] when the server ends (with the error when it
+/// never got that far).
+fn start_api(
+    engine: Arc<Engine>,
+    (token, about_token): (String, &'static str),
+    generation: u64,
+    send: impl Fn(AppEvent) + Clone + Send + 'static,
+) -> Result<ApiHandle> {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let bind = engine.config.api.bind.clone();
-    let token = engine.config.api.token.clone();
     let cors = engine.config.api.cors;
     std::thread::Builder::new().name("bugle-api".into()).spawn(move || {
         let res = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-            Ok(rt) => rt.block_on(bugle_api::http::serve_with_shutdown(engine, &bind, token, cors, async {
-                let _ = rx.await;
-            })),
+            Ok(rt) => {
+                let started = send.clone();
+                rt.block_on(bugle_api::http::serve_with_shutdown(engine, &bind, Some(token), cors, async move {
+                    // The server first asks whether to stop once it listens.
+                    started(AppEvent::ApiStarted(generation));
+                    let _ = rx.await;
+                }))
+            }
             Err(e) => Err(e.into()),
         };
-        proxy.send(AppEvent::ApiStopped(res.err().map(|e| format!("{e:#}"))));
+        send(AppEvent::ApiStopped(generation, res.err().map(|e| format!("{e:#}"))));
     })?;
-    Ok(ApiHandle { shutdown: Some(tx) })
+    Ok(ApiHandle { generation, listening: false, about_token: Some(about_token), shutdown: Some(tx) })
+}
+
+/// Whether the server of start `generation` is one that `api` replaced: it
+/// ends only once its open requests are answered, which can be after the user
+/// started the API again.
+fn replaced(api: Option<&ApiHandle>, generation: u64) -> bool {
+    api.is_some_and(|a| a.generation != generation)
 }
 
 impl ApiHandle {
@@ -507,7 +572,7 @@ fn build_menu(config: &Config, keys: &HashMap<&'static str, String>) -> Result<M
                 }
             }
             Slot::AudioLevels => menu.append(&audio.submenu)?,
-            Slot::Item(e) => {
+            Slot::Item(e) | Slot::Unbound(e) => {
                 let key = keys.get(e.name).map(String::as_str).or(e.menu_key);
                 let item = MenuItem::with_id(e.name, e.label, true, key.and_then(|k| k.parse::<Accelerator>().ok()));
                 menu.append(&item)?;
@@ -552,15 +617,27 @@ struct App {
     config_path: PathBuf,
     tray: TrayIcon,
     items: MenuItems,
-    worker_tx: Sender<Action>,
+    worker_tx: Sender<(Arc<Engine>, Action)>,
     busy: bool,
     /// The action with the worker is a Record (its `Done` not handled
     /// yet), which first waits for a save in progress: shown as
     /// [`recording_view::Saving::RecordWaits`].
     record_running: bool,
+    /// A Record chosen while the worker was still saving after a Stop: it
+    /// goes to the worker once that is done ([`App::on_done`]). Shown as
+    /// [`recording_view::Saving::RecordWaits`] too.
+    record_next: Option<Action>,
+    /// The action last handed to the worker, and when.
+    last_action: Option<(Action, Instant)>,
+    /// Quit was chosen while a recording was being saved: it goes on once
+    /// the file is finished ([`App::quit_once_saved`]).
+    quit_when_saved: bool,
     api: Option<ApiHandle>,
-    hotkeys: HashMap<u32, Command>,
-    _hotkey_manager: GlobalHotKeyManager,
+    /// Numbers the Agent API's starts.
+    api_generation: u64,
+    api_token: api_token::ApiToken,
+    hotkeys: shortcuts::Hotkeys,
+    settings: settings_window::SettingsState,
     history_mtime: Option<SystemTime>,
     /// Checks the files of the Recent rows on show off the main thread, so
     /// one deleted in Finder drops out (and a row's enabled state follows
@@ -613,6 +690,10 @@ impl App {
 
     fn toast_error(&self, msg: &str) {
         tracing::warn!("{msg}");
+        self.show_error(msg);
+    }
+
+    fn show_error(&self, msg: &str) {
         bugle_platform::toast_show(None, "Bugle", msg, None, 5.0);
         notifications::post("Bugle", msg, None, None);
     }
@@ -630,14 +711,39 @@ impl App {
             }
             recording_view::Step::Ignore => return,
         };
-        if self.busy || bugle_platform::select_rect_active() || bugle_platform::window_pick_active() {
-            tracing::debug!("ignoring {action:?}: busy");
+        let saving_note = shown.saving_note();
+        if !self.permitted(action) {
             return;
         }
+        let overlay = bugle_platform::select_rect_active() || bugle_platform::window_pick_active();
+        if self.busy || overlay {
+            let waits = self.last_action.is_some_and(|(running, since)| recording_view::waits_for_stop(record, running, since.elapsed()));
+            if waits && !overlay && !self.quit_when_saved {
+                tracing::debug!("{action:?} waits for the save");
+                self.record_next = Some(action);
+                return self.update_recording_ui();
+            }
+            tracing::debug!("ignoring {action:?}: busy");
+            let note = saving_note.or_else(|| {
+                let (running, since) = self.last_action?;
+                recording_view::busy_note(running, since.elapsed())
+            });
+            if let (Some(note), false) = (note, overlay) {
+                bugle_platform::toast_show(None, "Bugle", note, None, 3.0);
+            }
+            return;
+        }
+        self.send(action, record);
+    }
+
+    /// Hand `action` to the worker, which is free. `record`: as in
+    /// [`recording_view::Step::Send`].
+    fn send(&mut self, action: Action, record: bool) {
         self.quick_before_action(action);
         self.busy = true;
+        self.last_action = Some((action, Instant::now()));
         self.record_running = record;
-        if self.worker_tx.send(action).is_err() {
+        if self.worker_tx.send((self.engine.clone(), action)).is_err() {
             self.busy = false;
             self.record_running = false;
             self.toast_error("worker thread is gone");
@@ -654,6 +760,9 @@ impl App {
         if id == login::MENU_ID {
             return self.toggle_login();
         }
+        if id == api_token::COPY_ID {
+            return self.copy_api_token();
+        }
         match self.items.audio.click(id) {
             Some(audio_menu::Step::Changed(change)) => return self.audio_changed(change),
             Some(audio_menu::Step::Ask(field, p)) => {
@@ -667,13 +776,12 @@ impl App {
             }
             None => {}
         }
-        match commands::find(id) {
+        match commands::by_id(id) {
             Some(e) => self.run_command(e.command, control_flow),
             None => tracing::warn!("unknown menu item {id}"),
         }
     }
 
-    /// *Open at Login* was clicked (not a [`Command`]: it has no hotkey).
     /// The answer to an *Audio Levels* prompt (`None`: cancelled).
     fn on_audio_prompt(&mut self, field: audio_menu::Field, text: Option<String>) {
         tracing::info!("audio prompt for {field:?} answered: {}", if text.is_some() { "OK" } else { "cancelled" });
@@ -687,11 +795,13 @@ impl App {
     /// Hand the menu's new levels to the engine and save `change`.
     fn audio_changed(&mut self, change: audio_menu::Change) {
         self.engine.set_recording_levels(self.items.audio.levels());
-        if let Err(e) = audio_menu::persist(&self.config_path, change) {
-            self.toast_error(&format!("Audio Levels: the change applies until Bugle quits but was not saved: {e:#}"));
+        match audio_menu::persist(&self.config_path, change) {
+            Ok(cfg) => self.saved_config(cfg),
+            Err(e) => self.config_error("Audio Levels: the change applies until Bugle quits but was not saved.", &e),
         }
     }
 
+    /// *Open at Login* was clicked (not a [`Command`]: it has no hotkey).
     fn toggle_login(&mut self) {
         match self.items.login.as_mut().map(login::LoginMenu::toggle) {
             Some(Ok(Some(msg))) => self.toast_error(&msg),
@@ -715,7 +825,8 @@ impl App {
             Command::EditLatest => self.edit_latest_recording(),
             Command::OpenFolder => bugle_platform::open_path(&self.engine.config.save_dir()),
             Command::ToggleApi => self.toggle_api(),
-            Command::Preferences => self.open_preferences(),
+            Command::Preferences => self.show_settings(),
+            Command::About | Command::CheckForUpdates => self.run_info(command),
             Command::Quit => self.quit(control_flow),
         }
     }
@@ -755,13 +866,30 @@ impl App {
         }
         // Started, failed or cancelled: no Record waits any more.
         self.record_running = false;
+        // Before the notice below, which `send` would take off screen again.
+        // As a panel it stays hidden until the new recording is over.
+        let mut overtaken = None;
+        if let Some(next) = self.record_next.take() {
+            // An Agent API caller may have started one meanwhile: the picker
+            // would be in its picture, for an area nothing could record.
+            if self.engine.record_status().state == RecordingState::Idle {
+                // A setting changed during the recording counts from this one on.
+                self.apply_pending();
+                self.send(next, true);
+            } else {
+                overtaken = Some(next);
+            }
+        }
         match result {
             Ok(Some(n)) if self.quick_show(action, &n) => {
                 notifications::post(&n.title, &n.subtitle, n.open.as_deref(), n.thumb.as_deref())
             }
             Ok(Some(n)) => self.toast(&n),
             Ok(None) => {}
-            Err(e) => self.toast_error(&format!("{action:?}: {e}")),
+            Err(e) => self.toast_error(&format!("{}: {e}", commands::label(action))),
+        }
+        if let Some(next) = overtaken {
+            self.toast_error(&format!("{}: another recording has started", commands::label(next)));
         }
         self.quick_after_action();
         self.refresh_recent();
@@ -772,7 +900,14 @@ impl App {
         let st = self.engine.record_status();
         // Every recording change (the Agent API's too) and tick comes here.
         self.own_recording = recording_view::still_own(self.own_recording.take(), &st);
-        let saving = recording_view::Saving::of(self.engine.recording_saving(), self.record_running);
+        let saving = match self.record_next {
+            Some(_) => recording_view::Saving::RecordWaits,
+            None => recording_view::Saving::of(
+                self.engine.recording_saving(),
+                self.engine.recording_finishing(),
+                self.record_running,
+            ),
+        };
         let shown = recording_view::view(&st, saving, &self.other_recordings, chrono::Utc::now());
         if self.recording_shown.as_ref() != Some(&shown) {
             let before = self.recording_shown.as_ref();
@@ -824,6 +959,7 @@ impl App {
         // recording joins the recent list (a no-op while busy or recording).
         self.quick_after_action();
         self.refresh_recent();
+        self.quit_once_saved();
     }
 
     /// A recording that stopped by itself (an Agent API request's
@@ -966,40 +1102,50 @@ impl App {
         if let Some(api) = self.api.take() {
             api.stop();
             self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
+            self.api_ended();
+            self.settings.api_switched_off();
             return;
         }
-        match start_api(self.engine.clone(), self.proxy.clone()) {
+        let token = match self.api_token() {
+            Ok(t) => t,
+            Err(e) => return self.toast_error(&format!("Could not start the Agent API: {e:#}")),
+        };
+        self.api_generation += 1;
+        let proxy = self.proxy.clone();
+        match start_api(self.engine.clone(), token, self.api_generation, move |e| proxy.send(e)) {
             Ok(h) => {
                 self.api = Some(h);
                 self.items.api.set_text("Stop Agent API");
-                bugle_platform::toast_show(
-                    None,
-                    "Agent API running",
-                    &format!("http://{}/v1", self.engine.config.api.bind),
-                    None,
-                    2.5,
-                );
+                self.api_started();
             }
-            Err(e) => self.toast_error(&format!("could not start API: {e:#}")),
+            Err(e) => self.toast_error(&format!("Could not start the Agent API: {e:#}")),
         }
     }
 
-    fn on_api_stopped(&mut self, err: Option<String>) {
-        self.api = None;
+    /// The server just started listens: only now is that said.
+    fn on_api_started(&mut self, generation: u64) {
+        let Some(api) = self.api.as_mut().filter(|a| a.generation == generation) else { return };
+        api.listening = true;
+        let Some(about_token) = api.about_token else { return };
+        let text = format!("http://{}/v1\n{about_token}", self.engine.config.api.bind);
+        bugle_platform::toast_show(None, "Agent API running", &text, None, 5.0);
+    }
+
+    fn on_api_stopped(&mut self, generation: u64, err: Option<String>) {
+        if replaced(self.api.as_ref(), generation) {
+            tracing::debug!("an Agent API server that was replaced has ended ({err:?})");
+            return;
+        }
+        let listened = self.api.take().is_none_or(|a| a.listening);
+        self.api_ended();
         self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
         if let Some(e) = err {
-            self.toast_error(&format!("Agent API stopped: {e}"));
+            self.toast_error(&if listened {
+                format!("Agent API stopped: {e}")
+            } else {
+                format!("Could not start the Agent API at {}: {e}", self.engine.config.api.bind)
+            });
         }
-    }
-
-    fn open_preferences(&self) {
-        if !self.config_path.exists() {
-            if let Err(e) = Config::default().save_to(&self.config_path) {
-                self.toast_error(&format!("could not write {}: {e}", self.config_path.display()));
-                return;
-            }
-        }
-        bugle_platform::open_path(&self.config_path);
     }
 
     fn quit(&mut self, control_flow: &mut ControlFlow) {
@@ -1009,19 +1155,71 @@ impl App {
             bugle_platform::video_editor_focus();
             return self.toast_error("Edit Video: an export is running; quit once it has finished");
         }
-        // A reap in progress has already freed the slot (the status reads
-        // idle) but is still writing the file: `record_stop` waits for it
-        // rather than exiting mid-export.
-        if self.is_recording() || self.reaping.load(std::sync::atomic::Ordering::SeqCst) {
-            match self.engine.record_stop() {
-                Ok(m) => tracing::info!("recording saved to {}", m.path.display()),
-                Err(e) => tracing::warn!("stopping recording on quit: {e:#}"),
-            }
+        // Closing these windows would ask; quitting must not discard more.
+        if video_editor_window::unsaved() {
+            bugle_platform::video_editor_focus();
+            return self.toast_error("Edit Video: export or close the open recording first, then quit");
         }
+        if let Some(window) = editor_window::unsaved() {
+            bugle_platform::editor_focus(window);
+            return self.toast_error("Annotate: save or close the open editor first, then quit");
+        }
+        // A stopped recording has left the slot (the status reads idle) but
+        // its file is still being written, which for a long GIF takes a
+        // while: exiting now would lose it.
+        if self.saving_recording() {
+            self.quit_when_saved = true;
+            // It would open its picker just as Bugle quits.
+            self.record_next = None;
+            bugle_platform::toast_show(None, "Bugle", "Saving the recording, then quitting", None, 5.0);
+            return;
+        }
+        self.finish_recordings(None);
         if let Some(api) = self.api.take() {
             api.stop();
         }
         *control_flow = ControlFlow::Exit;
+    }
+
+    /// Whether a recording that is no longer capturing is not saved yet,
+    /// whoever stopped it.
+    fn saving_recording(&self) -> bool {
+        self.engine.recording_finishing() || self.engine.recording_saving()
+    }
+
+    /// Go on with a Quit that waited for a save, from the top: something
+    /// else may stand in its way by now.
+    fn quit_once_saved(&mut self) {
+        if self.quit_when_saved && !self.saving_recording() {
+            self.quit_when_saved = false;
+            self.proxy.send(AppEvent::Quit);
+        }
+    }
+
+    /// Stop and save this app's recording, and wait for saves already going
+    /// on, because the process is about to end (Quit, a logout or restart):
+    /// for at most `limit`. Does nothing the second time.
+    fn finish_recordings(&self, limit: Option<Duration>) {
+        let stopping = (self.is_recording() || self.reaping.load(std::sync::atomic::Ordering::SeqCst)).then(|| {
+            // On a thread, as a stop includes the automatic sync, which can
+            // hang for longer than `limit`.
+            let engine = self.engine.clone();
+            std::thread::spawn(move || match engine.record_stop() {
+                Ok(m) => tracing::info!("recording saved to {}", m.path.display()),
+                Err(e) => tracing::warn!("stopping recording on quit: {e:#}"),
+            })
+        });
+        let done = || stopping.as_ref().is_none_or(|t| t.is_finished()) && !self.saving_recording();
+        if !wait_until(limit, done) {
+            tracing::warn!("a recording is still being saved or synced; quitting anyway");
+        }
+    }
+
+    /// Bugle was opened again (Finder, Spotlight) while running: there is no
+    /// window to bring forward, so say where it is.
+    fn on_reopen(&mut self) {
+        bugle_platform::toast_show(None, instance::RUNNING_TITLE, instance::RUNNING_HINT, None, 5.0);
+        self.show_settings();
     }
 
     /// Periodic housekeeping: recording timer and level meter in the status
@@ -1039,6 +1237,7 @@ impl App {
             return;
         }
         self.last_tick = Instant::now();
+        self.quit_once_saved();
         self.reap_auto_stopped();
         if !self.busy {
             // Panels hidden for a recording that ended without a Done
@@ -1049,8 +1248,25 @@ impl App {
         if let Some(l) = self.items.login.as_mut() {
             l.refresh();
         }
+        self.settings_tick();
         notifications::tick();
     }
+}
+
+/// How long a quit from outside (a logout, say) waits for a recording: a
+/// stuck upload must not hold it up for ever.
+const EXIT_WAIT: Duration = Duration::from_secs(60);
+
+/// Block until `done`, at most for `limit`; whether it was done in time.
+fn wait_until(limit: Option<Duration>, done: impl Fn() -> bool) -> bool {
+    let t = Instant::now();
+    while !done() {
+        if limit.is_some_and(|l| t.elapsed() >= l) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
 }
 
 /// `chrono::Local` without naming the type at every call site.
@@ -1064,15 +1280,34 @@ fn chrono_local() -> chrono::Local {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let filter = if cli.verbose { "debug" } else { "info" };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()))
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .init();
+    applog::init(cli.verbose, cli.smoke_test);
+
+    // The event loop must exist before anything touches NSApplication, the
+    // alert about a broken config included.
+    let mut event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    event_loop.set_activate_ignoring_other_apps(false);
+    let proxy = Proxy(Arc::new(Mutex::new(event_loop.create_proxy())));
+
+    if !cli.smoke_test && instance::gave_way() {
+        // Asked for something this process will not do: not a success.
+        if cli.serve || cli.annotate.is_some() || cli.edit_video.is_some() {
+            bail!("Bugle is already running: use its menu, or quit it first");
+        }
+        return Ok(());
+    }
 
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
-    let mut config = Config::load_from(&config_path)?;
+    let (mut config, config_warnings) = match Config::load_with_warnings(&config_path) {
+        Err(e) if !cli.smoke_test => {
+            tracing::error!("{}", config_edit::for_log(&e));
+            if !settings_window::use_defaults(&e, &config_path) {
+                std::process::exit(1);
+            }
+            (Config::default(), vec![])
+        }
+        loaded => loaded?,
+    };
     // The smoke test never reads the user's history (a stale entry there hid
     // a failing step): unless the config names one, it gets an empty file in
     // a folder of its own, which also holds its recording-state folder (so
@@ -1085,46 +1320,27 @@ fn main() -> Result<()> {
         config.general.history_path = Some(d.join("history.jsonl").display().to_string());
     }
 
-    // The event loop must exist before anything touches NSApplication.
-    let mut event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
-    event_loop.set_activation_policy(ActivationPolicy::Accessory);
-    event_loop.set_activate_ignoring_other_apps(false);
-    let proxy = Proxy(Arc::new(Mutex::new(event_loop.create_proxy())));
-
-    let mut engine = Engine::new(config, false)?;
+    let first_launch = settings_window::first_launch(&config, &config_path);
+    let mut engine = match Engine::new(config, false) {
+        Err(e) if !cli.smoke_test => {
+            tracing::error!("{e:#}");
+            settings_window::cannot_start(&e);
+            std::process::exit(1);
+        }
+        built => built?,
+    };
     engine.ui_host = Some(Arc::new(AppUiHost { proxy: proxy.clone() }));
+    engine.config_path = cli.config.as_deref().map(std::path::absolute).transpose().context("finding the config file")?;
     let engine = Arc::new(engine);
     // Clear what killed exports and edits left in the save folder (those
     // elsewhere sweep their own folder as they start).
     bugle_platform::staging::sweep_in_background(vec![engine.config.save_dir()]);
     notifications::init(engine.config.general.system_notifications, cli.smoke_test);
 
-    if !bugle_platform::screen_access_preflight() {
-        tracing::warn!("Screen Recording permission not granted; asking");
-        bugle_platform::screen_access_request();
-    }
-
     // Global hotkeys, resolved against the menu table. Bad bindings are
     // logged and skipped, never fatal.
-    let hotkey_manager = GlobalHotKeyManager::new().context("installing hotkey handler")?;
-    let mut hotkeys: HashMap<u32, Command> = HashMap::new();
-    let mut menu_keys: HashMap<&'static str, String> = HashMap::new();
-    let (pairs, mut hotkey_warnings) = commands::config_pairs(&engine.config.hotkeys);
-    let (plan, plan_warnings) = commands::plan(&pairs);
-    hotkey_warnings.extend(plan_warnings);
-    for b in plan {
-        match hotkey_manager.register(b.hotkey) {
-            Ok(()) => {
-                tracing::info!("hotkey {} → {}", b.combo, b.entry.name);
-                hotkeys.insert(b.hotkey.id(), b.entry.command);
-                menu_keys.insert(b.entry.name, b.combo);
-            }
-            Err(e) => hotkey_warnings.push(format!("[hotkeys] could not register {} for {}: {e}", b.combo, b.entry.name)),
-        }
-    }
-    for w in &hotkey_warnings {
-        tracing::warn!("{w}");
-    }
+    let mut hotkeys = shortcuts::Hotkeys::new().context("installing hotkey handler")?;
+    let hotkey_warnings = hotkeys.load(&engine.config.hotkeys);
     {
         let p = proxy.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
@@ -1135,7 +1351,7 @@ fn main() -> Result<()> {
     }
 
     // Menu + status item.
-    let items = build_menu(&engine.config, &menu_keys)?;
+    let items = build_menu(&engine.config, &hotkeys.menu_keys)?;
     let tray = TrayIconBuilder::new()
         .with_id("bugle")
         .with_menu(Box::new(items.menu.clone()))
@@ -1152,13 +1368,14 @@ fn main() -> Result<()> {
     }
 
     // Worker.
-    let (worker_tx, worker_rx) = mpsc::channel::<Action>();
+    let (worker_tx, worker_rx) = mpsc::channel::<(Arc<Engine>, Action)>();
     {
-        let engine = engine.clone();
         let p = proxy.clone();
-        std::thread::Builder::new().name("bugle-worker".into()).spawn(move || worker(engine, worker_rx, p))?;
+        std::thread::Builder::new().name("bugle-worker".into()).spawn(move || worker(worker_rx, p))?;
     }
 
+    let launch = settings_window::Launch { config: cli.config.clone(), serve: cli.serve };
+    let settings = settings_window::SettingsState::new(engine.config.clone(), &config_path, launch, cli.smoke_test);
     let mut app = App {
         engine: engine.clone(),
         config_path,
@@ -1167,9 +1384,14 @@ fn main() -> Result<()> {
         worker_tx,
         busy: false,
         record_running: false,
+        record_next: None,
+        last_action: None,
+        quit_when_saved: false,
         api: None,
+        api_generation: 0,
+        api_token: Default::default(),
         hotkeys,
-        _hotkey_manager: hotkey_manager,
+        settings,
         history_mtime: None,
         recent_probe: recent_probe::RecentProbe::start(recent_probe::INTERVAL),
         proxy: proxy.clone(),
@@ -1192,9 +1414,16 @@ fn main() -> Result<()> {
         app.toggle_api();
     }
     tracing::info!("Bugle is in the menu bar (saving to {})", engine.config.save_dir().display());
-    if let Some(first) = hotkey_warnings.first() {
-        let n = hotkey_warnings.len();
-        app.toast_error(&format!("{n} hotkey binding{} skipped: {first}", if n == 1 { "" } else { "s" }));
+    app.hotkeys_skipped(&hotkey_warnings);
+    let problems = settings_window::config_problems(&engine.config, config_warnings);
+    app.config_ignored(&problems);
+    if let Some(api) = app.api.as_mut().filter(|_| !(hotkey_warnings.is_empty() && problems.is_empty())) {
+        // There is one toast at a time, and the API's comes a moment later.
+        api.about_token = None;
+    }
+
+    if !cli.smoke_test {
+        app.welcome_at_launch(first_launch, cli.relaunched);
     }
 
     if let Some(source) = cli.annotate.clone() {
@@ -1225,13 +1454,14 @@ fn main() -> Result<()> {
             Event::UserEvent(e) => match e {
                 AppEvent::Menu(id) => app.on_menu(&id, control_flow),
                 AppEvent::HotKey(id) => {
-                    if let Some(command) = app.hotkeys.get(&id).copied() {
+                    if let Some(command) = app.hotkeys.command(id) {
                         app.run_command(command, control_flow);
                     }
                 }
                 AppEvent::Ui(req) => app.on_ui(req),
                 AppEvent::Done(action, result) => app.on_done(action, result),
-                AppEvent::ApiStopped(err) => app.on_api_stopped(err),
+                AppEvent::ApiStarted(generation) => app.on_api_started(generation),
+                AppEvent::ApiStopped(generation, err) => app.on_api_stopped(generation, err),
                 AppEvent::RecordingChanged => app.on_recording_changed(),
                 AppEvent::RecordStarted(own) => app.own_recording = Some(own),
                 AppEvent::Reaped(r) => app.on_reaped(r),
@@ -1244,17 +1474,27 @@ fn main() -> Result<()> {
                     meter_smoke::open_probe(&app.tray, &app.items.menu, req)
                 }
                 AppEvent::LoginItem(req) => login_smoke::answer(app.items.login.as_mut(), req),
+                AppEvent::Settings(id, value) => app.on_settings(&id, &value, control_flow),
+                AppEvent::Problem(msg) => app.toast_error(&msg),
+                AppEvent::SettingsSmoke(req) => app.on_settings_smoke(req),
                 AppEvent::Quit => app.quit(control_flow),
             },
+            Event::Reopen { .. } => app.on_reopen(),
             Event::LoopDestroyed => {
                 if let Some(api) = app.api.take() {
                     api.stop();
                 }
-                if let Some(d) = &smoke_dir {
-                    let _ = std::fs::remove_dir_all(d);
-                }
+                // Also reached without App::quit: a logout, a restart, or
+                // another app asking this one to quit.
+                app.finish_recordings(Some(EXIT_WAIT));
                 if smoke_started.is_some() {
                     login_smoke::on_exit();
+                    if let Err(e) = saving_smoke::on_exit(&app.engine) {
+                        smoke_fail("quit while saving", e);
+                    }
+                }
+                if let Some(d) = &smoke_dir {
+                    let _ = std::fs::remove_dir_all(d);
                 }
                 if SMOKE_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
                     eprintln!("smoke test: FAILED");
@@ -1316,12 +1556,18 @@ fn smoke_test(engine: Arc<Engine>, proxy: Proxy) -> Instant {
         if let Err(e) = reap_smoke::smoke(&engine, &proxy) {
             smoke_fail("reap notices", e);
         }
-        // Must stay last: registering makes macOS show a notification of
+        // Must stay the last step before quitting: registering makes macOS show a notification of
         // its own (still up seconds later), which the app cannot wait for.
         if let Err(e) = login_smoke::smoke(&proxy) {
             smoke_fail("open at login", e);
         }
         std::thread::sleep(Duration::from_millis(1500));
+        // Quits the app itself when it runs.
+        match saving_smoke::quit_while_saving(&engine, &proxy) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => smoke_fail("quit while saving", e),
+        }
         proxy.send(AppEvent::Quit);
     });
     t0
@@ -1347,14 +1593,17 @@ pub(crate) fn smoke_fail(step: &str, err: impl std::fmt::Display) {
 /// `--smoke-test` step: pin a synthetic PNG (a temp file, not added to
 /// history, so the step does not depend on what the history holds) through
 /// `Engine::pin` and the UI host, check with the window server that one
-/// window of the image's size appeared, close it, and check it is gone. Any
+/// window of the image's on-screen size appeared, close it, and check it is gone. Any
 /// error fails the run.
 fn smoke_pin(engine: &Engine, proxy: &Proxy) {
-    const SIZE: (u32, u32) = (237, 151);
+    const SIZE: (u32, u32) = (236, 152);
+    // A pin shows the image at its on-screen size: half the pixels on Retina.
+    let scale = bugle_platform::main_display().map_or(1.0, |d| d.scale);
+    let (w0, h0) = (SIZE.0 as f64 / scale, SIZE.1 as f64 / scale);
     let pins = || -> Result<usize> {
         Ok(bugle_platform::windows(true)?
             .iter()
-            .filter(|w| w.pid == std::process::id() as i32 && w.frame.w == SIZE.0 as f64 && w.frame.h == SIZE.1 as f64)
+            .filter(|w| w.pid == std::process::id() as i32 && w.frame.w == w0 && w.frame.h == h0)
             .count())
     };
     // Poll until `want` such windows are on screen, for at most 2 s.
@@ -1544,6 +1793,88 @@ fn smoke_audio_prompt(proxy: &Proxy) {
 mod tests {
     use super::*;
     use global_hotkey::hotkey::HotKey;
+
+    #[test]
+    fn subtitle_names_the_destination_only_after_a_sync() {
+        let mut m = bugle_core::MediaItem::new(MediaKind::Screenshot, "/tmp/shot.png");
+        assert_eq!(sync_subtitle(&m, None), "shot.png");
+        // [sync] applies, but the item says it never got there.
+        assert_eq!(sync_subtitle(&m, Some("iCloud Drive/Bugle")), "shot.png (sync failed)");
+        m.synced_as = Some("shot 2.png".into());
+        assert_eq!(sync_subtitle(&m, Some("iCloud Drive/Bugle")), "shot.png → iCloud Drive/Bugle");
+        m.url = Some("https://example.com/shot.png".into());
+        assert_eq!(sync_subtitle(&m, Some("s3://b")), "https://example.com/shot.png");
+    }
+
+    #[test]
+    fn a_failed_automatic_sync_is_not_shown_as_done() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the sync folder should be: creating it fails.
+        let taken = dir.path().join("cloud");
+        std::fs::write(&taken, b"x").unwrap();
+        let mut config = Config::default();
+        config.general.save_dir = dir.path().join("shots").display().to_string();
+        config.general.history_path = Some(dir.path().join("history.jsonl").display().to_string());
+        config.sync.enabled = true;
+        config.sync.folder = Some(taken.display().to_string());
+        config.sync.kinds = vec![MediaKind::Annotated];
+        let save = |config: Config| {
+            let engine = Engine::new(config, false).unwrap();
+            let src = dir.path().join("src.png");
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255])).save(&src).unwrap();
+            let (item, _) = engine.apply_annotations(&src.display().to_string(), Default::default(), None, false).unwrap();
+            assert!(item.path.exists());
+            (saved_subtitle(&engine, &item), file_name(&item.path))
+        };
+        let (subtitle, name) = save(config.clone());
+        assert_eq!(subtitle, format!("{name} (sync failed)"));
+        let cloud = dir.path().join("cloud2");
+        config.sync.folder = Some(cloud.display().to_string());
+        let (subtitle, name) = save(config);
+        assert!(subtitle.starts_with(&format!("{name} → ")), "{subtitle}");
+    }
+
+    #[test]
+    fn waiting_for_a_save_at_exit_is_bounded() {
+        assert!(!wait_until(Some(Duration::from_millis(50)), || false), "a hung sync");
+        let t = Instant::now();
+        assert!(wait_until(Some(Duration::from_secs(60)), || t.elapsed() > Duration::from_millis(50)));
+        assert!(wait_until(None, || t.elapsed() > Duration::from_millis(100)));
+        assert!(wait_until(Some(Duration::ZERO), || true), "nothing to wait for");
+    }
+
+    #[test]
+    fn a_replaced_api_server_ending_leaves_the_new_one_alone() {
+        let handle = |generation| ApiHandle { generation, listening: true, about_token: None, shutdown: None };
+        assert!(replaced(Some(&handle(2)), 1), "stopped and started again meanwhile");
+        assert!(!replaced(Some(&handle(2)), 2), "it stopped by itself, or never bound");
+        assert!(!replaced(None, 2), "stopped by the user");
+    }
+
+    #[test]
+    fn the_api_is_running_only_once_its_port_is_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |bind: String| {
+            let mut config = Config::default();
+            config.general.save_dir = dir.path().join("shots").display().to_string();
+            config.general.history_path = Some(dir.path().join("history.jsonl").display().to_string());
+            config.api.bind = bind;
+            let (tx, rx) = mpsc::channel();
+            let engine = Arc::new(Engine::new(config, false).unwrap());
+            let api = start_api(engine, ("secret".into(), ""), 7, move |e| tx.send(e).unwrap()).unwrap();
+            (api, rx)
+        };
+        let next = |rx: &Receiver<AppEvent>| rx.recv_timeout(Duration::from_secs(60)).unwrap();
+
+        let (api, rx) = start("127.0.0.1:0".into());
+        assert!(matches!(next(&rx), AppEvent::ApiStarted(7)));
+        api.stop();
+        assert!(matches!(next(&rx), AppEvent::ApiStopped(7, None)));
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_api, rx) = start(taken.local_addr().unwrap().to_string());
+        assert!(matches!(next(&rx), AppEvent::ApiStopped(7, Some(_))), "never said to be running");
+    }
 
     #[test]
     fn default_hotkeys_parse() {

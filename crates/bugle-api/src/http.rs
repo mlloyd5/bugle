@@ -112,7 +112,7 @@ where
     let token = token.filter(|t| !t.is_empty());
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(bind)
         .await
-        .map_err(|e| anyhow::anyhow!("invalid bind address {bind:?}: {e}"))?
+        .map_err(|e| anyhow::anyhow!("invalid bind address {bind:?}, expected HOST:PORT like 127.0.0.1:4848: {e}"))?
         .collect();
     let loopback = !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback());
     if !loopback && token.is_none() {
@@ -203,10 +203,7 @@ async fn auth(State(state): State<AppState>, headers: HeaderMap, req: Request<Bo
 fn respond(result: anyhow::Result<actions::ActionOutput>) -> Response {
     match result {
         Ok(out) => {
-            let mut body = match out.json {
-                Value::Object(m) => Value::Object(m),
-                other => json!({"result": other}),
-            };
+            let mut body = Value::Object(actions::into_object(out.json));
             body["ok"] = json!(true);
             if let Some(img) = out.image {
                 body["image_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(img));
@@ -230,6 +227,9 @@ async fn action_post(
         Ok(a) => a,
         Err(rej) => return error(rej.status(), rej.body_text()),
     };
+    if !catalog().iter().any(|t| t.name == name) {
+        return error(StatusCode::NOT_FOUND, format!("unknown action '{name}'; GET /v1/tools lists them"));
+    }
     respond(actions::run(&state.engine, &name, args).await)
 }
 
@@ -291,8 +291,13 @@ async fn tools() -> Json<Value> {
     Json(json!(catalog().iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema})).collect::<Vec<_>>()))
 }
 
-/// A minimal OpenAPI 3.1 document generated from the action catalog.
-async fn openapi() -> Json<Value> {
+/// A minimal OpenAPI 3.1 document generated from the action catalog. The
+/// REST aliases repeat actions and are left out.
+async fn openapi(State(state): State<AppState>) -> Json<Value> {
+    let failure = json!({
+        "description": "The request failed; `error` says why",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+    });
     let mut paths = serde_json::Map::new();
     for t in catalog() {
         paths.insert(
@@ -301,15 +306,66 @@ async fn openapi() -> Json<Value> {
                 "post": {
                     "operationId": t.name,
                     "summary": t.description,
-                    "requestBody": {"content": {"application/json": {"schema": t.input_schema}}},
-                    "responses": {"200": {"description": "JSON result; `image_base64` holds a PNG when an image is returned"}}
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": t.input_schema}}},
+                    "responses": {
+                        "200": {
+                            "description": "JSON result; `image_base64` holds a PNG when an image is returned, `result` the list when the action returns one",
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Result"}}}
+                        },
+                        "default": failure
+                    }
                 }
             }),
         );
     }
+    paths.insert(
+        "/v1/media/{id}/file".into(),
+        json!({
+            "get": {
+                "operationId": "media_file",
+                "summary": "Download the file of a history item (a screenshot, recording or subtitle file).",
+                "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "media id, its first characters, or `latest`"}],
+                "responses": {
+                    "200": {"description": "The file, with its own content type", "content": {"*/*": {"schema": {"type": "string", "format": "binary"}}}},
+                    "default": failure
+                }
+            }
+        }),
+    );
+    paths.insert(
+        "/v1/health".into(),
+        json!({
+            "get": {
+                "operationId": "health",
+                "summary": "Whether the server is up, and its version.",
+                "responses": {
+                    "200": {"description": "`ok`, `name` and `version`", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Result"}}}},
+                    "default": failure
+                }
+            }
+        }),
+    );
+    // Either way of sending the token; `{}` = none needed.
+    let mut security = vec![json!({"bearer": []}), json!({"bugleToken": []})];
+    if state.token.is_none() {
+        security.insert(0, json!({}));
+    }
     Json(json!({
         "openapi": "3.1.0",
         "info": {"title": "Bugle", "version": env!("CARGO_PKG_VERSION"), "description": "Screenshots, recordings, OCR and AI actions for agents."},
+        // Relative to this document, so right for any address and port.
+        "servers": [{"url": "/"}],
+        "security": security,
+        "components": {
+            "securitySchemes": {
+                "bearer": {"type": "http", "scheme": "bearer", "description": "The token from `[api] token`, `--token` or BUGLE_TOKEN"},
+                "bugleToken": {"type": "apiKey", "in": "header", "name": "X-Bugle-Token"}
+            },
+            "schemas": {
+                "Result": {"type": "object", "properties": {"ok": {"const": true}}, "required": ["ok"]},
+                "Error": {"type": "object", "properties": {"ok": {"const": false}, "error": {"type": "string"}}, "required": ["ok", "error"]}
+            }
+        },
         "paths": paths
     }))
 }
@@ -570,7 +626,7 @@ mod tests {
     /// The action ran: with no recording in progress `record_stop` fails with
     /// its own error rather than a refusal from the middleware.
     fn reached_record_stop(status: StatusCode, body: &[u8]) {
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{}", String::from_utf8_lossy(body));
+        assert_eq!(status, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(body));
         assert!(String::from_utf8_lossy(body).contains("no recording in progress"));
     }
 
@@ -627,6 +683,42 @@ mod tests {
                 reached_record_stop(status, &body);
                 assert_eq!(headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN), cors && sent.contains(&origin), "{sent:?}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_action_is_404() {
+        let f = fixture();
+        let app = router(f.engine.clone(), None, false);
+        let mut req = bare("POST", "/v1/actions/nope", &[("content-type", "application/json")]);
+        *req.body_mut() = Body::from("{}");
+        let (status, _, body) = send(&app, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        envelope(&body);
+        assert!(String::from_utf8_lossy(&body).contains("/v1/tools"));
+    }
+
+    #[tokio::test]
+    async fn openapi_covers_auth_and_downloads() {
+        let f = fixture();
+        for token in [None, Some("secret".to_string())] {
+            let app = router(f.engine.clone(), token.clone(), false);
+            let mut req = get("/v1/openapi.json", Some("127.0.0.1:4848"));
+            req.headers_mut().insert("x-bugle-token", "secret".parse().unwrap());
+            let (status, _, body) = send(&app, req).await;
+            assert_eq!(status, StatusCode::OK);
+            let doc: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(doc["servers"], json!([{"url": "/"}]));
+            let schemes = doc["components"]["securitySchemes"].as_object().unwrap();
+            assert_eq!(schemes["bearer"]["scheme"], "bearer");
+            // Every named scheme exists; no token means none is needed.
+            let security = doc["security"].as_array().unwrap();
+            assert!(security.iter().flat_map(|s| s.as_object().unwrap().keys()).all(|k| schemes.contains_key(k)));
+            assert_eq!(security.contains(&json!({})), token.is_none());
+            let paths = doc["paths"].as_object().unwrap();
+            assert_eq!(paths.len(), catalog().len() + 2);
+            assert_eq!(paths["/v1/media/{id}/file"]["get"]["parameters"][0]["name"], "id");
+            assert!(paths.contains_key("/v1/health"));
         }
     }
 

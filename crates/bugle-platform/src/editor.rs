@@ -232,7 +232,7 @@ pub struct EditorMenu {
 pub enum EditorMenuItem {
     /// A choice, with a check mark when `checked`.
     Choice { title: String, checked: bool },
-    /// A greyed-out heading above a group of choices.
+    /// A greyed-out heading above a group of choices, or a note below them.
     Heading(String),
     Separator,
 }

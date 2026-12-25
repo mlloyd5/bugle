@@ -160,20 +160,7 @@ int32_t bugle_pick_begin(bugle_pick_callback_t cb, void *ctx, double timeout_sec
         session.highlight = CGRectZero;
         session.allowSwitch = allow_switch != 0;
         for (NSScreen *screen in [NSScreen screens]) {
-            BuglePickWindow *win = [[BuglePickWindow alloc] initWithContentRect:screen.frame
-                                                                      styleMask:NSWindowStyleMaskBorderless
-                                                                        backing:NSBackingStoreBuffered
-                                                                          defer:NO
-                                                                         screen:screen];
-            win.releasedWhenClosed = NO;
-            win.level = NSScreenSaverWindowLevel;
-            win.backgroundColor = [NSColor clearColor];
-            win.opaque = NO;
-            win.hasShadow = NO;
-            win.ignoresMouseEvents = NO;
-            win.acceptsMouseMovedEvents = YES;
-            win.collectionBehavior =
-                NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+            NSWindow *win = bugle_overlay_window([BuglePickWindow class], screen.frame);
             BuglePickView *v = [[BuglePickView alloc] initWithFrame:win.contentView.bounds];
             v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             v.session = session;

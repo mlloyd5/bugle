@@ -37,7 +37,7 @@ pub(crate) enum VideoEditorMsg {
     Exported { generation: u64, result: Result<Notice, String> },
     /// Smoke test: deliver an event as if the window had reported it.
     Inject(VideoEditorEvent),
-    /// Smoke test: close without exporting.
+    /// Smoke test: close without exporting, and without the question.
     Close,
 }
 
@@ -258,6 +258,11 @@ pub(crate) fn write_input_smoke_recording(path: &std::path::Path, side: &std::pa
 /// Whether the open video editor (if any) is exporting.
 pub(crate) fn export_running() -> bool {
     CURRENT.with(|c| c.borrow().upgrade()).is_some_and(|s| s.try_borrow().map_or(true, |s| s.editor.busy()))
+}
+
+/// Whether the open video editor (if any) has changes that were not exported.
+pub(crate) fn unsaved() -> bool {
+    CURRENT.with(|c| c.borrow().upgrade()).is_some_and(|s| s.try_borrow().map_or(true, |s| s.editor.has_unsaved()))
 }
 
 impl App {

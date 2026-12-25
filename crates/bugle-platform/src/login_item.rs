@@ -8,6 +8,8 @@ use std::os::raw::{c_char, c_int};
 
 extern "C" {
     fn bugle_running_in_app_bundle() -> c_int;
+    fn bugle_bundle_id() -> *mut c_char;
+    fn bugle_other_copy_running() -> c_int;
     fn bugle_login_item_status() -> c_int;
     fn bugle_login_item_set(enabled: c_int, err: *mut *mut c_char) -> c_int;
     fn bugle_login_item_open_settings();
@@ -66,6 +68,24 @@ pub fn in_app_bundle() -> bool {
     unsafe { bugle_running_in_app_bundle() != 0 }
 }
 
+/// The app bundle's identifier; `None` outside one.
+pub fn bundle_id() -> Option<String> {
+    let p = unsafe { bugle_bundle_id() };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: a NUL-terminated string from strdup, freed once here.
+    let id = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    unsafe { bugle_free(p.cast()) };
+    Some(id)
+}
+
+/// Whether another copy of this app (from any location) already runs in this
+/// login session. `false` outside an app bundle.
+pub fn other_copy_running() -> bool {
+    unsafe { bugle_other_copy_running() != 0 }
+}
+
 pub fn status() -> LoginItemStatus {
     LoginItemStatus::from_raw(unsafe { bugle_login_item_status() })
 }
@@ -110,6 +130,8 @@ mod tests {
     fn test_binary_is_not_a_bundle() {
         // Read-only queries; registering is never attempted in tests.
         assert!(!in_app_bundle());
+        assert_eq!(bundle_id(), None);
+        assert!(!other_copy_running());
         let _ = status();
         assert!(virtual_machine().is_some(), "kern.hv_vmm_present should be readable");
     }

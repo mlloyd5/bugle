@@ -59,6 +59,7 @@ extern "C" {
         can_zoom: i32,
         can_smooth: i32,
         busy: i32,
+        unsaved: i32,
         click_zoom: i32,
         time_text: *const c_char,
     );
@@ -198,6 +199,9 @@ pub struct VideoEditorState {
     /// An export is running: controls are disabled and the window cannot
     /// be closed.
     pub busy: bool,
+    /// There are changes that were not exported: closing the window asks
+    /// first.
+    pub unsaved: bool,
     /// The selected choice of the click menu, by index; `None` when no click
     /// is at the playhead (the menu is disabled).
     pub click_zoom: Option<usize>,
@@ -318,6 +322,7 @@ pub fn video_editor_set_state(s: &VideoEditorState) {
             s.can_zoom as i32,
             s.can_smooth as i32,
             s.busy as i32,
+            s.unsaved as i32,
             s.click_zoom.map_or(-1, i),
             text.as_ptr(),
         );
@@ -359,7 +364,8 @@ pub fn video_editor_track_frame() -> Option<(bugle_core::Rect, (f64, f64))> {
     Some((bugle_core::Rect::new(v[0], v[1], v[2], v[3]), (v[4], v[5])))
 }
 
-/// Close the video editor. May be called from inside the handler, which is
+/// Close the video editor without asking about changes that were not
+/// exported. May be called from inside the handler, which is
 /// dropped on a later main-loop turn.
 pub fn video_editor_close() {
     unsafe { bugle_video_editor_close() }

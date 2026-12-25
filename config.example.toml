@@ -1,11 +1,18 @@
-# Bugle configuration — copy to ~/.config/bugle/config.toml (or `bugle config init`).
-# Every key is optional; these are the defaults with comments.
+# Bugle configuration: ~/Library/Application Support/bugle/config.toml. Settings…
+# in the menu creates it from this file; `bugle config init` writes the defaults
+# there and `bugle config path` prints the path. $BUGLE_CONFIG or --config names
+# another file; keep one that holds keys or tokens private (chmod 600). Every
+# key is optional; these are the defaults with comments. The menu-bar app picks
+# up changes when the file is saved. Unknown sections and keys are ignored with
+# a warning.
 
 [general]
-save_dir = "~/Desktop/Bugle"
+save_dir = "~/Pictures/Bugle"
 # Tokens: {date} {time} {datetime} {year} {month} {day} {hour} {minute} {second}
 #         {kind} {label} {id} {app} {title}; unknown tokens are dropped and name
-#         clashes get " 2", " 3", … appended
+#         clashes get " 2", " 3", … appended. {id} is a random id of its own,
+#         not the one in `bugle history`. A "/" makes subfolders of save_dir:
+#         "{year}/{month}/Bugle {date} at {time}" (no leading "/", no "..")
 filename_template = "Bugle {date} at {time}"
 shutter_sound = false
 copy_to_clipboard = false
@@ -32,7 +39,7 @@ window_picker = true
 [recordings]
 gif_frame_rate = 12       # also the `gif` preset of `bugle edit`
 gif_max_size = 1200       # long edge, pixels (also the `gif` preset)
-video_fps = 30
+video_fps = 30            # stream recorder only (see backend); the system one chooses
 microphone = false
 system_audio = false      # needs the ScreenCaptureKit backend (macOS 14+)
 mix_audio = false         # one audio track instead of microphone + system audio
@@ -59,7 +66,7 @@ highlight_clicks = false  # stream backend: macOS 15+
 cursor_events = false     # write <file>.events.json (pointer + clicks) for `bugle edit --zoom`
 hide_cursor = false       # leave the pointer out of the frames (stream backend; implies
                           # cursor_events; `bugle edit --smooth-cursor` draws it back)
-retina = true
+retina = true             # full Retina resolution; stream recorder only (see backend)
 # auto: ScreenCaptureKit (SCStream + AVAssetWriter, H.264 + AAC .mp4) when system
 #       audio, hide_cursor or cursor_events is requested, otherwise `screencapture -v`
 # stream | system: always use that recorder
@@ -81,17 +88,21 @@ background = "none"       # default for canvas.background = "auto"
 [api]
 bind = "127.0.0.1:4848"
 # Bearer token required on every request when set. Recommended; required
-# when `bind` is not a loopback address (the server refuses to start).
+# when `bind` is not a loopback address (the server refuses to start). The
+# menu-bar app never runs the API without one: with none set it makes a random
+# token and saves it here (Copy Agent API Token in the menu copies it).
 # token = "change-me"
 # Let browser pages call the API. Only takes effect when a token is set;
 # without a token, requests from web pages on other origins are refused.
 cors = false
 
 # Global hotkeys for the menu-bar app (`bugle-app`). "mod+mod+key"; modifiers
-# cmd, shift, alt/option, ctrl; keys: letters, digits, F1..F24, space, enter…
-# An empty string unbinds the action. Every menu item can be bound; unknown
-# keys, non-string values and clashing or unparsable bindings are skipped with
-# a warning (the config still loads).
+# cmd, shift, alt/option, ctrl; keys: letters, digits, F1..F20, space, enter…
+# An empty string unbinds the action. The names below are all there are: Recent
+# Captures, Audio Levels, Open at Login, About Bugle, Check for Updates… and
+# Copy Agent API Token cannot be bound. Unknown keys, non-string values and
+# clashing or unparsable bindings are skipped with a warning (the config still
+# loads).
 [hotkeys]
 capture_area = "cmd+shift+4"
 capture_screen = "cmd+shift+3"
@@ -101,7 +112,7 @@ record = "cmd+shift+5"        # starts an MP4 recording, or stops the active one
 # record_gif = "cmd+shift+g"
 # record_window = "cmd+shift+r"     # pick a window and record it (MP4)
 ocr_latest = "cmd+shift+2"
-pin_latest = "cmd+shift+p"
+# pin_latest = "ctrl+alt+p"         # pin the newest capture to the screen
 # annotate_latest = "cmd+shift+e"   # markup editor for the newest screenshot
 # edit_latest = "ctrl+alt+v"        # video editor for the newest recording (video or GIF)
 # stop_recording = "cmd+shift+."
@@ -142,8 +153,9 @@ mode = "copy"             # copy | move  (move: the history entry follows the fi
 kinds = ["screenshot", "scroll_capture", "annotated", "video", "gif"]
 # folder = "~/Library/Mobile Documents/com~apple~CloudDocs/Bugle"   # iCloud Drive
 # folder = "~/Dropbox/Bugle"
-sidecars = true           # .srt/.vtt subtitles follow their video, under its synced name;
-                          # a file Bugle did not write is never replaced (a unique name is used)
+# .srt/.vtt subtitles follow their video, under its synced name; a file Bugle
+# did not write is never replaced (a unique name is used)
+sidecars = true
 
 # [sync.s3]
 # endpoint = "https://s3.eu-west-1.amazonaws.com"   # or http://127.0.0.1:9000 (MinIO),
@@ -151,8 +163,11 @@ sidecars = true           # .srt/.vtt subtitles follow their video, under its sy
 # bucket = "my-captures"
 # region = "eu-west-1"                              # "auto" for R2
 # prefix = "bugle"                                  # key prefix, trailing "/" implied
-# access_key_env = "AWS_ACCESS_KEY_ID"              # credentials stay in your environment
+# access_key_env = "AWS_ACCESS_KEY_ID"              # environment variables with the credentials
 # secret_key_env = "AWS_SECRET_ACCESS_KEY"
+# access_key = "AKIA..."          # used when those variables are not both set. An app opened
+# secret_key = "..."              # from Finder does not see what your shell profile exports,
+#                                 # so the menu-bar app usually needs these two.
 # public_url = "https://captures.example.com"       # link base; default {endpoint}/{bucket}
 # multipart_threshold_mb = 64     # larger files stream up as a multipart upload… (max 5120)
 # part_size_mb = 16               # …in parts of this size (5..=5120)
@@ -186,7 +201,15 @@ sidecars = true           # .srt/.vtt subtitles follow their video, under its sy
 #   anthropic   Anthropic Messages API                     roles: vision, text
 #   whisper_cpp whisper.cpp `server` (/inference)          roles: transcriber
 #   command     run a local program                        roles: all
+#
+# API keys: api_key_env names an environment variable, api_key holds the key
+# itself (used when the variable is unset). Bugle.app opened from Finder or at
+# login does not see variables your shell exports, so use api_key there, and
+# keep this file private (chmod 600).
 # ---------------------------------------------------------------------------
+# llama, ollama, whisper, openai and anthropic are built in: a file without one
+# still has it, and a file with one replaces the built-in one as a whole. Add your
+# own under other names.
 [ai]
 default_vision = "llama"
 default_text = "llama"
@@ -196,9 +219,11 @@ default_transcriber = "whisper"
 kind = "openai"
 base_url = "http://127.0.0.1:8080/v1"      # llama-server -m llava.gguf --mmproj ...
 model = "default"
+# Sent with images only, not with `bugle ask`.
 system_prompt = "You describe screenshots precisely. Name the application, the key UI elements, and any visible text. Be concise."
 timeout_seconds = 180
 max_tokens = 1024
+# headers = { "X-Title" = "Bugle" }        # extra HTTP headers, for any server
 
 [ai.providers.ollama]
 kind = "ollama"
@@ -212,17 +237,37 @@ base_url = "http://127.0.0.1:8178"         # whisper-server -m ggml-base.en.bin 
 [ai.providers.openai]
 kind = "openai"
 base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-api_key_env = "OPENAI_API_KEY"
+model = "gpt-6-luna"
+api_key_env = "OPENAI_API_KEY"             # or api_key = "sk-…" here (see above)
+max_tokens = 25000                         # includes the model's reasoning; too low can leave no answer
 
 [ai.providers.anthropic]
 kind = "anthropic"
 base_url = "https://api.anthropic.com"
-model = "claude-sonnet-5-5"
-api_key_env = "ANTHROPIC_API_KEY"
+model = "claude-sonnet-5-6"
+api_key_env = "ANTHROPIC_API_KEY"          # or api_key = "sk-ant-…" here (see above)
+max_tokens = 8192                          # includes the model's thinking; too low can leave no answer
 
-# A local whisper-cli: {input} {output} {language} {prompt} {model} are substituted.
-# The program must write SRT to {output} (or `<input>.srt`, or stdout).
+# Subtitles through OpenAI need a provider of their own: a chat model cannot
+# transcribe, and only whisper-1 returns the times subtitles need. OpenAI shuts
+# whisper-1 down on 26 February 2027; the local whisper.cpp server above has no
+# such date and is the recommended way.
+# [ai.providers.openai-whisper]
+# kind = "openai"
+# base_url = "https://api.openai.com/v1"
+# model = "whisper-1"
+# api_key_env = "OPENAI_API_KEY"
+
+# A program of your own: {input} {output} {language} {prompt} {model} are
+# substituted. For subtitles {input} is an M4A file, and the program must write
+# SRT to {output} (or `<input>.srt`, or stdout). Give its absolute path:
+# Bugle.app does not look in Homebrew's folders. whisper-cli needs a script,
+# since it reads no M4A and adds ".srt" to the name it is given:
+#   #!/bin/bash
+#   set -e
+#   out="${2%.srt}"
+#   afconvert -f WAVE -d LEI16@16000 -c 1 "$1" "$out.wav"
+#   /opt/homebrew/bin/whisper-cli -m /path/to/ggml-base.bin -l "$3" -osrt -of "$out" -f "$out.wav"
 # [ai.providers.whisper-cli]
 # kind = "command"
-# command = ["whisper-cli", "-m", "/models/ggml-base.en.bin", "-l", "{language}", "-osrt", "-of", "{output}", "-f", "{input}"]
+# command = ["/Users/you/bin/subtitles.sh", "{input}", "{output}", "{language}"]

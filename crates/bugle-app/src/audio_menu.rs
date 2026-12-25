@@ -17,10 +17,11 @@
 //! system-audio track; when the config cannot produce those the submenu
 //! says so in a disabled first line ([`requirement`]).
 
-use anyhow::{Context, Result};
+use crate::config_edit::{self, Access, Edit};
+use anyhow::Result;
 use bugle_core::audio_mix::{AudioMixConfig, MAX_DUCK_DB, MAX_GAIN};
 use bugle_core::config::{RecordingBackend, RecordingConfig};
-use std::io::Write;
+use bugle_core::Config;
 use std::path::Path;
 use tray_icon::menu::{CheckMenuItem, MenuItem, PredefinedMenuItem, Submenu};
 
@@ -255,11 +256,11 @@ pub fn amount_label(db: f32) -> String {
 /// (`sck_available`: macOS 14 or later).
 pub fn requirement(cfg: &RecordingConfig, sck_available: bool) -> Option<&'static str> {
     if cfg.backend == RecordingBackend::SystemRecorder {
-        Some("Needs recordings.backend = \"auto\" or \"stream\"")
+        Some("Needs recordings.backend = \"auto\" or \"stream\" in the config file")
     } else if !sck_available {
         Some("Needs macOS 14 or later")
     } else if !(cfg.microphone && cfg.system_audio) {
-        Some("Needs microphone and system_audio on in [recordings]")
+        Some("Needs “Record the microphone” and “Record the Mac's own sound” on in Settings → Recording")
     } else {
         None
     }
@@ -312,54 +313,15 @@ fn toml_float(v: f32) -> toml_edit::Value {
 }
 
 /// Write one change into the `[recordings]` table of the config file at
-/// `path` (created if missing), keeping everything else in the file as it
-/// is, including comments next to the value being replaced.
-pub fn persist(path: &Path, change: Change) -> Result<()> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let mut doc: toml_edit::Document = text.parse().with_context(|| format!("parsing {}", path.display()))?;
-    let (key, new): (&str, toml_edit::Value) = match change {
+/// `path`, keeping everything else in it as it is ([`config_edit::set`]);
+/// the config it now holds.
+pub fn persist(path: &Path, change: Change) -> Result<Config> {
+    let (key, new) = match change {
         Change::Gain(source, g) => (source.config_key(), toml_float(g)),
-        Change::Ducking(d) => ("ducking", toml_edit::Value::from(d)),
+        Change::Ducking(d) => ("ducking", d.into()),
         Change::DuckingAmount(db) => ("ducking_amount_db", toml_float(db)),
     };
-    let recordings = doc
-        .entry("recordings")
-        .or_insert(toml_edit::table())
-        .as_table_like_mut()
-        .with_context(|| format!("{}: `recordings` is not a table", path.display()))?;
-    match recordings.get_mut(key).and_then(|i| i.as_value_mut()) {
-        Some(old) => {
-            let decor = old.decor().clone();
-            *old = new;
-            *old.decor_mut() = decor;
-        }
-        None => {
-            recordings.insert(key, toml_edit::Item::Value(new));
-        }
-    }
-    write_atomically(path, doc.to_string().as_bytes()).with_context(|| format!("writing {}", path.display()))
-}
-
-/// Replace the file at `path` with `bytes` through a temp file in the same
-/// directory, so a crash or a full disk leaves the old file whole. A
-/// symlinked config is written where the link points (the link stays), and
-/// an existing file keeps its permissions.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    if let Ok(meta) = std::fs::metadata(&target) {
-        std::fs::set_permissions(tmp.path(), meta.permissions())?;
-    }
-    tmp.persist(&target)?;
-    Ok(())
+    config_edit::set(path, &[Edit::set(&["recordings", key], new)], Access::Keep)
 }
 
 /// What answering a prompt came to.
@@ -435,6 +397,8 @@ impl ChoiceMenu {
 /// The submenu and its items.
 pub struct AudioMenu {
     pub submenu: Submenu,
+    /// The disabled first line ([`requirement`]) and the separator below it.
+    hint: Option<(MenuItem, PredefinedMenuItem)>,
     sources: Vec<ChoiceMenu>,
     duck: CheckMenuItem,
     amount: ChoiceMenu,
@@ -446,10 +410,6 @@ impl AudioMenu {
     /// [`requirement`]) as a disabled first line.
     pub fn new(levels: AudioMixConfig, hint: Option<&str>) -> Result<Self> {
         let submenu = Submenu::with_id("audio_levels", "Audio Levels", true);
-        if let Some(hint) = hint {
-            submenu.append(&MenuItem::with_id(format!("{PREFIX}hint"), hint, false, None))?;
-            submenu.append(&PredefinedMenuItem::separator())?;
-        }
         let mut sources = Vec::new();
         for source in [Source::Microphone, Source::SystemAudio] {
             let items = PRESETS.iter().enumerate().map(|(i, g)| (preset_id(source, i), gain_label(*g)));
@@ -463,9 +423,32 @@ impl AudioMenu {
         let items = AMOUNT_PRESETS.iter().enumerate().map(|(i, db)| (amount_id(i), amount_label(*db)));
         let amount = ChoiceMenu::new(format!("{PREFIX}{AMOUNT_TAG}"), "Ducking Amount", items, amount_custom_id())?;
         submenu.append(&amount.submenu)?;
-        let menu = Self { submenu, sources, duck, amount, levels };
+        let mut menu = Self { submenu, hint: None, sources, duck, amount, levels };
+        menu.set_hint(hint)?;
         menu.sync();
         Ok(menu)
+    }
+
+    /// Show `hint` as the disabled first line, or none.
+    fn set_hint(&mut self, hint: Option<&str>) -> Result<()> {
+        if let Some((item, line)) = self.hint.take() {
+            self.submenu.remove(&item)?;
+            self.submenu.remove(&line)?;
+        }
+        if let Some(hint) = hint {
+            let item = MenuItem::with_id(format!("{PREFIX}hint"), hint, false, None);
+            let line = PredefinedMenuItem::separator();
+            self.submenu.insert_items(&[&item, &line], 0)?;
+            self.hint = Some((item, line));
+        }
+        Ok(())
+    }
+
+    /// Follow a reloaded config: its levels, and the hint they come with.
+    pub fn reload(&mut self, levels: AudioMixConfig, hint: Option<&str>) -> Result<()> {
+        self.levels = levels;
+        self.sync();
+        self.set_hint(hint)
     }
 
     /// The levels the menu shows.
@@ -512,7 +495,6 @@ impl AudioMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bugle_core::Config;
 
     #[test]
     fn ids_round_trip_and_presets_are_valid() {
@@ -661,7 +643,7 @@ mod tests {
     fn requirement_names_what_the_config_lacks() {
         let both = RecordingConfig { microphone: true, system_audio: true, ..Default::default() };
         assert_eq!(requirement(&both, true), None);
-        assert!(requirement(&RecordingConfig::default(), true).unwrap().contains("microphone and system_audio"));
+        assert!(requirement(&RecordingConfig::default(), true).unwrap().contains("Settings → Recording"));
         let sys_only = RecordingConfig { system_audio: true, ..Default::default() };
         assert!(requirement(&sys_only, true).is_some());
         assert!(requirement(&both, false).unwrap().contains("macOS 14"));

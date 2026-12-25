@@ -107,11 +107,16 @@ int32_t bugle_is_main_thread(void);
 #ifdef __OBJC__
 #import <AppKit/AppKit.h>
 void bugle_draw_overlay_hint(NSRect bounds, NSString *text);
+// A new, not yet shown overlay window of class `cls` (selection overlay or
+// window picker) covering `frame`, in global Cocoa coordinates.
+NSWindow *bugle_overlay_window(Class cls, NSRect frame);
 // The newest open markup editor's window, and the video editor's, or nil.
 NSWindow *bugle_markup_editor_front_window(void);
 NSWindow *bugle_video_editor_window(void);
 // The open text prompt's panel, or nil.
 NSWindow *bugle_prompt_window(void);
+// The open Settings window, or nil.
+NSWindow *bugle_settings_window(void);
 #endif
 // Called by an editor window (markup or video) once it is off screen: puts
 // the keyboard focus on another open Bugle editor, or, when none is left,
@@ -127,10 +132,13 @@ int32_t bugle_select_rect_active(void);
 void bugle_select_rect_cancel(void);
 void bugle_pin_image_blocking(const uint8_t *png, size_t len, double x, double y, double w, double h, double opacity);
 int32_t bugle_pin_image_show(const uint8_t *png, size_t len, double x, double y, double w, double h, double opacity);
+void bugle_pin_default_size(double px_w, double px_h, double scale, double max_w, double max_h, double *w, double *h);
 /// Close every pin window this process shows; returns how many. Main thread.
 int32_t bugle_pin_close_all(void);
 void bugle_toast_show(const uint8_t *png, size_t len, const char *title, const char *subtitle, const char *open_path,
                       double seconds);
+// Take the toast (one still fading out too) off screen at once. Main thread.
+void bugle_toast_hide(void);
 void bugle_toast_set_capturable(int32_t on);
 // Note a toast's or quick-access panel's window number; the window numbers
 // of all of them so far (up to `cap` into `out`; returns how many there are).
@@ -167,10 +175,16 @@ int32_t bugle_video_track_count(const char *path);
 // `delay` seconds in. Each track plays a sine of `amplitude`: with `overlap`
 // all tracks play the same 440 Hz tone throughout, otherwise track i plays
 // 440*(i+1) Hz during the i-th equal slice only. `video` adds a 64x64 H.264
-// track at 10 fps. Returns a malloc'd error (free with bugle_free), NULL on
-// success.
+// track at 10 fps. Written with the stream recorder's writer; `interrupted`
+// (may be NULL) gets a copy of the file as it is before it is finished.
+// Returns a malloc'd error (free with bugle_free), NULL on success.
 char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double seconds, double amplitude, int32_t overlap,
-                                double delay, int32_t video);
+                                double delay, int32_t video, const char *interrupted);
+#ifdef __OBJC__
+@class AVAssetWriter;
+// The writer of ScreenCaptureKit recordings (shim.m), for the fixture above.
+AVAssetWriter *bugle_recording_writer(NSURL *url, NSError **error);
+#endif
 // Builds an audio sample buffer of `frames` frames at `rate` Hz from
 // `samples` (channel-major floats, `channels` blocks of `frames`), interleaved
 // or not, in `format` (0 float32, 1 int16, 2 float64, 3 int32, 4 big-endian
@@ -178,6 +192,10 @@ char *bugle_fixture_write_tones(const char *out_path, int32_t tracks, double sec
 // peak, RMS and duration in seconds in `out[3]`; -1 when it cannot be measured.
 int32_t bugle_fixture_audio_level(int32_t format, int32_t channels, int32_t interleaved, const float *samples,
                                   int32_t frames, double rate, double *out);
+// The frame (x, y, w, h, global Cocoa coordinates) a selection or picker
+// overlay for a screen with this frame gets; the window is never shown. Main
+// thread only.
+void bugle_fixture_overlay_frame(double x, double y, double w, double h, double *out);
 // A ScreenCaptureKit recorder handle (as bugle_sck_record_start returns)
 // with no stream and no writer, so tests can drive its delegate without
 // screen recording access. Stopping it fails with "no frames were captured".

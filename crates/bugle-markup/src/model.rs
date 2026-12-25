@@ -202,9 +202,14 @@ pub enum Background {
     Gradient {
         from: Color,
         to: Color,
-        #[serde(default)]
+        #[serde(default = "default_angle")]
         angle: f32,
     },
+}
+
+/// Degrees; from the top left to the bottom right.
+fn default_angle() -> f32 {
+    135.0
 }
 
 impl Default for Background {
@@ -213,7 +218,17 @@ impl Default for Background {
     }
 }
 
+/// The names [`Background::preset`] knows.
+pub const BACKGROUND_PRESETS: &[&str] = &["sunset", "ocean", "forest", "candy", "mono", "midnight", "peach", "mint"];
+
 impl Background {
+    /// Whether this asks for no background: `none`, an empty string, or an
+    /// `auto` that nothing replaced with the configured default. Any other
+    /// name must [`Background::resolve`] to something.
+    fn is_none(&self) -> bool {
+        matches!(self, Background::Named(n) if matches!(n.trim().to_ascii_lowercase().as_str(), "" | "none" | "auto"))
+    }
+
     pub fn preset(name: &str) -> Option<(Color, Color, f32)> {
         let (a, b) = match name {
             "sunset" => ("#FF9A8B", "#FF6A88"),
@@ -226,7 +241,7 @@ impl Background {
             "mint" => ("#D4FC79", "#96E6A1"),
             _ => return None,
         };
-        Some((Color::parse(a)?, Color::parse(b)?, 135.0))
+        Some((Color::parse(a)?, Color::parse(b)?, default_angle()))
     }
 
     pub fn resolve(&self) -> Option<(Color, Color, f32)> {
@@ -241,7 +256,7 @@ impl Background {
                     let mut it = rest.split(',');
                     let a = Color::parse(it.next()?)?;
                     let b = Color::parse(it.next()?)?;
-                    let angle = it.next().and_then(|s| s.trim().parse().ok()).unwrap_or(135.0);
+                    let angle = it.next().and_then(|s| s.trim().parse().ok()).unwrap_or(default_angle());
                     return Some((a, b, angle));
                 }
                 if let Some(p) = Self::preset(&n.to_ascii_lowercase()) {
@@ -337,10 +352,21 @@ impl Annotation {
                     format_args!("{} is larger than {MAX_CANVAS_INSET}", c.border_width),
                 ));
             }
-            if let Some((_, _, angle)) = c.background.resolve() {
-                if !angle.is_finite() {
+            match c.background.resolve() {
+                Some((_, _, angle)) if !angle.is_finite() => {
                     return Err(invalid("canvas.background", "gradient angle must be a finite number"));
                 }
+                None if !c.background.is_none() => {
+                    let name = if let Background::Named(n) = &c.background { n.as_str() } else { "" };
+                    return Err(invalid(
+                        "canvas.background",
+                        format_args!(
+                            "{name:?} is not a background; use none, a color (#RRGGBB), a preset ({}) or gradient:#a,#b",
+                            BACKGROUND_PRESETS.join(", ")
+                        ),
+                    ));
+                }
+                _ => {}
             }
         }
         if self.shapes.len() > MAX_SHAPES {
@@ -656,8 +682,16 @@ mod tests {
     }
 
     #[test]
+    fn both_gradient_forms_have_the_same_default_angle() {
+        let of = |v: serde_json::Value| serde_json::from_value::<Background>(v).unwrap().resolve().unwrap();
+        let object = of(serde_json::json!({"from": "#123456", "to": "#654321"}));
+        assert_eq!(object, of("gradient:#123456,#654321".into()));
+        assert_eq!(object.2, 135.0);
+    }
+
+    #[test]
     fn accepts_documented_examples() {
-        // The README example.
+        // The example in docs/AGENTS.md.
         let readme: Annotation = serde_json::from_value(serde_json::json!({
           "crop": {"x": 0, "y": 0, "w": 800, "h": 500},
           "style": {"color": "blue", "stroke_width": 5},
@@ -709,6 +743,19 @@ mod tests {
         rejects(serde_json::json!({"canvas":{"background":"gradient:#fff,#000,NaN"}}), "canvas.background");
         let ok: Annotation = serde_json::from_value(serde_json::json!({"canvas":{"padding":2048,"border_width":2048}})).unwrap();
         ok.validate().unwrap();
+    }
+
+    /// A mistyped background was drawn as none, without a word.
+    #[test]
+    fn rejects_unknown_backgrounds() {
+        for bad in ["zzz", "sunsett", "gradient:#fff", "gradient:#fff,nope", "#12"] {
+            rejects(serde_json::json!({"canvas":{"background":bad}}), "canvas.background");
+        }
+        let gradient = serde_json::json!({"from":"#fff","to":"#000"});
+        for ok in ["", " ", "none", "None", "auto", "#336699", "white", "Ocean", "gradient:#fff,#000"].iter().map(|n| serde_json::json!(n)).chain([gradient]) {
+            let a: Annotation = serde_json::from_value(serde_json::json!({"canvas":{"background":ok}})).unwrap();
+            a.validate().unwrap();
+        }
     }
 
     #[test]
@@ -876,5 +923,6 @@ mod tests {
         assert!(Background::Named("sunset".into()).resolve().is_some());
         assert!(Background::Named("none".into()).resolve().is_none());
         assert!(Background::Named("gradient:#fff,#000,90".into()).resolve().is_some());
+        assert!(BACKGROUND_PRESETS.iter().all(|n| Background::preset(n).is_some()));
     }
 }

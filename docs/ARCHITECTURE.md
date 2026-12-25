@@ -27,15 +27,18 @@ Pure data: `Rect`/`Point`, `CaptureTarget`, `CaptureOptions`, `OcrResult`,
 `Transcript` (with SRT/VTT rendering), `MediaItem`/`MediaKind`, the TOML `Config`
 (including `SyncConfig`: folder *or* S3 destination, copy/move, kinds, per-kind
 `destinations`), filename
-templates (`naming`) and the JSON-lines `History`. A history line whose id is
+templates (`naming`) and the JSON-lines `History`. `Config::load_with_warnings`
+also returns a line per unknown section or key (`load_from` logs them), found
+with `serde_ignored`; a config Bugle creates is mode 0600. A history line whose id is
 already present replaces the earlier record, which is how a moved file or a new
 sync URL is stored without rewriting the file. `History::recent`
 (the CLI's `bugle history`, the menu, the quick-access panel, the editor's
 recent list and the `history` action) hides entries whose file was deleted
 outside Bugle, without writing anything, so a file put back from the Trash
-reappears with its metadata; `History::all`/`get`/`latest` (the video editor,
-`latest` resolution) still return them, and a missing file is then reported as
-such. Hidden means an absolute path whose parent directory exists (an unmounted
+reappears with its metadata; `History::all`/`get` (the video editor) still
+return them, and a missing file is then reported as such. `History::latest`
+(`latest` resolution) is the newest entry whose file exists, or plainly the
+newest when none does. Hidden means an absolute path whose parent directory exists (an unmounted
 volume keeps its entries), no synced `url`, and older than a minute. Only
 `bugle history prune` (the `history_prune` action) tombstones them, also keeping
 entries under an empty directory (an offline mount point) and videos whose
@@ -44,7 +47,10 @@ under the writer lock. `History::delete` writes a tombstone plus a
 `DELETE <id> user <time>` marker (older readers skip it), so a sync that moved
 the file meanwhile (`History::record_synced`) leaves a deleted entry deleted,
 and removes the moved file when the delete asked for the file, while an entry
-pruned mid-move (a plain tombstone) is recorded again. `audio_mix` holds the sample
+pruned mid-move (a plain tombstone) is recorded again. Deleting takes an
+explicit id (not `latest`), and never removes a file recorded with a relative
+path. Every append first ends a last line that was cut short, and a read skips
+a line it cannot parse, bad UTF-8 included. `audio_mix` holds the sample
 math for the mixed recording track (per-source gain, ducking, peak limiter),
 so it is tested on synthetic buffers without AVFoundation. `events` defines a recording's
 pointer/click event track, the `<file>.events.json` sidecar named after the
@@ -62,18 +68,18 @@ A C ABI over an Objective-C shim (`shim/shim.m`, compiled by `build.rs` with the
 | Function | Framework call |
 |---|---|
 | `capture_display/area/window` | `SCShareableContent` + `SCScreenshotManager`, fallback `CGDisplayCreateImage` / `CGWindowListCreateImage` |
-| `windows`, `displays` | `CGWindowListCopyWindowInfo`, `CGGetActiveDisplayList` |
+| `windows`, `displays` | `CGWindowListCopyWindowInfo`, `CGGetActiveDisplayList`; a display's scale is its mode's pixel width over its point width (`CGDisplayModeGetPixelWidth`, `CGDisplayModeGetWidth`) |
 | `ocr` | `VNRecognizeTextRequest` (accurate, `usesLanguageCorrection`, `recognitionLanguages`, auto-detect) |
 | `register_translation` | `VNTranslationalImageRegistrationRequest` via `VNSequenceRequestHandler` |
 | `post_scroll`, `cursor_position` | `CGEventCreateScrollWheelEvent`, `CGEventPost` |
 | `mouse_buttons` | `CGEventSourceButtonState` (session state; no permission, nothing posted) |
 | `host_time_now`, `SckRecorder::session_start`, `window_frame`, `child_exited` | `CMClockGetHostTimeClock`; the stream recorder's writer session start; `CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow)`; `waitid(WEXITED \| WNOHANG \| WNOWAIT)` (does not reap) |
 | `SequentialFrameReader`, `mux_audio` | `AVAssetReader` over a time range (BGRA, presentation order); `AVMutableComposition` (rendered video + source audio range) → passthrough `AVAssetExportSession` |
-| `select_rect_blocking`, `select_rect_begin`/`_cancel` | borderless `NSWindow` per screen, dim fill, crosshair, size label; blocking (`[NSApp run]`) or callback-based for a host with its own run loop |
+| `select_rect_blocking`, `select_rect_begin`/`_cancel` | borderless `NSWindow` per screen, dim fill, crosshair, size label; blocking (`[NSApp run]`) or callback-based for a host with its own run loop. `bugle_overlay_window` makes these windows and the picker's from the screen's global frame (`tests/overlay_frames.rs` checks the frames without a second display) |
 | `window_pick_begin`/`_highlight`/`_cancel`/`_switch` (`shim/picker.m`) | see-through `NSWindow` per screen with an always-active `NSTrackingArea`; reports pointer moves and the final click/Esc/Space/timeout through a C callback and draws whatever rect the host hands back |
 | `select_rect_begin_ex`, `select_rect_switch` | the selection overlay with an optional timeout and a Space "switch" result (not while dragging); a switch from either overlay leaves Bugle active so the other can open at once |
-| `pin_image_blocking`, `pin_image_show`, `pin_close_all` | floating borderless window, drag/resize/close; blocking or fire-and-forget; close every open pin |
-| `toast_show` | non-activating `NSPanel` with `NSVisualEffectView`, thumbnail + two lines, fades out |
+| `pin_image_blocking`, `pin_image_show`, `pin_close_all` | floating borderless window, drag/resize/close; blocking or fire-and-forget; close every open pin. Without a given size: the image's pixels over the screen's scale, made smaller to fit the screen |
+| `toast_show`, `toast_hide` | non-activating `NSPanel` with `NSVisualEffectView`, thumbnail + two lines, fades out; taken down at once before a capture or recording |
 | `editor_open` (`shim/editor.m`) | markup editor windows, several at once, each named by the `EditorId` `editor_open` returns: toolbar with pull-down menus, canvas in an `NSScrollView` (fit, zoom stops, pinch, ⌘+/⌘−/⌘1/⌘0), multi-line label text field, unsaved-changes sheet; reports input in edited-image pixels through a callback and draws the image (told where the edited image's origin lies in it), overlay primitives and menus it is handed |
 | `video_editor_open` (`shim/video_editor.m`) | video editor window: `NSImageView` preview, a timeline view (audio waveform, kept range, in/out handles, struck-out cuts and the cut being marked, playhead, click markers; drags move locally until Rust answers, a click (not a drag) snaps the playhead onto a marker), control bar (play, Set In/Out, Cut/Restore, zoom, click-zoom and preset pop-ups, smoothing check box, Export); reports input as times in seconds through a callback and shows the frame, control state, markers and waveform it is handed (the waveform and the track's place can be read back, for the smoke test) |
 | `panel_show` (`shim/panel.m`) | quick-access panels: non-activating, never-key `NSPanel`s, thumbnail, title, a subtitle on one line or wrapped onto two (a long file name keeps its extension; a line break in it sets a message apart from a detail: the message is never cut in the middle, only at its end when two lines are not enough, and the detail is cut or left out first), buttons, close, each named by an id the caller picks; several stack in the corner (newest nearest it) and close up when one goes; `panel_hide_all` / `panel_show_all` take them off screen during a capture; reports clicks through a callback |
@@ -175,7 +181,9 @@ variants, which never nest a run loop.
 `Annotation` documents (serde) and a renderer. Shapes are rasterised from signed
 distance functions so strokes are anti-aliased without a vector library; text uses
 `ab_glyph` with a system font (Arial Bold → Helvetica → Geneva), one line per
-`text_lines` entry (`\n`, `\r\n`, a lone `\r`, U+2028/U+2029). The canvas
+`text_lines` entry (`\n`, `\r\n`, a lone `\r`, U+2028/U+2029). A label with
+characters that font lacks is drawn in Arial Unicode instead (CJK, symbols; no
+emoji). The canvas
 shadow blurs a one-channel mask with three box blurs (running sums), so its
 cost does not grow with the blur radius. `Shape::translate` and
 `Annotation::source_origin` (where source pixel (0, 0) lands after crop and
@@ -188,11 +196,20 @@ HTTP endpoint (or a local command) and implements the roles its kind supports:
 
 | kind | vision | text | transcribe | wire format |
 |---|---|---|---|---|
-| `openai` | ✓ |
-| `ollama` | ✓ |
-| `anthropic` | ✓ |
-| `whisper_cpp` |  |
-| `command` | ✓ |
+| `openai` | ✓ | ✓ | ✓ | `/chat/completions`, `/audio/transcriptions` |
+| `ollama` | ✓ | ✓ |  | `/api/chat` |
+| `anthropic` | ✓ | ✓ |  | `/v1/messages` |
+| `whisper_cpp` |  |  | ✓ | `/inference` |
+| `command` | ✓ | ✓ | ✓ | a local program's `{output}` file or stdout |
+
+The `openai` kind talks to many servers. Only OpenAI's own host
+(`*.api.openai.com`) gets `max_completion_tokens` and the whisper-only check
+for transcription; every other server gets `max_tokens` and whatever model
+name is configured. A reply that ran out of tokens is an error naming the key
+to raise when it holds no text; one that was only cut short is returned with
+`truncated = true` and logged. The providers of a config file add to the five
+built-in ones, and one of the same name replaces the built-in one as a whole.
+`system_prompt` goes with images only.
 
 Adding a provider kind means implementing one of the three traits
 (`VisionModel`, `TextModel`, `Transcriber`) in `providers.rs`.
@@ -202,18 +219,29 @@ The orchestration layer. `Engine` owns the config, history, AI registry and the
 recorder state machine, and exposes one method per user-facing action:
 
 * `capture` — delay → `grab` (per target) → optional Retina downscale → encode →
-  history → clipboard.
+  history → clipboard. Images are encoded beside the target and renamed into
+  place, as PNG when the size is too large for WebP or JPEG; a capture that
+  cannot be saved goes to the clipboard instead. `Engine::output_name` makes
+  every recorded path absolute, and `OutputName::reserve` takes a generated name
+  with an empty file created in one step, so two captures in the same second
+  never share one. The file is freed, if it is still that one, when nothing gets
+  written; a recording holds its name from the start, so a crash can leave the
+  empty file behind. A path the caller gives replaces what is there.
 * `scroll_capture` — grab, post scroll, settle, grab, measure shift (Vision
   registration; row-profile correlation fallback for sticky headers), append the
   new strip, repeat until the frame stops changing.
-* `record_start/stop` — GIF: a thread grabbing frames at N fps, encoded on stop.
+* `record_start/stop` — GIF: a thread grabbing frames at N fps, encoded on stop;
+  at 1 GiB of frames or 10 minutes it stops by itself, with that as
+  `MediaItem::failure`.
   Video: `screencapture -v` as a child process, stopped with SIGINT, remuxed to MP4
   with `AVAssetExportSession` passthrough — or, when system audio, `hide_cursor`
   or `cursor_events` is requested (`recordings.backend = "auto"`) or always
   (`"stream"`), the in-process
   ScreenCaptureKit recorder: one `SCStream` delivers screen and system-audio
   sample buffers, `AVAssetWriter` encodes them to H.264 + AAC straight into the
-  `.mp4` (a `.mov` request is remuxed afterwards). The microphone is an
+  `.mp4` (a `.mov` request is remuxed afterwards), with a movie fragment every
+  10 s, so what a crash leaves plays up to the last one; a finished file is a
+  plain MP4 with its index at the end. The microphone is an
   `AVCaptureSession` audio tap written as a second AAC track, retimed to the host
   clock; `export_audio_m4a` mixes both tracks when transcribing. With
   `mix_audio` (`[recordings]`, `--mix-audio`, action argument) a post-pass on the
@@ -383,8 +411,11 @@ recorder state machine, and exposes one method per user-facing action:
   right after the item is written to history (which the step then updates), on
   the caller's thread. The destination and mode are resolved
   per kind, falling back to the default. A folder destination copies or moves
-  the file (unique name on collision; a move updates the item's path). An S3
-  destination reads the credentials from the named environment variables,
+  the file (unique name on collision; a move updates the item's path), by way of
+  a hidden `.bugle-sync-*` file beside it and a rename, so a failed copy leaves
+  nothing under the real name. An S3
+  destination takes the credentials from the named environment variables, or
+  from `access_key` / `secret_key` in its table when those are not both set,
   hand-rolls an AWS SigV4 `Authorization` header with `ring` (HMAC-SHA256,
   verified against the AWS test vectors) and talks path-style through `reqwest`
   on a throw-away single-thread runtime, so it works from the CLI's runtime, the
@@ -414,6 +445,10 @@ recorder state machine, and exposes one method per user-facing action:
 `actions::run()` dispatches by name. `http.rs` maps them to `POST /v1/actions/{name}`
 plus REST aliases and serves `/v1/openapi.json`; `mcp.rs` is a newline-delimited
 JSON-RPC server implementing `initialize`, `ping`, `tools/list`, `tools/call`.
+Both protocols need an object as the result, so an action that returns a list
+(`list_windows`, `history`…) goes out as `{"result": [...]}`
+(`actions::into_object`): in the HTTP body and in MCP's `structuredContent`.
+MCP's text block keeps the bare JSON.
 
 ### `bugle-cli`
 Clap front end. Runs the tokio runtime on the main thread so AppKit overlays work.
@@ -430,7 +465,10 @@ record start`) use; off the main thread it refuses with `NoUiHost`.
 The menu-bar app. `tao` owns the main thread and the AppKit run loop (activation
 policy *accessory*, so no Dock icon); `tray-icon`/`muda` build the `NSStatusItem`
 and its `NSMenu`; `global-hotkey` registers Carbon `RegisterEventHotKey` bindings
-from `[hotkeys]`. One table (`commands::MENU`) lists every menu row; the menu is
+from `[hotkeys]`. A second copy of the bundle, from wherever it runs, says that
+Bugle is already running and ends (`instance.rs`; the smoke test and unbundled
+binaries skip this); opening the running copy again shows where its icon is
+(`Event::Reopen`). One table (`commands::MENU`) lists every menu row; the menu is
 built by walking it and `[hotkeys]` keys are resolved against its names, so every
 item is bindable and the two cannot drift. Unknown keys, unparsable or duplicate
 combinations and bindings the OS refuses are logged, summarised in one toast and
@@ -479,7 +517,8 @@ Engine actions run on one worker thread so the menu never blocks; when an action
 needs the crosshair overlay or a pin window, the engine's `UiHost` (implemented
 here) sends a request to the main thread and blocks the worker on a channel until
 the overlay calls back. The agent API can be started from the menu on a tokio
-runtime thread (`http::serve_with_shutdown`) and shares the same `Engine`, so API
+runtime thread (`http::serve_with_shutdown`; each start is numbered, so an old
+server that ends late does not take a new one down) and shares the same `Engine`, so API
 callers get the in-app overlay too. Feedback is a transient toast (`toast_show`)
 plus the shutter sound; the status item title shows `● m:ss` while recording,
 in the system font with monospaced digits (`status_item_mono_digits`, which
@@ -590,14 +629,30 @@ the app finalises it on a short-lived thread with `Engine::record_reap`,
 which announces it like a stop, and the next `record_stop` still returns
 its media record, or its finalisation error unchanged (typed, so the API
 maps it as for a failed stop), until another recording starts, for up to
-10 minutes. Quitting while a reap is still writing the file waits for it;
-an API `record_start` meanwhile fails at once with `BugleError::Busy`
-(HTTP 409) rather than waiting or capturing alongside the save. The menu's
+10 minutes. `Engine::recording_finishing` is true for any recording that has
+left the recorder but is not saved, added to history and synced yet, however
+it was stopped. Quitting while that (or a reap's `recording_saving`) is so
+says it in a toast and goes on once it is saved (`App::quit_once_saved`). A
+logout, restart or quit from outside, which reaches only `LoopDestroyed`,
+stops and saves a running recording there and waits up to a minute for that
+and for a save under way (`App::finish_recordings`). Quit is refused while a
+markup editor has unsaved annotations, a video editor has changes that were not
+exported, or a video export runs. A *Record* chosen while the app's own Stop is
+still saving is held (`App::record_next`) and sent once that is done and any
+waiting settings are in effect; Quit drops it. A recording that lacks something
+it was to have (system audio, a refused microphone) says so in
+`Engine::recording_warning` and `MediaItem::warning`, and the app shows it
+(`recording_view::missing_notice`). An API
+`record_start` while a recording that stopped by itself is being saved
+(`Engine::record_reap`) fails at once with `BugleError::Busy` (HTTP 409); after
+a normal Stop it starts at once, alongside the save, and a held *Record* then
+gives way with a toast. The menu's
 own Record items instead wait for the save before opening the picker
 (`Engine::wait_for_recording_save`) and start with
 `Engine::record_start_after_save`, so a selection is never discarded.
-While the engine saves (`Engine::recording_saving`; its status reads idle
-meanwhile) `recording_view::view` shows *Saving…* as the status item's title
+While the engine saves a recording, stopped by the user or by itself
+(`Engine::recording_finishing`, `Engine::recording_saving`; its status reads
+idle meanwhile) `recording_view::view` shows *Saving…* as the status item's title
 and *Saving the previous recording…* in the disabled Stop entry; once a
 Record waits for that save (the app's `record_running`, set when it hands a
 Record to the worker and cleared on its `Done`, whether it started, failed or
@@ -653,7 +708,7 @@ The "reap notices" step after it (`reap_smoke.rs`) makes the three notices
 show, each checked against what `App::on_reaped` notes it showed (how, title
 and subtitle) and found on screen (a window of the panel or toast that was
 not on screen before the case; a hidden panel is not), then closed or waited
-out: *Recording saved (Ns)* for the app's own recording (a 3.5 s
+out: *Recording saved (Ns)* for the app's own recording (a 1.5 s
 `max_seconds` recording that the step then reports as started by the worker,
 with the `RecordStarted` and `Done` the worker sends after *Record Video*; the app's own
 recordings stop by themselves only at a GIF's cap, which takes ten minutes);
@@ -679,12 +734,24 @@ until no toast or panel of the app is on screen, failing the run if one is
 still there after 7 s, rather than leaving them up for their timeout. The
 reap-notice step takes its own notices down (each panel closed, each toast
 waited out, the last one too), so the pictures of the *Open at Login* step
-after it show none.
+after it show none. The run ends by quitting while a recording's save is held
+(`saving_smoke::quit_while_saving`): the app must still be there 1.5 s later,
+quit by itself once the save is let go, and leave a readable movie
+(`saving_smoke::on_exit`, which removes it).
+A Record that started shows no notice (the status item counts, and the notice
+could be in the picture), unless `[recordings] microphone` is on and macOS
+refuses the microphone (`recording_view::microphone_notice`). A command dropped
+because the worker is busy gets a toast (`recording_view::busy_note`), except
+right after the first press, during a scrolling capture and while a recording
+starts.
 When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a
 pending approval is shown in the title, and clicking it then opens System
-Settings → Login Items. The smoke test's last step (`login_smoke.rs`) registers and
+Settings → Login Items. From a disk image or a translocated path
+(`login_item::in_temporary_location`) a click only asks to move the app
+first, since the login item would point there. The smoke test's last step
+before it quits (`login_smoke.rs`) registers and
 unregisters it, only with `BUGLE_SMOKE_LOGIN_ITEM=1` (set by the `smoke-vm`
 guest script), only in a virtual machine (`login_item::virtual_machine`,
 `sysctl kern.hv_vmm_present`; never on a physical Mac, even with the variable
@@ -727,9 +794,7 @@ default button is never pressed (observed with synthetic delivery and
 reproduced on a bare panel; a hardware Return was not checked). A
 change applies to the next recordings, from the menu, hotkeys or the in-app
 API alike (`Engine::set_recording_levels`), and is written back to
-`[recordings]` with `toml_edit`, replacing only that key so the rest of the
-file and its comments stay put (through a temp file and a rename, following
-a symlinked config). Levels need both a microphone and a system-audio
+`[recordings]` by the shared config writer (below). Levels need both a microphone and a system-audio
 track; when `[recordings]` (microphone, system_audio, backend) or the macOS
 version rule that out, a disabled first line says what is missing. With `[general] system_notifications`,
 `notifications.rs` also posts to Notification Center from `App::toast` /
@@ -751,6 +816,62 @@ completes, delivered or not (a no-op when the center moved it), or as soon as
 the attachment fails; `post` removes it when the shim skips the post. As a
 backstop each post sweeps copies older than 10 minutes, and every launch sweeps
 all of them, whatever the switch.
+
+**Settings and first run.** *Settings…* opens one native window whose
+content is data: `settings.rs` turns the config and what macOS reports
+(permissions, login item, enabled system shortcuts) into JSON, the shim
+(`shim/settings.m`) draws it with standard controls and reports what the user
+does as (row id, value) pairs, and `settings.rs` maps those to edits of config
+keys. Neither side keeps settings of its own: the file is written, read back and
+shown. All writes (this window, *Audio Levels*, the Agent API token) go through
+`config_edit::set`: only the given keys change, comments stay, the result must
+load as a `Config` before it replaces the file (through a temp file and a
+rename, following a symlink), a missing file starts as `config.example.toml`,
+and a file Bugle creates, or puts a token in, is readable by its owner only.
+`settings_window.rs` puts a changed config into effect, whether the window
+or a text editor changed it (the 1 s tick compares the file's time and size,
+and reads it once two ticks saw the same, not halfway through a save):
+it builds a new `Engine` and swaps it in, together with what the app had taken
+from the old config. The worker gets the engine with each action. While the
+old engine holds a recording, a save or a capture, or serves the Agent API, the
+swap waits and the window says what for; hotkeys never wait. *Relaunch Bugle*
+starts a shell that waits for this process to end and opens the app again
+(`relaunch.rs`), by its bundle identifier when it was moved meanwhile; it is
+refused, with the reason, during a recording, save, capture or export and while
+an editor or video editor has unsaved changes. `--relaunched` makes the new
+process show the welcome view once more after a relaunch from there. Unknown
+keys and a `[sync]` that cannot work are told in a toast at launch and after an
+outside edit (`settings_window::config_problems`).
+
+A shortcut field takes the next key press itself: Bugle's own hotkeys are let
+go meanwhile (`shortcuts.rs`). Clashes are marked with two bindings on the same
+keys and with the enabled system shortcuts (`CopySymbolicHotKeys`, read only).
+
+The welcome view is a section of the same window without a toolbar. It opens on
+the first launch (no config, no history and no `welcome-shown` marker beside the
+history) and whenever Screen Recording is missing at launch. Nothing is requested
+at launch; the view's buttons do that. `App::permitted` checks the permission
+before each capture and recording (and Accessibility before a scrolling capture),
+ahead of any picker, and opens the view when it is missing. A running process
+may keep getting the old answer about Screen Recording after the user allows it;
+other apps' window titles becoming readable is taken as the sign that only a
+relaunch is missing.
+
+A config that does not load shows an alert with the parse error (*Open Config
+File*, *Quit*, *Use Defaults This Time*). From the bundle, `applog.rs` also
+logs to `~/Library/Logs/Bugle/bugle.log` (owner only, 1 MB, one older file
+`bugle.previous.log`), panics included; tokens and keys are not logged, and a
+mistake in the config is logged by its line number, without quoting the line.
+Starting the Agent API from the app with no `[api] token` makes a random one,
+saves it (taking the token out of the file gets a new one at the next start) and offers *Copy Agent API Token* while the API runs (`api_token.rs`).
+The *Agent API running* toast follows `AppEvent::ApiStarted`, sent once the port
+is bound, and is left out when a launch warning is on show.
+
+The settings step of `--smoke-test` (`settings_smoke.rs`) uses a config of its
+own and made-up permission states: it operates the window's controls, checks the
+file, the window and the config in effect after each, and checks and photographs
+every section and the welcome view in both appearances. It registers no hotkey,
+opens no System Settings pane and requests no permission.
 
 The status-bar glyph is a signed distance field (`icon/glyph.rs`) that scales
 its stroke widths with the render size, so the same drawing serves the 36 px
@@ -775,6 +896,7 @@ Bugle.app/Contents/
   Resources/Bugle.icns  icns.rs: packaging/Bugle-icon-1024.png (embedded) masked to a
                         rounded square, scaled per size and written as PNG elements,
                         reproducibly
+  Resources/LICENSE.txt, THIRD-PARTY-NOTICES.txt
 ```
 
 Signing is inside-out (CLI, then the bundle) with `--options runtime` and
@@ -812,7 +934,9 @@ fixes the order: all of that happens before `dist/Bugle.app` is replaced, and
 the new image is renamed over the old one (never deleted first).
 
 `cargo xtask check` runs `cargo clippy --workspace --all-targets -- -D
-warnings` and `cargo test --workspace`. CI (`.github/workflows/ci.yml`) runs
+warnings` and `cargo test --workspace`, compares
+`packaging/THIRD-PARTY-NOTICES.txt` with `Cargo.lock` and builds the web site,
+which fails on a broken link. CI (`.github/workflows/ci.yml`) runs
 it on a GitHub-hosted `macos-26` arm64 runner for pull requests and pushes to
 `main`, with the toolchain pinned in the workflow (`RUST_TOOLCHAIN`; bumps
 are reviewed edits that fix the new clippy's lints), after `cargo fetch
@@ -1037,7 +1161,9 @@ press of a double-click can be chosen too.
 Export checks the request with `EditSource::check`, then runs
 `Engine::edit` on a thread with the window's controls disabled; success
 closes the window and shows the quick-access panel for the new file, and a
-failure re-enables it. The panel's **Edit** button (videos and GIFs) and
+failure re-enables it. Closing the window with changes that were not exported
+(`VideoEditor::has_unsaved`, also `documentEdited`) asks first, in a sheet;
+`bugle_video_editor_close` never asks. The panel's **Edit** button (videos and GIFs) and
 *Edit Latest Recording* (`edit_latest`) open it; `--smoke-test` writes a synthetic
 recording with an event track and two tone bursts as its audio, reads the
 timeline's levels back (`video_editor_waveform`) to check their shape, scale

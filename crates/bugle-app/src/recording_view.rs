@@ -17,9 +17,9 @@ pub const STOP_LABEL: &str = "Stop Recording";
 /// The status item's title while this app's engine saves a recording.
 pub const SAVING_TITLE: &str = "Saving…";
 
-/// Whether this app's engine is saving a recording that stopped by itself
-/// (`Engine::recording_saving`: the reap took it out of the slot, so its
-/// status reads idle until the file is written).
+/// Whether this app's engine is saving a recording, stopped by the user or
+/// by itself (it is out of the slot, so its status reads idle until the file
+/// is written).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Saving {
     #[default]
@@ -32,14 +32,17 @@ pub enum Saving {
 }
 
 impl Saving {
-    /// From the engine's `recording_saving` and whether a Record action is
-    /// with the worker (its `Done` not handled yet). A Record that is no
-    /// longer waiting (the save is over; the picker is up) is not shown.
-    pub fn of(saving: bool, record_running: bool) -> Saving {
-        match (saving, record_running) {
-            (false, _) => Saving::No,
-            (true, false) => Saving::Previous,
-            (true, true) => Saving::RecordWaits,
+    /// From the engine's `recording_saving` (a reap) and `recording_finishing`
+    /// (any stopped recording), and whether a Record action is with the
+    /// worker (its `Done` not handled yet). A Record waits for a reap only,
+    /// and one that is no longer waiting (the save is over; the picker is
+    /// up) is not shown. One chosen while the app's own Stop still saves is
+    /// kept back by the app ([`waits_for_stop`]) and shows as waiting too.
+    pub fn of(reaping: bool, finishing: bool, record_running: bool) -> Saving {
+        match (reaping, finishing, record_running) {
+            (true, _, true) => Saving::RecordWaits,
+            (true, _, false) | (false, true, _) => Saving::Previous,
+            (false, false, _) => Saving::No,
         }
     }
 }
@@ -175,6 +178,56 @@ pub fn command(action: Action, shown: &RecordingView) -> Step {
         return Step::Toast(shown.saving_note().unwrap_or_default().to_string());
     }
     Step::Send { action, record }
+}
+
+/// A hotkey pressed again this soon is one press too many, not a new command.
+const DOUBLE_PRESS: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Whether a command (`record`: a Record) chosen while the worker has been at
+/// `running` for `elapsed` is kept until that is done: a Record while the
+/// recording just stopped is saved, as it waits for any other save.
+pub fn waits_for_stop(record: bool, running: Action, elapsed: std::time::Duration) -> bool {
+    record && running == Action::StopRecording && elapsed >= DOUBLE_PRESS
+}
+
+/// What to say to a command that is dropped because the worker has been at
+/// `running` for `elapsed`. Nothing for a second press right after the first,
+/// nor during a scrolling capture or the start of a recording, which would
+/// have the toast in the picture.
+pub fn busy_note(running: Action, elapsed: std::time::Duration) -> Option<&'static str> {
+    let filming = matches!(running, Action::ScrollCapture | Action::RecordVideo | Action::RecordGif | Action::RecordWindow);
+    let quiet = filming || elapsed < DOUBLE_PRESS;
+    (!quiet).then_some("Still finishing the last action")
+}
+
+/// The notice for a video that was to have the microphone but is being
+/// recorded without it, for `bugle_platform::microphone_access`'s `access`.
+pub fn microphone_notice(access: &str) -> Option<(&'static str, &'static str)> {
+    matches!(access, "denied" | "restricted").then_some((
+        "Recording without microphone",
+        "Allow Bugle in System Settings → Privacy & Security → Microphone",
+    ))
+}
+
+/// The notice for a recording that began without something it was to have:
+/// `access` as for [`microphone_notice`] (empty when no microphone was
+/// wanted), `warning` from `Engine::recording_warning`. A refused microphone
+/// can be in both; it is told once, with the way to allow it.
+pub fn missing_notice(access: &str, warning: Option<&str>) -> Option<(String, String)> {
+    const NO_SYSTEM_AUDIO: &str = "recording without system audio: ";
+    let system_audio = warning.and_then(|w| w.strip_prefix(NO_SYSTEM_AUDIO));
+    match (microphone_notice(access), system_audio, warning) {
+        (Some((_, allow)), Some(why), _) => Some(("Recording without sound".into(), format!("Microphone: {allow}\nSystem audio: {why}"))),
+        (Some((title, allow)), None, _) => Some((title.into(), allow.into())),
+        (None, Some(why), _) => Some(("Recording without system audio".into(), capitalized(why))),
+        (None, None, Some(w)) => Some(("Recording, with something missing".into(), capitalized(w))),
+        (None, None, None) => None,
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// What the user is told about a recording once it is saved: one this app
@@ -355,11 +408,70 @@ mod tests {
 
     #[test]
     fn saving_follows_the_engine_and_a_waiting_record() {
-        assert_eq!(Saving::of(false, false), Saving::No);
+        assert_eq!(Saving::of(false, false, false), Saving::No);
         // A Record past its wait (picker up, starting) is not a save.
-        assert_eq!(Saving::of(false, true), Saving::No);
-        assert_eq!(Saving::of(true, false), Saving::Previous);
-        assert_eq!(Saving::of(true, true), Saving::RecordWaits);
+        assert_eq!(Saving::of(false, false, true), Saving::No);
+        // Engine::recording_finishing ends just before recording_saving.
+        for finishing in [true, false] {
+            assert_eq!(Saving::of(true, finishing, false), Saving::Previous);
+            assert_eq!(Saving::of(true, finishing, true), Saving::RecordWaits);
+        }
+    }
+
+    #[test]
+    fn a_stop_shows_its_save() {
+        // Stop from the menu, a hotkey or the Agent API: no reap, but the
+        // file is still being written.
+        let v = shown(Saving::of(false, true, false));
+        assert_eq!(v.title.as_deref(), Some(SAVING_TITLE));
+        assert_eq!(command(Action::StopRecording, &v), Step::Toast("Saving the previous recording…".into()));
+        // A Record does not wait for one the Agent API stopped.
+        assert_eq!(Saving::of(false, true, true), Saving::Previous);
+    }
+
+    #[test]
+    fn a_record_waits_for_the_save_of_a_stop() {
+        let ms = std::time::Duration::from_millis;
+        assert!(waits_for_stop(true, Action::StopRecording, ms(2000)));
+        assert!(!waits_for_stop(true, Action::StopRecording, ms(150)), "Stop pressed twice");
+        assert!(!waits_for_stop(false, Action::StopRecording, ms(2000)), "a capture or another Stop");
+        assert!(!waits_for_stop(true, Action::OcrLatest, ms(2000)));
+    }
+
+    #[test]
+    fn a_command_dropped_by_a_long_action_says_so() {
+        let ms = std::time::Duration::from_millis;
+        assert!(busy_note(Action::OcrLatest, ms(2000)).is_some());
+        assert_eq!(busy_note(Action::CaptureArea, ms(100)), None, "a double press");
+        for filming in [Action::ScrollCapture, Action::RecordVideo, Action::RecordGif, Action::RecordWindow] {
+            assert_eq!(busy_note(filming, ms(5000)), None, "{filming:?}: it would be in the picture");
+        }
+    }
+
+    #[test]
+    fn a_refused_microphone_is_mentioned() {
+        for access in ["denied", "restricted"] {
+            assert_eq!(microphone_notice(access).map(|n| n.0), Some("Recording without microphone"));
+        }
+        for access in ["authorized", "not_determined"] {
+            assert_eq!(microphone_notice(access), None);
+        }
+    }
+
+    #[test]
+    fn what_a_recording_lacks_is_told_once() {
+        let title = |access, warning| missing_notice(access, warning).map(|n| n.0);
+        let system = "recording without system audio: it needs macOS 14 or later";
+        assert_eq!(title("", None), None);
+        assert_eq!(title("authorized", None), None);
+        assert_eq!(missing_notice("", Some(system)), Some(("Recording without system audio".into(), "It needs macOS 14 or later".into())));
+        let refused = "microphone access not granted; recording without microphone";
+        assert_eq!(missing_notice("denied", Some(refused)), missing_notice("denied", None), "the way to allow it, once");
+        let (both, text) = missing_notice("denied", Some(system)).unwrap();
+        assert_eq!(both, "Recording without sound");
+        assert!(text.contains("Microphone") && text.contains("macOS 14"), "{text}");
+        let (_, text) = missing_notice("authorized", Some("no microphone found; recording without microphone")).unwrap();
+        assert!(text.starts_with("No microphone found"), "{text}");
     }
 
     #[test]
@@ -402,14 +514,14 @@ mod tests {
     #[test]
     fn saving_clears_with_the_engine() {
         // The save over (written or failed) or the start done: nothing left.
-        let v = view(&idle(), Saving::of(false, true), &[], Utc::now());
+        let v = view(&idle(), Saving::of(false, false, true), &[], Utc::now());
         assert_eq!(v, RecordingView { title: None, own: false, other: None, saving: Saving::No });
         assert_eq!(v.saving_note(), None);
         assert!(v.record_enabled());
         assert_eq!(v.stop_item(), (STOP_LABEL.to_string(), false));
         // The new recording then shows as any other.
         let st = RecordingStatus { state: RecordingState::Active, elapsed_seconds: 1.0, ..idle() };
-        let v = view(&st, Saving::of(false, false), &[], Utc::now());
+        let v = view(&st, Saving::of(false, false, false), &[], Utc::now());
         assert!(v.own && !v.record_enabled());
         assert_eq!(v.stop_item(), (STOP_LABEL.to_string(), true));
     }

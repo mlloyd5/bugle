@@ -1,4 +1,5 @@
-//! Configuration (`~/.config/bugle/config.toml`).
+//! Configuration (`~/Library/Application Support/bugle/config.toml`, see
+//! [`Config::default_path`]).
 //!
 //! Capture, recording, OCR and annotation settings, plus the AI provider
 //! registry, the agent API settings and the sync destination.
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::media_item::MediaKind;
 use crate::spec::ImageFormat;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub general: GeneralConfig,
@@ -138,14 +139,24 @@ pub struct ApiConfig {
 }
 
 /// AI provider registry. Providers are named so requests can pick one;
-/// `default_*` choose the provider for each role.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// `default_*` choose the provider for each role. The default is a starter
+/// registry pointing at the usual servers, and a config file adds to it: a
+/// provider it has replaces the built-in one of that name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
     pub default_vision: Option<String>,
     pub default_transcriber: Option<String>,
     pub default_text: Option<String>,
+    #[serde(deserialize_with = "add_to_built_in_providers")]
     pub providers: BTreeMap<String, ProviderConfig>,
+}
+
+fn add_to_built_in_providers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, ProviderConfig>, D::Error> {
+    let own = BTreeMap::<String, ProviderConfig>::deserialize(d)?;
+    let mut providers = AiConfig::default().providers;
+    providers.extend(own);
+    Ok(providers)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,7 +179,8 @@ pub struct ProviderConfig {
     /// `{language}` are substituted. The program must write its result to
     /// `{output}` (SRT for transcription, plain text otherwise) or stdout.
     pub command: Vec<String>,
-    /// Default system prompt for vision/text use.
+    /// Default system prompt for images. Not sent with a text-only request,
+    /// which it would steer wrong.
     pub system_prompt: Option<String>,
     pub max_tokens: u32,
 }
@@ -190,27 +202,11 @@ impl Default for ProviderConfig {
     }
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            screenshots: ScreenshotConfig::default(),
-            recordings: RecordingConfig::default(),
-            ocr: OcrConfig::default(),
-            markup: MarkupConfig::default(),
-            api: ApiConfig::default(),
-            ai: AiConfig::default_registry(),
-            hotkeys: HotkeyConfig::default(),
-            sync: SyncConfig::default(),
-            quick_access: QuickAccessConfig::default(),
-        }
-    }
-}
-
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            save_dir: "~/Desktop/Bugle".into(),
+            // Not the Desktop: macOS guards that folder with a prompt of its own.
+            save_dir: "~/Pictures/Bugle".into(),
             filename_template: crate::naming::DEFAULT_TEMPLATE.into(),
             shutter_sound: false,
             copy_to_clipboard: false,
@@ -277,7 +273,7 @@ impl Default for ApiConfig {
 
 /// Global hotkeys for the menu-bar app (`bugle-app`). Each value is a
 /// `modifier+modifier+key` string: modifiers `cmd`, `shift`, `alt`/`option`,
-/// `ctrl`; keys are letters, digits, `F1`..`F24`, `space`, `enter`, … (the
+/// `ctrl`; keys are letters, digits, `F1`..`F20`, `space`, `enter`, … (the
 /// W3C `KeyboardEvent.code` names also work). An empty string or a missing
 /// key leaves that action without a hotkey (a missing named key keeps its
 /// default). Loading never fails on this section: a non-string value, even
@@ -306,7 +302,8 @@ pub struct HotkeyConfig {
     /// OCR the latest capture and copy the text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr_latest: Option<String>,
-    /// Pin the latest capture to the screen.
+    /// Pin the latest capture to the screen. Unbound: ⌘⇧P, its obvious
+    /// shortcut, is one other apps use constantly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin_latest: Option<String>,
     /// Bindings for the other menu items (`record_window`, `stop_recording`, `sync_latest`,
@@ -327,7 +324,7 @@ impl Default for HotkeyConfig {
             record: Some("cmd+shift+5".into()),
             record_gif: None,
             ocr_latest: Some("cmd+shift+2".into()),
-            pin_latest: Some("cmd+shift+p".into()),
+            pin_latest: None,
             extra: BTreeMap::new(),
         }
     }
@@ -433,7 +430,9 @@ pub enum SyncMode {
 
 /// An S3-compatible bucket reached with path-style requests
 /// (`{endpoint}/{bucket}/{key}`) and SigV4 signing: AWS S3, MinIO, Garage,
-/// Cloudflare R2, Backblaze B2, … Credentials come from the environment.
+/// Cloudflare R2, Backblaze B2, … Credentials come from the environment, or
+/// from here: an app opened from Finder does not see the variables a shell
+/// profile sets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct S3Config {
@@ -448,6 +447,9 @@ pub struct S3Config {
     /// Environment variables holding the credentials.
     pub access_key_env: String,
     pub secret_key_env: String,
+    /// The credentials themselves, for when those variables are not both set.
+    pub access_key: Option<String>,
+    pub secret_key: Option<String>,
     /// Base URL used for the link that is recorded and copied, when objects
     /// are served from somewhere else than the API endpoint (a CDN, a custom
     /// domain). Defaults to `{endpoint}/{bucket}`.
@@ -482,6 +484,8 @@ impl Default for S3Config {
             prefix: String::new(),
             access_key_env: "AWS_ACCESS_KEY_ID".into(),
             secret_key_env: "AWS_SECRET_ACCESS_KEY".into(),
+            access_key: None,
+            secret_key: None,
             public_url: None,
             multipart_threshold_mb: 64,
             part_size_mb: 16,
@@ -490,6 +494,8 @@ impl Default for S3Config {
 }
 
 /// Where synced files go, resolved from [`SyncConfig`].
+// One is made per sync, never a list: the size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SyncDestination {
     Folder(PathBuf),
@@ -638,10 +644,10 @@ fn with_prefix(dest: SyncDestination, prefix: Option<&str>) -> SyncDestination {
     }
 }
 
-impl AiConfig {
-    /// A starter registry pointing at the usual local servers so `bugle
-    /// config init` yields something that works once a model is running.
-    pub fn default_registry() -> Self {
+impl Default for AiConfig {
+    /// The local servers work once a model is running, the others once they
+    /// have a key.
+    fn default() -> Self {
         let mut providers = BTreeMap::new();
         providers.insert(
             "llama".into(),
@@ -650,7 +656,7 @@ impl AiConfig {
                 base_url: Some("http://127.0.0.1:8080/v1".into()),
                 model: Some("default".into()),
                 system_prompt: Some(
-                    "You describe screenshots precisely for a sighted or non-sighted reader. Name the application, the key UI elements, and any visible text. Be concise.".into(),
+                    "You describe screenshots precisely. Name the application, the key UI elements, and any visible text. Be concise.".into(),
                 ),
                 ..Default::default()
             },
@@ -677,8 +683,11 @@ impl AiConfig {
             ProviderConfig {
                 kind: "openai".into(),
                 base_url: Some("https://api.openai.com/v1".into()),
-                model: Some("gpt-4o-mini".into()),
+                model: Some("gpt-6-luna".into()),
                 api_key_env: Some("OPENAI_API_KEY".into()),
+                // Covers the model's reasoning too; OpenAI advises reserving
+                // this much for it.
+                max_tokens: 25_000,
                 ..Default::default()
             },
         );
@@ -687,8 +696,10 @@ impl AiConfig {
             ProviderConfig {
                 kind: "anthropic".into(),
                 base_url: Some("https://api.anthropic.com".into()),
-                model: Some("claude-sonnet-5-5".into()),
+                model: Some("claude-sonnet-5-6".into()),
                 api_key_env: Some("ANTHROPIC_API_KEY".into()),
+                // Covers the model's thinking too, which is always on.
+                max_tokens: 8192,
                 ..Default::default()
             },
         );
@@ -702,6 +713,8 @@ impl AiConfig {
 }
 
 impl Config {
+    /// `$BUGLE_CONFIG`, else `~/Library/Application Support/bugle/config.toml`
+    /// (what `bugle config path` prints).
     pub fn default_path() -> PathBuf {
         if let Ok(p) = std::env::var("BUGLE_CONFIG") {
             return PathBuf::from(p);
@@ -713,19 +726,62 @@ impl Config {
         Self::load_from(&Self::default_path())
     }
 
+    /// [`Config::load_with_warnings`], logging the warnings.
     pub fn load_from(path: &Path) -> Result<Self> {
+        let (config, warnings) = Self::load_with_warnings(path)?;
+        for w in warnings {
+            tracing::warn!("{}: {w}", path.display());
+        }
+        Ok(config)
+    }
+
+    /// Read the config at `path` (the defaults when there is no file), plus
+    /// one readable line per section or key in it that Bugle does not know:
+    /// a misspelled setting otherwise just seems not to work. They are not
+    /// errors, so a config written for another version still loads.
+    /// `[hotkeys]` is left out: `bugle-app` owns its names and reports them.
+    pub fn load_with_warnings(path: &Path) -> Result<(Self, Vec<String>)> {
         match std::fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(s) => Self::parse(&s).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), vec![])),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 
+    fn parse(text: &str) -> Result<(Self, Vec<String>)> {
+        let mut unknown = Vec::new();
+        let config: Self = serde_ignored::deserialize(toml::Deserializer::new(text), |p| unknown.push(key_path(&p)))?;
+        let table: toml::Table = toml::from_str(text)?;
+        // `RecordingConfig` flattens the audio levels into itself, and serde
+        // does not report the keys left over in such a struct. It has no
+        // optional field, so its default lists every key.
+        let known = toml::Table::try_from(RecordingConfig::default())?;
+        let recordings = table.get("recordings").and_then(|v| v.as_table());
+        unknown.extend(recordings.into_iter().flatten().filter(|(k, _)| !known.contains_key(*k)).map(|(k, _)| vec!["recordings".into(), k.clone()]));
+        let warnings = unknown
+            .iter()
+            .filter(|p| !REMOVED_KEYS.iter().any(|(section, key)| p[..] == [*section, *key]))
+            .filter_map(|p| p.split_last())
+            .map(|(key, section)| match section {
+                [] if table.get(key).is_some_and(|v| v.is_table() || v.is_array()) => format!("unknown section [{key}] is ignored"),
+                [] => format!("unknown key {key:?} outside any section is ignored"),
+                _ => format!("unknown key {key:?} in [{}] is ignored", section.join(".")),
+            })
+            .collect();
+        Ok((config, warnings))
+    }
+
+    /// Write the whole config. A new file is readable by its owner only (it
+    /// can hold an API token and keys); an existing one keeps its mode.
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
+        let text = toml::to_string_pretty(self)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        f.write_all(text.as_bytes())?;
         Ok(())
     }
 
@@ -746,6 +802,30 @@ impl Config {
     pub fn provider(&self, name: &str) -> Option<&ProviderConfig> {
         self.ai.providers.get(name)
     }
+}
+
+/// `(section, key)` of settings Bugle once had. Old configs still carry them,
+/// and there is nothing for their owner to correct.
+const REMOVED_KEYS: [(&str, &str); 5] = [
+    ("screenshots", "desktop_icons_hidden"),
+    ("screenshots", "self_timer_seconds"),
+    ("markup", "padding"),
+    ("markup", "corner_radius"),
+    ("markup", "shadow"),
+];
+
+/// The table names and the key of an ignored value, outermost first.
+fn key_path(p: &serde_ignored::Path<'_>) -> Vec<String> {
+    use serde_ignored::Path::*;
+    let (parent, name) = match p {
+        Root => return vec![],
+        Seq { parent, index } => (parent, Some(index.to_string())),
+        Map { parent, key } => (parent, Some(key.clone())),
+        Some { parent } | NewtypeStruct { parent } | NewtypeVariant { parent } => (parent, None),
+    };
+    let mut path = key_path(parent);
+    path.extend(name);
+    path
 }
 
 pub fn expand_tilde(p: &str) -> PathBuf {
@@ -942,6 +1022,91 @@ mod tests {
         assert_eq!(cfg.markup.font_size, 20.0);
     }
 
+    fn load(text: &str) -> Result<(Config, Vec<String>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        Config::load_with_warnings(&path)
+    }
+
+    #[test]
+    fn a_file_adds_to_the_built_in_providers() {
+        let built_in = AiConfig::default();
+        let (cfg, warnings) = load(
+            "[ai]\ndefault_text = \"mine\"\n[ai.providers.mine]\nkind = \"command\"\ncommand = [\"/bin/cat\"]\n\
+             [ai.providers.ollama]\nkind = \"ollama\"\nbase_url = \"http://box:11434\"\n",
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.ai.default_text.as_deref(), Some("mine"));
+        assert_eq!((cfg.ai.default_vision, cfg.ai.default_transcriber), (built_in.default_vision, built_in.default_transcriber));
+        let names: Vec<_> = cfg.ai.providers.keys().map(String::as_str).collect();
+        assert_eq!(names, ["anthropic", "llama", "mine", "ollama", "openai", "whisper"]);
+        // Replaced as a whole: nothing of the built-in one is left.
+        let ollama = &cfg.ai.providers["ollama"];
+        assert_eq!((ollama.base_url.as_deref(), ollama.model.as_deref()), (Some("http://box:11434"), None));
+        assert_eq!(cfg.ai.providers["openai"].max_tokens, built_in.providers["openai"].max_tokens);
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_and_ignored() {
+        let (cfg, warnings) = load(
+            "stray = 1\n[general]\nsave_dirr = \"/x\"\nshutter_sound = true\n[genral]\nsave_dir = \"/y\"\n\
+             [screenshots]\nformatt = \"png\"\ndesktop_icons_hidden = true\nself_timer_seconds = 3\n\
+             [markup]\npadding = 10\ncorner_radius = 4\nshadow = false\n\
+             [recordings]\nfps = 30\nmicrophone_gain = 2.0\n[hotkeys]\nnonsense = \"cmd+1\"\n\
+             [sync.s3]\nbucket = \"b\"\nregoin = \"r\"\n[ai.providers.\"my.llm\"]\nmodle = \"m\"\n",
+        )
+        .unwrap();
+        let mut warnings = warnings;
+        warnings.sort();
+        assert_eq!(
+            warnings,
+            [
+                "unknown key \"formatt\" in [screenshots] is ignored",
+                "unknown key \"fps\" in [recordings] is ignored",
+                "unknown key \"modle\" in [ai.providers.my.llm] is ignored",
+                "unknown key \"regoin\" in [sync.s3] is ignored",
+                "unknown key \"save_dirr\" in [general] is ignored",
+                "unknown key \"stray\" outside any section is ignored",
+                "unknown section [genral] is ignored",
+            ]
+        );
+        assert!(cfg.general.shutter_sound && cfg.recordings.mix.microphone_gain == 2.0, "the rest applies");
+        assert_eq!(cfg.general.save_dir, Config::default().general.save_dir);
+
+        // Nothing to say about the example, a written config, or no file.
+        assert_eq!(load(include_str!("../../../config.example.toml")).unwrap().1, [""; 0]);
+        let mut full = Config::default();
+        full.sync.s3 = Some(S3Config::default());
+        assert_eq!(load(&toml::to_string_pretty(&full).unwrap()).unwrap().1, [""; 0]);
+        assert_eq!(Config::load_with_warnings(Path::new("/nonexistent/config.toml")).unwrap().1, [""; 0]);
+        // A bad value is still an error that names its line.
+        let e = format!("{:#}", load("[general]\nshutter_sound = true\n[screenshots]\nformat = \"bmp\"\n").unwrap_err());
+        assert!(e.contains("config.toml") && e.contains("line 4"), "{e}");
+    }
+
+    #[test]
+    fn a_new_config_file_is_private_and_an_old_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/config.toml");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        Config::default().save_to(&path).unwrap();
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        Config::default().save_to(&path).unwrap();
+        assert_eq!(mode(), 0o640);
+        Config::load_from(&path).unwrap();
+    }
+
+    #[test]
+    fn first_run_defaults() {
+        let c = Config::default();
+        assert_eq!(c.general.save_dir, "~/Pictures/Bugle");
+        assert_eq!(c.hotkeys.pin_latest, None, "⌘⇧P belongs to other apps");
+    }
+
     #[test]
     fn quick_access_defaults_and_overrides() {
         let d = Config::default().quick_access;
@@ -959,6 +1124,9 @@ mod tests {
         let text = include_str!("../../../config.example.toml");
         let cfg: Config = toml::from_str(text).unwrap();
         assert_eq!(cfg.general.filename_template, crate::naming::DEFAULT_TEMPLATE);
+        // "These are the defaults", it says.
+        assert_eq!(cfg.general.save_dir, Config::default().general.save_dir);
+        assert_eq!(cfg.hotkeys.bindings(), HotkeyConfig::default().bindings());
         for key in ["desktop_icons_hidden", "self_timer_seconds", "corner_radius", "{counter}"] {
             assert!(!text.contains(key), "config.example.toml still documents {key}");
         }

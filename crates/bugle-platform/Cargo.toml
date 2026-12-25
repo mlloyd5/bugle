@@ -30,3 +30,9 @@ tempfile.workspace = true
 
 [build-dependencies]
 cc.workspace = true
+
+# Makes windows, which AppKit allows on the main thread only; the standard
+# harness runs tests on threads of its own.
+[[test]]
+name = "overlay_frames"
+harness = false

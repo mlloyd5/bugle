@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bugle: screenshots and screen recording for Mac, and for your agents</title>
+<meta name="description" content="A free, open-source Mac menu-bar app that captures, records, annotates and reads your screen. Coding agents get the same tools over MCP and HTTP. Nothing is uploaded unless you set it up.">
+<meta property="og:title" content="Bugle for Mac">
+<meta property="og:description" content="Screenshots, recordings and annotations from the menu bar, with the same tools for your coding agent. Free and open source.">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#fdae3f">
+<link rel="icon" href="img/favicon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="sky">
+  <header class="top wrap">
+    <a class="home" href="#"><img src="img/icon.png" alt="" width="34" height="34">Bugle</a>
+    <a href="guide/install.html">Guide</a>
+    <a href="https://github.com/mlloyd5/bugle">GitHub</a>
+  </header>
+  <main id="main">
+  <div class="wrap">
+    <div class="hero">
+      <h1>Screenshots for you, and for the agent working beside you.</h1>
+      <div>
+        <p>Bugle captures, records, annotates and reads your screen from the Mac menu bar. Coding agents get the same tools. It is free, open source, and uploads nothing unless you set that up.</p>
+        <div class="actions">
+          <a class="button main" href="https://github.com/mlloyd5/bugle/releases/latest">Download for Mac</a>
+          <a class="button quiet" href="guide/install.html">How to install</a>
+        </div>
+        <p class="needs">macOS 13 or later, Apple silicon and Intel</p>
+      </div>
+    </div>
+    <div class="stage">
+      <div class="desk" role="group" aria-label="Try a capture on a sample desktop">
+        <div class="scene" aria-hidden="true">
+          <div class="sun"></div>
+          <div class="bar"><b>Notes</b><span>File</span><span>Edit</span><span>View</span>
+            <svg class="horn" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.4 14.4v5.2M4.4 17h13"/><rect x="7.6" y="17" width="15.2" height="11.2" rx="5.6"/><path d="M17 15.6C22 15 24.500 11 25.300 5.300 28 8 31.500 13 32 18 27 16.500 22 17 17 18.400Z" fill="currentColor" stroke-width="1.500"/></svg>
+            <span>Sat 7:42 PM</span></div>
+          <div class="win setlist"><header><i></i><i></i><i></i>Set list</header>
+            <ol><li><span>Harbour March</span><span>3:10</span></li><li><span>Slow Tide</span><span>5:42</span></li><li><span>Copper Street Stomp</span><span>4:05</span></li><li><span>Letter to Odile</span><span>6:18</span></li><li><span>Last Ferry Home</span><span>4:51</span></li></ol></div>
+          <div class="win poster"><header><i></i><i></i><i></i>poster-final.png</header>
+            <svg viewBox="0 0 300 330"><rect width="300" height="330" fill="#43204a"/><circle cx="150" cy="138" r="92" fill="#fdae3f"/><path d="M0 214h300v116H0z" fill="#e4541a"/><path d="M0 232q25-14 50 0t50 0 50 0 50 0 50 0 50 0v98H0z" fill="#2b0f2e"/>
+              <g transform="translate(72 66) scale(4.3)" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.4 14.4v5.200M4.4 17h13"/><rect x="7.6" y="17" width="15.2" height="11.2" rx="5.6"/><path d="M17 15.600C22 15 24.500 11 25.300 5.300 28 8 31.500 13 32 18 27 16.500 22 17 17 18.400Z" fill="#fff" stroke-width="1.5"/></g>
+              <g fill="#fff" text-anchor="middle" font-family="ui-rounded, system-ui" font-weight="800"><text x="150" y="276" font-size="29">Brass on the Pier</text><text x="150" y="303" font-size="15" font-weight="600">Saturday, doors at eight</text></g></svg></div>
+          <div class="win chat"><header><i></i><i></i><i></i>Odile</header><div><p>Is the poster final?</p><p class="me">Almost. Marking it up now</p><p>Send me a picture!</p></div></div>
+        </div>
+        <div class="pick"><span></span></div>
+        <div class="hint"><span>Drag to take a screenshot</span><button type="button">Show me</button></div>
+      </div>
+      <p id="demo-status" class="skip" role="status"></p>
+    </div>
+  </div>
+</div>
+
+<section class="part wrap">
+  <h2>Mark it up before you send it</h2>
+  <p class="lead">Every capture lands in a corner panel with Copy, Annotate, Pin and Reveal. Annotate opens an editor that saves a copy and leaves the original alone.</p>
+  <div class="shotframe editor"><picture><source srcset="img/editor-dark.png" media="(prefers-color-scheme: dark)"><img src="img/editor.png" width="2304" height="1646" alt="Bugle's markup editor with an arrow, a label, numbered steps and a blacked-out address drawn on a screenshot of a travel plan"></picture></div>
+  <div class="captions">
+    <p><b>Point.</b> Arrows, boxes, ellipses, lines, a pen, text, highlights, numbered steps and a spotlight.</p>
+    <p><b>Hide.</b> Black an area out, pixelate it or blur it. What you see in the editor is what gets saved.</p>
+    <p><b>Frame.</b> Crop it, add padding and put a background behind it.</p>
+  </div>
+</section>
+
+<section class="part wrap record">
+  <div>
+    <h2>Record it, then cut the boring part</h2>
+    <p class="lead">Record an area, a window or the whole screen as a video or a GIF. Trim it in Bugle when you are done.</p>
+    <ul>
+      <li>Microphone and system audio, with a live level meter</li>
+      <li>Several cuts in one export</li>
+      <li>Zoom in on clicks and smooth the pointer</li>
+      <li>Export H.264, HEVC or GIF at the size you need</li>
+    </ul>
+  </div>
+  <div class="shotframe"><picture><source srcset="img/video-dark.png" media="(prefers-color-scheme: dark)"><img src="img/video.png" width="2392" height="1532" loading="lazy" alt="Bugle's video editor with a trimmed recording, a cut in its timeline, the audio waveform and the zoom controls"></picture></div>
+</section>
+
+<section class="agents">
+  <div class="wrap grid">
+    <div>
+      <h2>Your agent can look at the screen too</h2>
+      <p>Bugle speaks MCP and HTTP. An agent can list windows, capture one, read its text with coordinates, draw on the result, and record a demo of what it just built.</p>
+      <p>The API is off until you start it and listens only on your Mac. Started from the menu, it always needs a token.</p>
+      <p><a href="guide/agents.html">Connect an agent</a></p>
+    </div>
+    <div>
+      <figure>
+        <figcaption>Add it to Claude Code</figcaption>
+        <pre tabindex="0"><code>claude mcp add bugle -- /Applications/Bugle.app/Contents/MacOS/bugle mcp</code></pre>
+      </figure>
+      <figure>
+        <figcaption>Then ask for what you want. The agent calls the tools:</figcaption>
+        <pre tabindex="0"><code><span class="say">"Is the Save button cut off in the settings window?"</span>
+
+list_windows
+capture   {"target": {"kind": "window", "id": 4127}}
+ocr       {"source": "latest"}
+annotate  {"source": "latest", "annotation": {"shapes": [
+            {"type": "arrow", "from": {"x": 620, "y": 700},
+                              "to":   {"x": 742, "y": 566}}]}}</code></pre>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="part wrap yours">
+  <div>
+    <h2>Your captures stay yours</h2>
+    <p class="lead">No account, no analytics, no hosted sharing. Bugle writes ordinary files to a folder on your Mac. <a href="guide/privacy.html">Read what it stores and sends.</a></p>
+  </div>
+  <dl class="facts">
+    <div><dt>Read text</dt><dd>OCR runs on your Mac with Apple Vision and copies the text.</dd></div>
+    <div><dt>Scroll</dt><dd>Capture a page longer than the screen as one picture.</dd></div>
+    <div><dt>Pin</dt><dd>Keep a capture floating above your windows while you work.</dd></div>
+    <div><dt>Sync</dt><dd>Send captures to a Dropbox or iCloud Drive folder, or to your own S3-compatible bucket.</dd></div>
+    <div><dt>Describe</dt><dd>Ask a vision model about a capture, or subtitle a recording with Whisper. Use a local server, or OpenAI or Anthropic with your own key.</dd></div>
+    <div><dt>Script</dt><dd>The <code>bugle</code> command captures, records, annotates and edits from a terminal. <a href="guide/cli.html">See the commands.</a></dd></div>
+  </dl>
+</section>
+</main>
+
+<div class="sky get">
+  <div class="wrap">
+    <div class="grid">
+      <div>
+        <h2>Get Bugle</h2>
+        <div class="actions">
+          <a class="button main" href="https://github.com/mlloyd5/bugle/releases/latest">Download for Mac</a>
+          <a class="button quiet" href="https://github.com/mlloyd5/bugle">View the source</a>
+        </div>
+      </div>
+      <ol>
+        <li>Open the disk image and drag Bugle to Applications.</li>
+        <li>Open Bugle. This version is not notarized by Apple, so macOS stops it the first time: click <b>Done</b>.</li>
+        <li>In System Settings, open <b>Privacy &amp; Security</b>, scroll to <b>Security</b> and click <b>Open Anyway</b>.</li>
+        <li>In Bugle's window click <b>Allow…</b>, switch Bugle on in System Settings, then click <b>Relaunch Bugle</b>. Its horn is in your menu bar.</li>
+      </ol>
+    </div>
+    <footer class="foot"><span>MIT License. Made by Max Lloyd.</span><a href="guide/install.html">Guide</a><a href="guide/privacy.html">Privacy</a><a href="https://github.com/mlloyd5/bugle/releases">All versions</a><a href="https://github.com/mlloyd5/bugle/issues">Report a problem</a></footer>
+  </div>
+</div>
+<script src="demo.js" defer></script>
+</body>
+</html>

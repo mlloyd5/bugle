@@ -39,7 +39,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff"] }
-imageproc = "0.25"
+# No defaults: they turn on every `image` decoder, AVIF and EXR included.
+imageproc = { version = "0.25", default-features = false }
 # Frame headers only, for a GIF's timeline without decoding its pixels.
 gif = "0.14"
 ab_glyph = "0.2"

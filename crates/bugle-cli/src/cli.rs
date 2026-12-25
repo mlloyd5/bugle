@@ -8,21 +8,39 @@ use bugle_core::{
 use bugle_engine::Engine;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Heading of the options every command takes, so a command's own come first.
+const GLOBAL: &str = "Global options";
+
+const EXAMPLES: &str = "\
+Examples:
+  bugle capture                       drag over an area to capture it
+  bugle capture window --app Safari   capture Safari's front window
+  bugle record start --seconds 10     record for ten seconds
+  bugle ocr                           print the text in the latest capture
+  bugle annotate --box 40,60,200,30   outline part of the latest capture
+  bugle mcp                           let an AI agent use Bugle
+
+Commands that take a SOURCE accept `latest` (the default), an id from
+`bugle history` or its first characters, or a file path.
+
+macOS asks for Screen Recording access the first time; see `bugle permissions`.
+Settings are in the file `bugle config path` prints.";
 
 #[derive(Parser, Debug)]
 #[command(name = "bugle", version, about = "Screenshots, recordings, OCR and AI actions for macOS.", long_about = None)]
-#[command(after_help = "Aliases: `bugle jameson` = `bugle serve`, `bugle parker` = `bugle mcp`.")]
+#[command(after_help = EXAMPLES)]
 pub struct Cli {
-    /// Print JSON instead of human output where applicable.
-    #[arg(long, global = true)]
+    /// Print JSON instead of text, for commands that have a result to print.
+    #[arg(long, global = true, help_heading = GLOBAL)]
     pub json: bool,
-    /// Debug logging.
-    #[arg(short, long, global = true)]
+    /// Log debugging details to stderr.
+    #[arg(short, long, global = true, help_heading = GLOBAL)]
     pub verbose: bool,
-    /// Config file (default ~/.config/bugle/config.toml or $BUGLE_CONFIG).
-    #[arg(long, global = true, env = "BUGLE_CONFIG")]
+    /// Config file to use instead of `~/Library/Application Support/bugle/config.toml`; it must exist.
+    #[arg(long, global = true, env = "BUGLE_CONFIG", value_name = "FILE", hide_env_values = true, help_heading = GLOBAL)]
     pub config: Option<PathBuf>,
     #[command(subcommand)]
     pub cmd: Cmd,
@@ -30,49 +48,53 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Take a screenshot.
+    /// Take a screenshot of a screen, window or area.
     Capture(CaptureArgs),
-    /// Capture a long scrolling page and stitch it.
+    /// Scroll through a long page and save it as one tall image.
     Scroll(ScrollArgs),
-    /// Record the screen (video or GIF).
+    /// Record the screen to a video or GIF.
     Record {
         #[command(subcommand)]
         cmd: RecordCmd,
     },
-    /// Recognise text in an image (Apple Vision, or an AI provider).
+    /// Print the text in an image.
     Ocr(OcrArgs),
-    /// Describe an image or recording with a vision model.
+    /// Describe an image or recording with an AI vision model.
     Describe(DescribeArgs),
-    /// Speech-to-text for a recording.
+    /// Print what is said in a recording, as SRT subtitles.
     Transcribe(TranscribeArgs),
-    /// Transcribe a recording and write SRT/VTT subtitles next to it.
+    /// Transcribe a recording into a subtitle file next to it.
     Subtitles(SubtitlesArgs),
-    /// Trim a recording and export it with a preset (video or GIF).
+    /// Trim, cut, zoom or convert a recording; the original is kept.
     Edit(EditArgs),
-    /// Draw annotations onto an image.
+    /// Draw arrows, boxes, text, redactions or a background onto a copy of an image.
     #[command(name = "annotate")]
     Markup(MarkupArgs),
-    /// Float an image above all windows until Esc / double-click.
+    /// Float an image above all windows until Esc or a double-click.
     Pin(PinArgs),
-    /// Let the user drag a rectangle; prints it.
+    /// Drag a rectangle on screen and print it as `x,y,w,h`, for --rect.
     Select,
-    /// List displays.
+    /// List displays with their ids, sizes and scale factors.
     Displays,
-    /// List windows.
+    /// List open windows with their ids, front-most first.
     Windows {
         /// Include off-screen and system windows.
         #[arg(long)]
         all: bool,
     },
-    /// Show recent captures (entries whose file was deleted are hidden).
+    /// List recent captures and recordings, newest first.
+    ///
+    /// Entries whose file was deleted are hidden.
     History {
+        /// How many entries to show.
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
         #[command(subcommand)]
         cmd: Option<HistoryCmd>,
     },
-    /// Remove an item from history.
+    /// Remove a capture from history, and with --file from the disk.
     Delete {
+        /// Id from `bugle history`, or its first characters.
         id: String,
         /// Also delete the file on disk.
         #[arg(long)]
@@ -80,87 +102,105 @@ pub enum Cmd {
     },
     /// Put a capture on the clipboard.
     Copy {
+        /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
         #[arg(default_value = "latest")]
         source: String,
     },
-    /// Open a capture in the default app.
+    /// Open a capture in its default app.
     Open {
+        /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
         #[arg(default_value = "latest")]
         source: String,
     },
-    /// Copy, move or upload a capture to the `[sync]` destination (folder or S3 bucket).
+    /// Send a capture to your sync folder or S3 bucket, set in `[sync]` in the config.
     Sync {
+        /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
         #[arg(default_value = "latest")]
         source: String,
     },
-    /// Plain text completion with the configured text provider.
+    /// Ask an AI text model a question (no image).
     Ask {
+        /// The question, as one quoted argument.
         prompt: String,
-        #[arg(long)]
+        /// AI provider to use, by its name in `bugle providers` [default: `default_text` in the config].
+        #[arg(long, value_name = "NAME")]
         provider: Option<String>,
-        #[arg(long)]
+        /// System prompt: standing instructions for the model. The provider's own is only for images.
+        #[arg(long, value_name = "TEXT")]
         system: Option<String>,
     },
-    /// List configured AI providers.
+    /// List the AI providers in the config and what each can do.
     Providers,
-    /// Show / request permissions.
+    /// Show which macOS permissions Bugle has.
+    ///
+    /// Started from a terminal, Bugle uses the terminal app's permissions.
     Permissions {
         /// Prompt macOS for Screen Recording and Accessibility access.
         #[arg(long)]
         request: bool,
     },
-    /// Configuration helpers.
+    /// Create, show or locate the config file.
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
-    /// Run the HTTP API for agents (alias: jameson).
+    /// Run the HTTP API for agents and scripts until Ctrl-C (alias: jameson).
     #[command(alias = "jameson")]
     Serve {
-        #[arg(long)]
+        /// Address to listen on, HOST:PORT [default: `[api] bind` in the config, 127.0.0.1:4848].
+        #[arg(long, value_name = "HOST:PORT")]
         bind: Option<String>,
-        /// Bearer token required on every request.
-        #[arg(long, env = "BUGLE_TOKEN")]
+        /// Secret every request must send as `Authorization: Bearer TOKEN` [default: `[api] token` in the config].
+        ///
+        /// Other users of this Mac can read command lines, so BUGLE_TOKEN or
+        /// the config is the better place for it.
+        #[arg(long, env = "BUGLE_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
-    /// Run the MCP stdio server for agents (alias: parker).
+    /// Run the MCP server for AI agents, on stdin and stdout (alias: parker).
+    ///
+    /// Not meant to be run by hand: an MCP client starts it. For example:
+    /// `claude mcp add bugle -- /path/to/bugle mcp`
     #[command(alias = "parker")]
     Mcp,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
 pub enum TargetKind {
+    /// One display: the main one, or --display.
     Screen,
     /// A window by id, title or app; the front-most one without them.
     Window,
+    /// The rectangle given with --rect.
     Area,
     /// Drag an area; with `[screenshots] window_picker`, Space switches to
     /// the window picker and back.
     Interactive,
     /// Click a window in the window picker.
     PickWindow,
+    /// Every display, in one image.
     All,
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct TargetArgs {
-    /// What to capture (default: interactive when a TTY, screen otherwise).
+    /// What to capture [default: what the options below name, else interactive in a terminal, screen in a script].
     #[arg(value_enum)]
     pub kind: Option<TargetKind>,
-    /// Display id (screen).
-    #[arg(long)]
+    /// Screen: the display with this id, from `bugle displays`.
+    #[arg(long, value_name = "ID")]
     pub display: Option<u32>,
-    /// Window id (window).
-    #[arg(long = "window-id", short = 'w')]
+    /// Window: the one with this id, from `bugle windows`.
+    #[arg(long = "window-id", short = 'w', value_name = "ID")]
     pub window_id: Option<u32>,
-    /// Window title substring (window).
-    #[arg(long, short = 't')]
+    /// Window: the front-most one whose title contains this.
+    #[arg(long, short = 't', value_name = "TEXT")]
     pub title: Option<String>,
-    /// Owning application substring (window).
-    #[arg(long, short = 'a')]
+    /// Window: the front-most one of an app whose name contains this.
+    #[arg(long, short = 'a', value_name = "NAME")]
     pub app: Option<String>,
-    /// Rect `x,y,w,h` in screen points (area).
-    #[arg(long, short = 'r')]
+    /// Area: this rectangle in screen points; `bugle select` prints one.
+    #[arg(long, short = 'r', value_name = "X,Y,W,H", allow_hyphen_values = true)]
     pub rect: Option<String>,
 }
 
@@ -198,19 +238,22 @@ pub struct CaptureArgs {
     #[command(flatten)]
     pub target: TargetArgs,
     /// Seconds to wait before capturing (self-timer).
-    #[arg(long, short = 'd')]
+    #[arg(long, short = 'd', value_name = "SECONDS")]
     pub delay: Option<f64>,
+    /// Image format: png, jpeg, webp or tiff [default: the extension of --output, else the config's].
     #[arg(long, short = 'f')]
     pub format: Option<ImageFormat>,
-    #[arg(long, short = 'q')]
+    /// JPEG quality, 1 to 100 [default: from the config].
+    #[arg(long, short = 'q', value_name = "1-100")]
     pub quality: Option<u8>,
     /// Copy to the clipboard too.
     #[arg(long, short = 'c')]
     pub copy: bool,
-    /// Output file or directory.
-    #[arg(long, short = 'o')]
+    /// Save to this file or folder instead of the save folder; an existing file is replaced.
+    #[arg(long, short = 'o', value_name = "PATH")]
     pub output: Option<String>,
-    #[arg(long, short = 'l')]
+    /// A note stored with the capture in history.
+    #[arg(long, short = 'l', value_name = "TEXT")]
     pub label: Option<String>,
     /// Drop the window shadow.
     #[arg(long)]
@@ -218,10 +261,10 @@ pub struct CaptureArgs {
     /// Include the mouse cursor.
     #[arg(long)]
     pub cursor: bool,
-    /// Run OCR afterwards and print the text.
+    /// Print the text in the capture too.
     #[arg(long)]
     pub ocr: bool,
-    /// Describe the capture with the default vision provider afterwards.
+    /// Describe the capture with the default AI vision provider too.
     #[arg(long)]
     pub describe: bool,
     /// Pin the result to the screen afterwards.
@@ -234,37 +277,46 @@ pub struct CaptureArgs {
 
 #[derive(Args, Debug)]
 pub struct ScrollArgs {
-    /// Rect `x,y,w,h` to scroll; omitted = drag to select (Space: pick a
-    /// window instead, with `[screenshots] window_picker`).
-    #[arg(long, short = 'r')]
+    /// Area to scroll, in screen points; without it, drag one on screen (Space:
+    /// pick a window instead, with `[screenshots] window_picker`).
+    #[arg(long, short = 'r', value_name = "X,Y,W,H", allow_hyphen_values = true)]
     pub rect: Option<String>,
-    #[arg(long, default_value_t = 40)]
+    /// Stop after this many steps, even if the page goes on.
+    #[arg(long, default_value_t = 40, value_name = "N")]
     pub max_frames: u32,
     /// Scroll wheel lines per step (negative = down/forward).
-    #[arg(long, default_value_t = -8, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = -8, allow_negative_numbers = true, value_name = "LINES")]
     pub step: i32,
-    #[arg(long, default_value_t = 350)]
+    /// Milliseconds to wait after each step for the page to settle; raise it for slow pages.
+    #[arg(long, default_value_t = 350, value_name = "MS")]
     pub settle_ms: u64,
+    /// Scroll sideways instead of down.
     #[arg(long)]
     pub horizontal: bool,
-    #[arg(long, short = 'o')]
+    /// Save to this file or folder instead of the save folder; an existing file is replaced.
+    #[arg(long, short = 'o', value_name = "PATH")]
     pub output: Option<String>,
+    /// Copy to the clipboard too.
     #[arg(long, short = 'c')]
     pub copy: bool,
     /// Seconds to wait before starting (time to hover the scrollable view).
-    #[arg(long, short = 'd', default_value_t = 2.0)]
+    #[arg(long, short = 'd', default_value_t = 2.0, value_name = "SECONDS")]
     pub delay: f64,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum RecordCmd {
-    /// Start a recording; blocks until Ctrl-C (or --seconds).
+    /// Record until Ctrl-C, or for --seconds.
     Start(Box<RecordArgs>),
-    /// Explains how to stop a recording: Ctrl-C in the `record start`
-    /// terminal, or the `record_stop` action of a running API/MCP server.
+    /// Explain how to stop a recording.
+    ///
+    /// That is Ctrl-C in the `record start` terminal, or the `record_stop`
+    /// action of a running API/MCP server.
     Stop,
-    /// Explains where recording status lives: a recording belongs to the
-    /// process that started it (use the server's `record_status` action).
+    /// Explain where to see a recording's status.
+    ///
+    /// A recording belongs to the process that started it; use the server's
+    /// `record_status` action for one started through the API/MCP server.
     Status,
 }
 
@@ -272,10 +324,15 @@ pub enum RecordCmd {
 pub struct RecordArgs {
     #[command(flatten)]
     pub target: TargetArgs,
+    /// File format.
     #[arg(long, short = 'f', value_enum, default_value = "mp4")]
     pub format: RecordFormatArg,
-    /// GIF frames per second.
-    #[arg(long)]
+    /// Frames per second: GIF 1 to 30, video 1 to 60 [default: from the config].
+    ///
+    /// For video it applies to the ScreenCaptureKit recorder only (used with
+    /// --system-audio, --cursor-events, --hide-cursor, or `[recordings]
+    /// backend = "stream"`); the system recorder chooses its own.
+    #[arg(long, value_name = "N")]
     pub fps: Option<u32>,
     /// Record the microphone.
     #[arg(long, short = 'm')]
@@ -286,14 +343,14 @@ pub struct RecordArgs {
     /// Fold the microphone and system audio into one audio track.
     #[arg(long)]
     pub mix_audio: bool,
-    /// Microphone level: in the mixed track a linear factor on its default
+    /// Microphone level: 1.0 = unchanged, 2.0 = twice the amplitude.
+    ///
+    /// In the mixed track it is a linear factor on the microphone's default
     /// share of the mix (1/2 with two sources), on a separate track a factor
-    /// on the track as recorded; 1.0 = unchanged.
+    /// on the track as recorded.
     #[arg(long, value_name = "GAIN")]
     pub mic_gain: Option<f32>,
-    /// System-audio level: in the mixed track a linear factor on its default
-    /// share of the mix (1/2 with two sources), on a separate track a factor
-    /// on the track as recorded; 1.0 = unchanged.
+    /// System-audio level, as --mic-gain.
     #[arg(long, value_name = "GAIN")]
     pub system_gain: Option<f32>,
     /// Lower system audio while the microphone is active (mixed or separate tracks).
@@ -305,7 +362,7 @@ pub struct RecordArgs {
     /// How far ducking lowers system audio, in dB.
     #[arg(long, value_name = "DB")]
     pub duck_amount: Option<f32>,
-    /// Stop automatically after N seconds.
+    /// Stop automatically after this many seconds.
     #[arg(long, short = 's')]
     pub seconds: Option<f64>,
     /// Highlight mouse clicks.
@@ -318,11 +375,13 @@ pub struct RecordArgs {
     /// Leave the pointer out of the frames (implies --cursor-events; an edit draws it back).
     #[arg(long)]
     pub hide_cursor: bool,
-    #[arg(long, short = 'o')]
+    /// Save to this file or folder instead of the save folder; an existing file is replaced.
+    #[arg(long, short = 'o', value_name = "PATH")]
     pub output: Option<String>,
-    #[arg(long, short = 'l')]
+    /// A note stored with the recording in history.
+    #[arg(long, short = 'l', value_name = "TEXT")]
     pub label: Option<String>,
-    /// Generate subtitles with the default transcriber when done.
+    /// Write subtitles with the default AI transcriber when done.
     #[arg(long)]
     pub subtitles: bool,
 }
@@ -336,18 +395,20 @@ pub enum RecordFormatArg {
 
 #[derive(Args, Debug)]
 pub struct OcrArgs {
+    /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
     #[arg(default_value = "latest")]
     pub source: String,
     /// Recognition languages, e.g. en-US,de-DE.
-    #[arg(long)]
+    #[arg(long, value_name = "LANGS")]
     pub lang: Option<String>,
+    /// Trade accuracy for speed (Apple Vision only).
     #[arg(long)]
     pub fast: bool,
-    /// `vision` or an AI provider name.
-    #[arg(long)]
+    /// `vision` for Apple Vision on this Mac, or the name of an AI provider [default: from the config].
+    #[arg(long, value_name = "NAME")]
     pub engine: Option<String>,
-    /// Restrict to a sub-rect of the image `x,y,w,h` (pixels).
-    #[arg(long)]
+    /// Read only this part of the image, in pixels.
+    #[arg(long, value_name = "X,Y,W,H")]
     pub region: Option<String>,
     /// Copy the text to the clipboard.
     #[arg(long, short = 'c')]
@@ -356,51 +417,62 @@ pub struct OcrArgs {
 
 #[derive(Args, Debug)]
 pub struct DescribeArgs {
+    /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
     #[arg(default_value = "latest")]
     pub source: String,
-    #[arg(long, short = 'p')]
+    /// What to ask about the image, instead of a general description.
+    #[arg(long, short = 'p', value_name = "TEXT")]
     pub prompt: Option<String>,
-    #[arg(long)]
+    /// AI provider to use, by its name in `bugle providers` [default: `default_vision` in the config].
+    #[arg(long, value_name = "NAME")]
     pub provider: Option<String>,
-    /// Add OCR text to the prompt.
+    /// Give the model the text Bugle reads in the image too.
     #[arg(long)]
     pub with_ocr: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct TranscribeArgs {
+    /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
     #[arg(default_value = "latest")]
     pub source: String,
-    #[arg(long)]
+    /// AI provider to use, by its name in `bugle providers` [default: `default_transcriber` in the config].
+    #[arg(long, value_name = "NAME")]
     pub provider: Option<String>,
-    #[arg(long)]
+    /// Language spoken, as a code like `en` or `de` [default: detected by the provider].
+    #[arg(long, value_name = "CODE")]
     pub language: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct SubtitlesArgs {
+    /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
     #[arg(default_value = "latest")]
     pub source: String,
+    /// Subtitle format: srt or vtt.
     #[arg(long, short = 'f', default_value = "srt")]
     pub format: String,
-    #[arg(long)]
+    /// AI provider to use, by its name in `bugle providers` [default: `default_transcriber` in the config].
+    #[arg(long, value_name = "NAME")]
     pub provider: Option<String>,
-    #[arg(long)]
+    /// Language spoken, as a code like `en` or `de` [default: detected by the provider].
+    #[arg(long, value_name = "CODE")]
     pub language: Option<String>,
-    #[arg(long, short = 'o')]
+    /// Write to this file instead of next to the recording.
+    #[arg(long, short = 'o', value_name = "FILE")]
     pub output: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct EditArgs {
-    /// Recording to edit: media id, `latest`, or a .mp4/.mov/.m4v/.gif path.
+    /// Recording to edit: `latest`, an id from `bugle history` or its first characters, or a .mp4/.mov/.m4v/.gif path.
     #[arg(default_value = "latest")]
     pub source: String,
     /// Start time: seconds (`12.5`), `m:ss`, or negative to count from the end.
-    #[arg(long, short = 's', allow_hyphen_values = true)]
+    #[arg(long, short = 's', allow_hyphen_values = true, value_name = "TIME")]
     pub start: Option<String>,
     /// End time, same forms as --start (`-2` drops the last two seconds).
-    #[arg(long, short = 'e', allow_hyphen_values = true)]
+    #[arg(long, short = 'e', allow_hyphen_values = true, value_name = "TIME")]
     pub end: Option<String>,
     /// Remove a range: `START..END`, same time forms (`--cut 12..15 --cut 1:02..1:05`).
     /// Repeat for several cuts; the parts left are joined in one export.
@@ -411,10 +483,10 @@ pub struct EditArgs {
     #[arg(long, short = 'p', default_value = "original")]
     pub preset: String,
     /// Output frame rate: re-encodes a video (not with `lossless`), resamples a GIF.
-    #[arg(long)]
+    #[arg(long, value_name = "N")]
     pub fps: Option<u32>,
     /// Long edge of GIF output, in pixels.
-    #[arg(long)]
+    #[arg(long, value_name = "PIXELS")]
     pub max_size: Option<u32>,
     /// Zoom in on clicks: `--zoom` (2x) or `--zoom=FACTOR` (above 1, at most 4).
     /// Needs a recording made with --cursor-events.
@@ -428,9 +500,11 @@ pub struct EditArgs {
     /// Draw the pointer along a smoothed path (recordings made with --hide-cursor).
     #[arg(long)]
     pub smooth_cursor: bool,
-    #[arg(long, short = 'o')]
+    /// Save to this file or folder instead of the save folder.
+    #[arg(long, short = 'o', value_name = "PATH")]
     pub output: Option<String>,
-    #[arg(long)]
+    /// A note stored with the result in history.
+    #[arg(long, value_name = "TEXT")]
     pub label: Option<String>,
     /// Open the result when done.
     #[arg(long)]
@@ -442,68 +516,79 @@ pub struct EditArgs {
 
 #[derive(Args, Debug)]
 pub struct MarkupArgs {
+    /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
     #[arg(default_value = "latest")]
     pub source: String,
-    /// Annotation JSON document (file path, or `-` for stdin).
-    #[arg(long, short = 's')]
+    /// Annotations as a JSON document (a file, or `-` for stdin); see --schema.
+    #[arg(long, short = 's', value_name = "FILE")]
     pub spec: Option<String>,
-    /// Quick arrow `x1,y1,x2,y2` (repeatable).
-    #[arg(long)]
+    /// Arrow from one point to another, in image pixels (repeatable).
+    #[arg(long, value_name = "X1,Y1,X2,Y2")]
     pub arrow: Vec<String>,
-    /// Quick rectangle `x,y,w,h` (repeatable).
-    #[arg(long = "box")]
+    /// Rectangle outline (repeatable).
+    #[arg(long = "box", value_name = "X,Y,W,H")]
     pub rect: Vec<String>,
-    /// Quick text `x,y:Your text` (repeatable).
-    #[arg(long)]
+    /// Text at a point (repeatable).
+    #[arg(long, value_name = "X,Y:TEXT")]
     pub text: Vec<String>,
-    /// Quick redaction `x,y,w,h` (repeatable; pixelate).
-    #[arg(long)]
+    /// Make an area unreadable by pixelating it (repeatable).
+    #[arg(long, value_name = "X,Y,W,H")]
     pub redact: Vec<String>,
-    /// Quick highlight `x,y,w,h` (repeatable).
-    #[arg(long)]
+    /// Marker-pen highlight (repeatable).
+    #[arg(long, value_name = "X,Y,W,H")]
     pub highlight: Vec<String>,
-    /// Quick numbered counter `x,y` (repeatable).
-    #[arg(long)]
+    /// Numbered circle: 1, 2, 3… in the order given (repeatable).
+    #[arg(long, value_name = "X,Y")]
     pub counter: Vec<String>,
-    /// Crop `x,y,w,h` first.
-    #[arg(long)]
+    /// Crop to this area first; the other positions then count from its corner.
+    #[arg(long, value_name = "X,Y,W,H")]
     pub crop: Option<String>,
-    /// Background canvas preset (sunset, ocean, forest, candy, mono, midnight, #hex, gradient:#a,#b).
-    #[arg(long)]
+    /// Background around the image: sunset, ocean, forest, candy, mono, midnight, peach, mint,
+    /// a colour like `#336699`, `gradient:#a,#b[,angle]`, none, or auto (`[markup] background` in the config).
+    #[arg(long, value_name = "BACKGROUND", value_parser = parse_background)]
     pub canvas: Option<String>,
-    #[arg(long)]
+    /// Space between the image and the edge of the background, in pixels [default: 48 with --canvas].
+    #[arg(long, value_name = "PIXELS")]
     pub padding: Option<u32>,
+    /// Colour of what is drawn: a name like `red`, or `#336699`.
     #[arg(long)]
     pub color: Option<String>,
-    #[arg(long)]
+    /// Line width, in pixels.
+    #[arg(long, value_name = "PIXELS")]
     pub stroke: Option<f32>,
-    #[arg(long, short = 'o')]
+    /// Save to this file or folder instead of the save folder; an existing file is replaced.
+    #[arg(long, short = 'o', value_name = "PATH")]
     pub output: Option<String>,
+    /// Copy the result to the clipboard too.
     #[arg(long, short = 'c')]
     pub copy: bool,
+    /// Open the result when done.
     #[arg(long)]
     pub open: bool,
-    /// Print the example schema and exit.
+    /// Print an example JSON document with every shape and option, and exit.
     #[arg(long)]
     pub schema: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct PinArgs {
+    /// What to use: `latest`, an id from `bugle history` or its first characters, or a file path.
     #[arg(default_value = "latest")]
     pub source: String,
-    /// Frame `x,y,w,h` in screen points.
-    #[arg(long)]
+    /// Where to put it, in screen points; a negative X or Y means the top right corner, a width and height of 0 the image's own size [default: top right].
+    #[arg(long, value_name = "X,Y,W,H", allow_hyphen_values = true)]
     pub at: Option<String>,
-    #[arg(long, default_value_t = 1.0)]
+    /// How opaque it is, from 0 to 1.
+    #[arg(long, default_value_t = 1.0, value_name = "0-1")]
     pub opacity: f64,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum HistoryCmd {
-    /// Remove history entries whose file was deleted (files are never
-    /// touched). Entries on an unmounted volume or an empty mount point,
-    /// with a synced URL, or recorded in the last minute are kept.
+    /// Remove history entries whose file was deleted; no file is touched.
+    ///
+    /// Entries on an unmounted volume or an empty mount point, with a synced
+    /// URL, or recorded in the last minute are kept.
     Prune {
         /// List what would be removed without changing the history.
         #[arg(long)]
@@ -513,23 +598,101 @@ pub enum HistoryCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCmd {
-    /// Write a default config file (does not overwrite).
+    /// Write a config file with the default settings, unless there is one.
     Init,
-    /// Print the effective configuration (secrets shown as "***").
+    /// Print the settings in use as TOML, with secrets shown as "***".
     Show {
         /// Print tokens, API keys and auth headers in the clear.
         #[arg(long)]
         reveal: bool,
     },
-    /// Print the config file path.
+    /// Print where the config file is, or would be.
     Path,
 }
 
-fn load_config(path: Option<&PathBuf>) -> Result<Config> {
-    match path {
-        Some(p) => Config::load_from(p),
-        None => Config::load(),
+/// The config file to use: the one given with --config or BUGLE_CONFIG, else
+/// the default. A leading `~` is expanded, because the shell leaves it alone
+/// in `--config=~/x` and in `claude mcp add -e BUGLE_CONFIG=~/x`.
+fn config_path(given: Option<&Path>) -> PathBuf {
+    match given {
+        Some(p) => p.to_str().map_or_else(|| p.to_path_buf(), bugle_core::config::expand_tilde),
+        None => Config::default_path(),
     }
+}
+
+/// Load the config. Only the default file may be missing: silently running on
+/// defaults after a typo in a given path would use another history, save
+/// folder and API token than the user asked for.
+fn load_config(given: Option<&Path>) -> Result<Config> {
+    let path = config_path(given);
+    if given.is_some() && matches!(path.try_exists(), Ok(false)) {
+        bail!("there is no config file at {} (given with --config or BUGLE_CONFIG); `config init` creates one there", path.display());
+    }
+    Config::load_from(&path)
+}
+
+/// Name for `--canvas`, checked here because an unknown one would only leave
+/// the background out.
+fn parse_background(s: &str) -> Result<String> {
+    let name = s.trim();
+    // Resolved by the engine, which knows the config; it matches lower case.
+    if name.eq_ignore_ascii_case("auto") {
+        return Ok("auto".into());
+    }
+    let none = name.is_empty() || name.eq_ignore_ascii_case("none");
+    if !none && bugle_markup::Background::Named(name.into()).resolve().is_none() {
+        bail!("unknown background '{s}'; use a preset name, a colour like #336699, gradient:#a,#b, none or auto (see --help)");
+    }
+    Ok(name.to_string())
+}
+
+/// What to say when `output` names a file whose extension is no image format:
+/// it is honoured, but the file will not be what the name says.
+fn odd_image_extension(output: Option<&str>) -> Option<String> {
+    let path = bugle_core::config::expand_tilde(output?);
+    let ext = path.extension()?.to_str()?;
+    if path.is_dir() || ext.parse::<ImageFormat>().is_ok() {
+        return None;
+    }
+    Some(format!("warning: .{ext} is not an image format Bugle writes (png, jpg, webp, tiff); {} will hold one of those", path.display()))
+}
+
+fn warn_odd_image_extension(output: Option<&str>) {
+    if let Some(w) = odd_image_extension(output) {
+        eprintln!("{w}");
+    }
+}
+
+/// The token `bugle serve` requires. An empty one, such as a BUGLE_TOKEN left
+/// blank in a script, does not switch off the token in the config.
+fn api_token(given: Option<String>, config: Option<&str>) -> Option<String> {
+    given.filter(|t| !t.is_empty()).or_else(|| config.map(str::to_string))
+}
+
+/// What `bugle serve` says when it starts without a token.
+fn open_api_warning(token: Option<&str>) -> Option<&'static str> {
+    token.is_none_or(str::is_empty).then_some(
+        "warning: no token is set, so any program on this Mac can use this API to capture and record the screen, \
+         write files and delete captures. Set one with BUGLE_TOKEN, --token or [api] token in the config.",
+    )
+}
+
+/// `bugle config …`: needs no engine, whose start creates the save folder.
+fn run_config(cmd: ConfigCmd, given: Option<&Path>) -> Result<()> {
+    let path = config_path(given);
+    match cmd {
+        ConfigCmd::Init => {
+            if path.exists() {
+                println!("{} already exists", path.display());
+            } else {
+                Config::default().save_to(&path)?;
+                println!("wrote {}", path.display());
+            }
+        }
+        ConfigCmd::Show { reveal } => println!("{}", toml_pretty(&load_config(given)?, reveal)?),
+        ConfigCmd::Path => println!("{}", path.display()),
+    }
+    Ok(())
 }
 
 fn parse_rect(s: &str) -> Result<Rect> {
@@ -573,13 +736,22 @@ fn parse_point(s: &str) -> Result<Point> {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
-    let config = load_config(cli.config.as_ref())?;
+    let given = cli.config.as_deref();
+    let cmd = match cli.cmd {
+        Cmd::Config { cmd } => return run_config(cmd, given),
+        cmd => cmd,
+    };
+    let config = load_config(given)?;
     let json = cli.json;
 
     // Commands that need the AppKit overlay in-process are run with
     // main_thread_ui = true; servers spawn helpers instead.
-    let main_thread = !matches!(cli.cmd, Cmd::Serve { .. } | Cmd::Mcp);
-    let engine = Arc::new(Engine::new(config, main_thread)?);
+    let main_thread = !matches!(cmd, Cmd::Serve { .. } | Cmd::Mcp);
+    let mut engine = Engine::new(config, main_thread)?;
+    if given.is_some() {
+        engine.config_path = Some(std::path::absolute(config_path(given))?);
+    }
+    let engine = Arc::new(engine);
     if !main_thread {
         // A long-lived server: clear what killed exports and edits left in
         // the save folder (those elsewhere sweep their own folder as they
@@ -587,8 +759,9 @@ pub async fn run(cli: Cli) -> Result<()> {
         bugle_platform::staging::sweep_in_background(vec![engine.config.save_dir()]);
     }
 
-    match cli.cmd {
+    match cmd {
         Cmd::Capture(a) => {
+            warn_odd_image_extension(a.output.as_deref());
             let target = a.target.resolve(atty_stdout())?;
             let req = CaptureRequest {
                 target,
@@ -636,6 +809,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Scroll(a) => {
+            warn_odd_image_extension(a.output.as_deref());
             let rect = match a.rect {
                 Some(r) => parse_rect(&r)?,
                 // Space picks a whole window instead (`[screenshots]
@@ -769,7 +943,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 bugle_platform::clipboard_write_text(&r.text)?;
             }
             if json {
-                println!("{}", json!({"media_id": media.id, "text": r.text, "lines": r.lines, "engine": r.engine}));
+                let mut out = json!(r);
+                out["media_id"] = media.id.into();
+                println!("{out}");
             } else {
                 println!("{}", r.text);
             }
@@ -911,6 +1087,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             if doc.shapes.is_empty() && doc.crop.is_none() && doc.canvas.is_none() {
                 bail!("nothing to do: pass --spec, or quick flags like --arrow/--box/--text/--redact/--canvas");
             }
+            warn_odd_image_extension(a.output.as_deref());
             let (media, img) = engine.apply_annotations(&a.source, doc, a.output.as_deref(), a.copy)?;
             if json {
                 println!("{}", json!({"media": media}));
@@ -986,7 +1163,14 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Delete { id, file } => {
             let ok = engine.history.delete(&id, file)?;
-            println!("{}", if ok { "deleted" } else { "not found" });
+            if json {
+                println!("{}", json!({"deleted": ok}));
+            } else if ok {
+                println!("deleted");
+            }
+            if !ok {
+                bail!("nothing in history has the id '{id}'; `bugle history` lists the ids");
+            }
         }
         Cmd::Copy { source } => {
             let m = engine.copy_media(&source)?;
@@ -1006,7 +1190,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Ask { prompt, provider, system } => {
-            println!("{}", engine.complete_text(&prompt, provider.as_deref(), system.as_deref()).await?);
+            // The log on stderr says when the answer was cut off.
+            let r = engine.complete_text(&prompt, provider.as_deref(), system.as_deref()).await?;
+            if json {
+                println!("{}", json!(r));
+            } else {
+                println!("{}", r.text);
+            }
         }
         Cmd::Providers => {
             let v = engine.ai.describe_all();
@@ -1033,25 +1223,14 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&engine.permissions())?);
         }
-        Cmd::Config { cmd } => {
-            let path = cli.config.clone().unwrap_or_else(Config::default_path);
-            match cmd {
-                ConfigCmd::Init => {
-                    if path.exists() {
-                        println!("{} already exists", path.display());
-                    } else {
-                        Config::default().save_to(&path)?;
-                        println!("wrote {}", path.display());
-                    }
-                }
-                ConfigCmd::Show { reveal } => println!("{}", toml_pretty(&engine.config, reveal)?),
-                ConfigCmd::Path => println!("{}", path.display()),
-            }
-        }
+        Cmd::Config { .. } => unreachable!("handled before the engine starts"),
         Cmd::Serve { bind, token } => {
             let bind = bind.unwrap_or_else(|| engine.config.api.bind.clone());
-            let token = token.or_else(|| engine.config.api.token.clone());
+            let token = api_token(token, engine.config.api.token.as_deref());
             let cors = engine.config.api.cors;
+            if let Some(w) = open_api_warning(token.as_deref()) {
+                eprintln!("{w}");
+            }
             bugle_api::http::serve(engine, &bind, token, cors).await?;
         }
         Cmd::Mcp => {
@@ -1103,6 +1282,7 @@ fn redact_secrets(v: &mut toml::Value, in_headers: bool) {
                             || key.ends_with("_token")
                             || key.ends_with("_secret")
                             || key.ends_with("secret_key")
+                            || key.ends_with("access_key")
                             || key.ends_with("_password"))
                 };
                 if secret && val.is_str() {
@@ -1204,6 +1384,127 @@ mod tests {
     }
 
     #[test]
+    fn example_config_matches_the_built_in_providers() {
+        let example: Config = toml::from_str(include_str!("../../../config.example.toml")).unwrap();
+        let built_in = Config::default();
+        for name in ["llama", "ollama", "whisper", "openai", "anthropic"] {
+            let (e, b) = (&example.ai.providers[name], &built_in.ai.providers[name]);
+            assert_eq!((&e.kind, &e.base_url, &e.model, &e.api_key_env, e.max_tokens), (&b.kind, &b.base_url, &b.model, &b.api_key_env, b.max_tokens), "{name}");
+            assert_eq!(e.system_prompt, b.system_prompt, "{name}");
+        }
+    }
+
+    /// Visits `cmd` and every command below it.
+    fn each_command(cmd: &clap::Command, path: &str, f: &mut dyn FnMut(&str, &clap::Command)) {
+        f(path, cmd);
+        for sub in cmd.get_subcommands().filter(|c| c.get_name() != "help") {
+            each_command(sub, &format!("{path} {}", sub.get_name()), f);
+        }
+    }
+
+    #[test]
+    fn every_command_and_argument_has_help() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        cmd.build();
+        let mut blank = vec![];
+        each_command(&cmd, "bugle", &mut |path, c| {
+            if c.get_about().is_none() {
+                blank.push(path.to_string());
+            }
+            for a in c.get_arguments().filter(|a| a.get_help().is_none_or(|h| h.to_string().trim().is_empty())) {
+                blank.push(format!("{path} {}", a.get_id()));
+            }
+        });
+        assert!(blank.is_empty(), "no help text: {blank:?}");
+    }
+
+    #[test]
+    fn help_names_the_config_path_and_hides_secrets() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.render_long_help().to_string();
+        // `Config::default_path` without BUGLE_CONFIG, which this must match.
+        assert!(help.contains("~/Library/Application Support/bugle/config.toml"), "{help}");
+        assert!(!help.contains(".config/bugle"), "{help}");
+        if let Some(dir) = bugle_core::config::expand_tilde("~/Library/Application Support/bugle/config.toml").to_str() {
+            if std::env::var_os("BUGLE_CONFIG").is_none() {
+                assert_eq!(Config::default_path(), PathBuf::from(dir));
+            }
+        }
+        // BUGLE_TOKEN's value would otherwise be printed by `serve --help`.
+        let serve = cmd.find_subcommand("serve").unwrap();
+        assert!(serve.get_arguments().find(|a| a.get_id() == "token").unwrap().is_hide_env_values_set());
+    }
+
+    #[test]
+    fn a_given_config_must_exist() {
+        let tmp = std::env::temp_dir().join(format!("bugle-cli-config-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("config.toml");
+        let err = load_config(Some(&file)).unwrap_err().to_string();
+        assert!(err.contains(file.to_str().unwrap()) && err.contains("config init"), "{err}");
+        // `config init` and `config path` are how to get one.
+        run_config(ConfigCmd::Path, Some(&file)).unwrap();
+        assert!(!file.exists());
+        run_config(ConfigCmd::Init, Some(&file)).unwrap();
+        assert_eq!(load_config(Some(&file)).unwrap().api.bind, Config::default().api.bind);
+        std::fs::remove_dir_all(&tmp).unwrap();
+
+        let home = bugle_core::config::expand_tilde("~");
+        assert_eq!(config_path(Some(Path::new("~/x/b.toml"))), home.join("x/b.toml"));
+        assert_eq!(config_path(Some(Path::new("rel/b.toml"))), PathBuf::from("rel/b.toml"));
+    }
+
+    #[test]
+    fn unknown_backgrounds_are_refused() {
+        for ok in ["sunset", "Mint", "#336699", "gradient:#fff,#000", "gradient:#fff,#000,90", "none", "", "auto"] {
+            assert!(parse_background(ok).is_ok(), "{ok}");
+        }
+        for bad in ["zzz", "sunst", "gradient:#fff", "#12"] {
+            assert!(parse_background(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_background(" Auto ").unwrap(), "auto");
+        assert!(Cli::try_parse_from(["bugle", "annotate", "--canvas", "zzz"]).is_err());
+    }
+
+    #[test]
+    fn odd_output_extensions_are_reported() {
+        for fine in ["a.png", "a.JPG", "a.jpeg", "a.webp", "a.tif", "noext", "/tmp"] {
+            assert_eq!(odd_image_extension(Some(fine)), None, "{fine}");
+        }
+        assert_eq!(odd_image_extension(None), None);
+        assert!(odd_image_extension(Some("o.pdf")).unwrap().contains(".pdf"));
+    }
+
+    #[test]
+    fn an_empty_token_does_not_replace_the_configured_one() {
+        assert_eq!(api_token(Some("".into()), Some("cfg")).as_deref(), Some("cfg"));
+        assert_eq!(api_token(None, Some("cfg")).as_deref(), Some("cfg"));
+        assert_eq!(api_token(Some("given".into()), Some("cfg")).as_deref(), Some("given"));
+        assert_eq!(api_token(Some("".into()), None), None);
+    }
+
+    #[test]
+    fn serving_without_a_token_warns() {
+        for open in [None, Some("")] {
+            assert!(open_api_warning(open).unwrap().contains("BUGLE_TOKEN"));
+        }
+        assert_eq!(open_api_warning(Some("secret")), None);
+    }
+
+    #[test]
+    fn rects_left_of_the_main_display_parse() {
+        let cli = Cli::try_parse_from(["bugle", "capture", "--rect", "-1920,0,800,600"]).unwrap();
+        match cli.cmd {
+            Cmd::Capture(a) => {
+                assert_eq!(a.target.resolve(false).unwrap(), CaptureTarget::Area { rect: Rect::new(-1920.0, 0.0, 800.0, 600.0) });
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn redacts_secrets() {
         let src = r#"
             [api]
@@ -1218,6 +1519,10 @@ mod tests {
             X-Title = "bugle"
             [sync]
             secret_key_env = "AWS_SECRET_ACCESS_KEY"
+            [sync.s3]
+            access_key = "AKIAEXAMPLE"
+            secret_key = "s3-secret"
+            access_key_env = "AWS_ACCESS_KEY_ID"
         "#;
         let mut v: toml::Value = toml::from_str(src).unwrap();
         redact_secrets(&mut v, false);
@@ -1230,6 +1535,9 @@ mod tests {
         assert_eq!(p["headers"]["Authorization"].as_str(), Some("***"));
         assert_eq!(p["headers"]["X-Title"].as_str(), Some("bugle"));
         assert_eq!(v["sync"]["secret_key_env"].as_str(), Some("AWS_SECRET_ACCESS_KEY"));
+        let s3 = &v["sync"]["s3"];
+        assert_eq!((s3["access_key"].as_str(), s3["secret_key"].as_str()), (Some("***"), Some("***")));
+        assert_eq!(s3["access_key_env"].as_str(), Some("AWS_ACCESS_KEY_ID"));
 
         // The real config round-trips through the redacting printer.
         let mut c = Config::default();
