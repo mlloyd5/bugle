@@ -136,6 +136,9 @@ enum Holding {
     Api,
     Export,
     Unsaved,
+    /// Its edits exist only while it is open; whether there are any that
+    /// were not exported is not tracked.
+    VideoEditor,
 }
 
 impl Holding {
@@ -147,6 +150,7 @@ impl Holding {
             Holding::Capture => "Finish the capture first, then relaunch Bugle.",
             Holding::Export => "A video export is running. Relaunch Bugle once it is done.",
             Holding::Unsaved => "An editor has unsaved changes. Save or close it, then relaunch Bugle.",
+            Holding::VideoEditor => "The video editor is open. Export what you need and close it, then relaunch Bugle.",
             // Its callers reconnect.
             Holding::Api => "",
         }
@@ -506,6 +510,8 @@ impl App {
             Some(Holding::Export)
         } else if platform::unsaved_window() {
             Some(Holding::Unsaved)
+        } else if bugle_platform::video_editor_active() {
+            Some(Holding::VideoEditor)
         } else {
             self.holding_config().filter(|h| *h != Holding::Api)
         }

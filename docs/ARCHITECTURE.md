@@ -769,7 +769,8 @@ old engine holds a recording, a save or a capture, or serves the Agent API, the
 swap waits and the window says what for; hotkeys never wait. *Relaunch Bugle*
 starts a shell that waits for this process to end and opens the app again
 (`relaunch.rs`); it is refused, with the reason, during a recording, save,
-capture or export and while an editor has unsaved changes.
+capture or export, while an editor has unsaved changes and while the video
+editor is open.
 
 A shortcut field takes the next key press itself: Bugle's own hotkeys are let
 go meanwhile (`shortcuts.rs`). Clashes are marked with two bindings on the same
