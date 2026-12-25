@@ -18,9 +18,10 @@ const COPY_LABEL: &str = "Copy Agent API Token";
 /// The token of the running session, and the menu item that copies it.
 #[derive(Default)]
 pub struct ApiToken {
-    /// Kept after the API stops: a token that could not be saved serves the
-    /// next start too.
     session: Option<String>,
+    /// `session` could not be saved, so the next start uses it again. A saved
+    /// one that is gone from the file was taken out to be replaced.
+    unsaved: bool,
     item: Option<MenuItem>,
 }
 
@@ -49,16 +50,19 @@ impl ApiToken {
     pub fn choose(&mut self, cfg: &Config, path: &Path) -> Result<Chosen> {
         if let Some(token) = configured(cfg) {
             self.session = Some(token.clone());
+            self.unsaved = false;
             return Ok(Chosen { token, saved: None, unsaved: None });
         }
-        let token = match self.session.clone() {
+        let token = match self.session.clone().filter(|_| self.unsaved) {
             Some(t) => t,
             None => generate()?,
         };
         self.session = Some(token.clone());
-        Ok(match config_edit::set(path, &[Edit::set(&["api", "token"], token.as_str())], Access::OwnerOnly) {
+        let saved = config_edit::set(path, &[Edit::set(&["api", "token"], token.as_str())], Access::OwnerOnly);
+        self.unsaved = saved.is_err();
+        Ok(match saved {
             Ok(saved) => Chosen { token, saved: Some(saved), unsaved: None },
-            Err(e) => Chosen { token, saved: None, unsaved: Some(format!("{e:#}")) },
+            Err(e) => Chosen { token, saved: None, unsaved: Some(config_edit::for_log(&e)) },
         })
     }
 
@@ -106,10 +110,8 @@ mod tests {
         assert_eq!(Config::load_from(&path).unwrap().api.token.as_deref(), Some(first.token.as_str()));
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(std::fs::read_to_string(&path).unwrap().contains("# mine"));
-        // Removed from the file while the app runs: the same one again, so
-        // agents that have it keep working.
-        assert_eq!(t.choose(&cfg, &path).unwrap().token, first.token);
-        assert_ne!(ApiToken::default().choose(&cfg, &tmp.path().join("b.toml")).unwrap().token, first.token);
+        // Taken out of the file: whoever has the old one is locked out.
+        assert_ne!(t.choose(&cfg, &path).unwrap().token, first.token);
     }
 
     #[test]
@@ -123,9 +125,11 @@ mod tests {
         // Empty means none, as the server reads it.
         cfg.api.token = Some(String::new());
         std::fs::write(&path, "not = = toml").unwrap();
-        let c = ApiToken::default().choose(&cfg, &path).unwrap();
+        let mut t = ApiToken::default();
+        let c = t.choose(&cfg, &path).unwrap();
         assert_eq!(c.token.len(), 64);
         assert!(c.saved.is_none() && c.unsaved.is_some());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not = = toml");
+        assert_eq!(t.choose(&cfg, &path).unwrap().token, c.token, "until Bugle quits, as the toast says");
     }
 }

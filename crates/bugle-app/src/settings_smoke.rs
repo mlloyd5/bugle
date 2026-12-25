@@ -215,7 +215,8 @@ fn controls(proxy: &Proxy, c: &mut Checks, path: &Path) {
     // One taken by macOS, one twice: both warnings on show.
     let twice = [Edit::set(&["hotkeys", "capture_area"], "cmd+shift+4"), Edit::set(&["hotkeys", "stop_recording"], "ctrl+alt+9"), Edit::set(&["hotkeys", "annotate_latest"], "ctrl+alt+9")];
     let written = config_edit::set(path, &twice, Access::Keep);
-    let up = poll(SOON, || ask(proxy, SmokeAsk::Look).filter(|s| s.config.hotkeys.capture_area.as_deref() == Some("cmd+shift+4")));
+    // The app reads it once two of its 1 s ticks saw the same file.
+    let up = poll(2 * SOON, || ask(proxy, SmokeAsk::Look).filter(|s| s.config.hotkeys.capture_area.as_deref() == Some("cmd+shift+4")));
     c.check("an edit made outside the window takes effect", written.is_ok() && up.is_some(), format!("{:?}", written.err()));
     show(c, settings::SHORTCUTS);
     let warned = |id: &str, what: &str| row(id)["warning"].as_str().is_some_and(|w| w.contains(what));

@@ -50,8 +50,8 @@ pub struct System {
 pub struct SettingsState {
     /// The config as the file has it.
     saved: Config,
-    /// The file `saved` was read from or written to, to notice other writes.
-    stamp: Option<Stamp>,
+    /// Notices writes to the file other than Bugle's.
+    watch: Watch,
     /// `saved` is not in effect yet.
     pending: bool,
     launch: Launch,
@@ -81,11 +81,50 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some((m.modified().ok()?, m.len()))
 }
 
+/// Which state of the file the app has, and the one it saw last.
+#[derive(Default)]
+struct Watch {
+    known: Option<Stamp>,
+    seen: Option<Stamp>,
+}
+
+impl Watch {
+    /// The app has read or written the file as it is `now`.
+    fn know(&mut self, now: Option<Stamp>) {
+        (self.known, self.seen) = (now, now);
+    }
+
+    /// Whether to read the file, asked on each tick: when it changed and has
+    /// been left alone since the last one. An editor may empty or remove it
+    /// for a moment while it saves, and that would read as all defaults.
+    fn settled(&mut self, now: Option<Stamp>) -> bool {
+        let settled = now != self.known && now == self.seen;
+        self.seen = now;
+        settled
+    }
+}
+
+/// Whether two configs hold the same settings.
+fn same(a: &Config, b: &Config) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 impl SettingsState {
+    /// The user stopped the Agent API: a relaunch does not start it again,
+    /// whatever this run was started with.
+    pub(crate) fn api_switched_off(&mut self) {
+        self.launch.serve = false;
+    }
+
     pub fn new(config: Config, path: &Path, launch: Launch, smoke: bool) -> Self {
+        let mut watch = Watch::default();
+        watch.know(stamp(path));
         Self {
             saved: config,
-            stamp: stamp(path),
+            watch,
             pending: false,
             launch,
             logging: applog::to_file(smoke),
@@ -260,6 +299,7 @@ impl App {
             accessibility: system.accessibility,
             microphone: system.microphone,
             system_shortcuts: system.shortcuts,
+            refused_shortcuts: self.hotkeys.refused.clone(),
             system_audio_available: bugle_platform::sck_record_available(),
             macos: platform::macos_major(),
             logging: self.settings.logging,
@@ -354,10 +394,11 @@ impl App {
         match config_edit::set(&self.config_path, edits, Access::Keep) {
             Ok(cfg) => {
                 tracing::info!("settings: {row} changed");
+                self.note_own_write();
                 self.config_changed(cfg);
             }
             Err(e) => {
-                tracing::warn!("settings: {row} not saved: {e:#}");
+                tracing::warn!("settings: {row} not saved: {}", config_edit::for_log(&e));
                 self.settings.refused = Some((row.to_string(), format!("Not saved. {}", config_edit::explain(&e))));
             }
         }
@@ -365,32 +406,52 @@ impl App {
 
     /// The file now holds `cfg`: use it as soon as nothing is in the way.
     fn config_changed(&mut self, cfg: Config) {
-        self.note_own_write();
+        let mut before = self.settings.saved.clone();
         // Hotkeys do not depend on the engine: they never wait.
-        let keys = |c: &Config| commands::config_pairs(&c.hotkeys).0;
-        if keys(&cfg) != keys(&self.settings.saved) {
-            self.load_hotkeys(&cfg);
+        if commands::config_pairs(&cfg.hotkeys) != commands::config_pairs(&before.hotkeys) {
+            let warnings = self.load_hotkeys(&cfg);
+            // The open window has them next to the shortcuts.
+            if !platform::is_open() {
+                self.hotkeys_skipped(&warnings);
+            }
         }
+        before.hotkeys = cfg.hotkeys.clone();
+        self.settings.pending |= !same(&cfg, &before);
         self.settings.saved = cfg;
-        self.settings.pending = true;
         self.apply_pending();
     }
 
-    /// The file was just written by Bugle itself (the *Audio Levels* menu
-    /// too, whose change is in effect already).
-    pub(crate) fn note_own_write(&mut self) {
-        self.settings.stamp = stamp(&self.config_path);
+    /// Tell the user about bindings that do not work.
+    pub(crate) fn hotkeys_skipped(&self, warnings: &[String]) {
+        if let Some(first) = warnings.first() {
+            let n = warnings.len();
+            self.toast_error(&format!("{n} hotkey binding{} skipped: {first}", if n == 1 { "" } else { "s" }));
+        }
     }
 
-    /// Keep `cfg`, just saved and in effect already.
+    /// The file was just written by Bugle itself.
+    fn note_own_write(&mut self) {
+        self.settings.watch.know(stamp(&self.config_path));
+    }
+
+    /// Keep `cfg`, just saved with a change that is in effect already: a level
+    /// from the *Audio Levels* menu or the Agent API's token. An edit made by
+    /// hand and not picked up yet came along with it and still has to be.
     pub(crate) fn saved_config(&mut self, cfg: Config) {
         self.note_own_write();
-        self.settings.saved = cfg;
+        let mut expected = self.settings.saved.clone();
+        expected.recordings.mix = cfg.recordings.mix;
+        expected.api.token = cfg.api.token.clone();
+        if same(&cfg, &expected) {
+            self.settings.saved = cfg;
+        } else {
+            self.config_changed(cfg);
+        }
         self.refresh_settings();
     }
 
-    fn load_hotkeys(&mut self, cfg: &Config) {
-        self.hotkeys.load(&cfg.hotkeys);
+    fn load_hotkeys(&mut self, cfg: &Config) -> Vec<String> {
+        let warnings = self.hotkeys.load(&cfg.hotkeys);
         // SAFETY: the app's own menu, on the main thread.
         unsafe { platform::menu_keys(self.items.menu.ns_menu(), true) };
         for item in self.items.menu.items() {
@@ -402,6 +463,7 @@ impl App {
                 tracing::warn!("menu key of {}: {e}", entry.name);
             }
         }
+        warnings
     }
 
     /// What the engine in use holds that a new one would not know about.
@@ -468,22 +530,34 @@ impl App {
     /// From the periodic tick: pick up a config edited outside the app, put
     /// a waiting one into effect, and keep the open window's status current.
     pub(crate) fn settings_tick(&mut self) {
-        let now = stamp(&self.config_path);
-        if now != self.settings.stamp && !self.settings.smoke_original() {
-            self.settings.stamp = now;
-            match Config::load_from(&self.config_path) {
-                Ok(cfg) => {
-                    tracing::info!("the config file changed");
-                    self.config_changed(cfg);
-                }
-                Err(e) => self.toast_error(&format!("The config file has a mistake; Bugle keeps the settings it has.\n{}", config_edit::explain(&e))),
-            }
+        if self.settings.watch.settled(stamp(&self.config_path)) {
+            self.take_outside_edits();
         }
         self.apply_pending();
         if self.settings.relaunch_waits.is_some() {
             self.settings.relaunch_waits = self.holding_relaunch();
         }
         self.refresh_settings();
+    }
+
+    /// Read the file again if something other than Bugle wrote it.
+    fn take_outside_edits(&mut self) {
+        // Before reading: a write after that is then noticed as well.
+        let now = stamp(&self.config_path);
+        if now == self.settings.watch.known || self.settings.smoke_original() {
+            return;
+        }
+        self.settings.watch.know(now);
+        match Config::load_from(&self.config_path) {
+            Ok(cfg) => {
+                tracing::info!("the config file changed");
+                self.config_changed(cfg);
+            }
+            Err(e) => {
+                tracing::warn!("the config file changed: {}", config_edit::for_log(&e));
+                self.toast_error(&format!("The config file has a mistake; Bugle keeps the settings it has.\n{}", config_edit::explain(&e)));
+            }
+        }
     }
 
     fn open_url(&self, url: &str) {
@@ -547,6 +621,8 @@ impl App {
     /// The token to start the Agent API with ([`api_token`]), and a word on
     /// it for the user.
     pub(crate) fn api_token(&mut self) -> anyhow::Result<(String, &'static str)> {
+        // A token just added by hand is the one to use, not to replace.
+        self.take_outside_edits();
         let chosen = self.api_token.choose(&self.settings.saved, &self.config_path)?;
         if let Some(cfg) = chosen.saved {
             self.saved_config(cfg);
@@ -661,8 +737,8 @@ impl App {
                 self.hotkeys.suspend();
                 self.hotkeys.pretend = true;
                 self.config_path = path;
-                self.settings.stamp = None;
-                self.settings_tick();
+                self.settings.watch = Watch::default();
+                self.take_outside_edits();
             }
             SmokeAsk::Pretend(system) => {
                 self.settings.pretend = Some(system);
@@ -689,7 +765,9 @@ impl App {
         // SAFETY: the app's own menu, on the main thread.
         let keys = unsafe { platform::menu_keys(self.items.menu.ns_menu(), false) };
         let menu = self.items.menu.items().iter().filter_map(|i| i.as_menuitem().map(|m| (m.id().0.clone(), m.text()))).collect();
-        let _ = req.reply.send(SmokeSeen { config: self.engine.config.clone(), menu, keys });
+        // Hotkeys take effect without the engine.
+        let config = Config { hotkeys: self.settings.saved.hotkeys.clone(), ..self.engine.config.clone() };
+        let _ = req.reply.send(SmokeSeen { config, menu, keys });
     }
 }
 
@@ -710,6 +788,24 @@ mod tests {
         }
         assert_eq!(missing_permission(ScrollCapture, true, false), Some(Welcome::Accessibility));
         assert_eq!(missing_permission(CaptureArea, true, false), None);
+    }
+
+    #[test]
+    fn a_config_file_is_read_once_it_is_left_alone() {
+        let at = |len| Some((SystemTime::UNIX_EPOCH, len));
+        let mut w = Watch::default();
+        w.know(at(5));
+        assert!(!w.settled(at(5)), "unchanged");
+        // Removed and written in two steps, a tick seeing each.
+        for now in [None, at(0), at(7)] {
+            assert!(!w.settled(now), "{now:?}");
+        }
+        assert!(w.settled(at(7)));
+        w.know(at(7));
+        assert!(!w.settled(at(7)));
+        // Deleted for good: the defaults apply.
+        assert!(!w.settled(None));
+        assert!(w.settled(None));
     }
 
     #[test]

@@ -167,6 +167,8 @@ pub struct Hotkeys {
     commands: HashMap<u32, Command>,
     /// Entry name → binding, for those that registered (the menu shows them).
     pub menu_keys: HashMap<&'static str, String>,
+    /// The entries whose key macOS would not register.
+    pub refused: Vec<&'static str>,
     suspended: bool,
     /// Act as if every key registered, without taking any from the Mac the
     /// smoke test runs on.
@@ -177,7 +179,7 @@ impl Hotkeys {
     /// Main thread, once the event loop exists. Holds nothing yet.
     pub fn new() -> Result<Self> {
         let manager = GlobalHotKeyManager::new()?;
-        Ok(Self { manager, plan: Vec::new(), commands: HashMap::new(), menu_keys: HashMap::new(), suspended: false, pretend: false })
+        Ok(Self { manager, plan: Vec::new(), commands: HashMap::new(), menu_keys: HashMap::new(), refused: Vec::new(), suspended: false, pretend: false })
     }
 
     /// Replace what is registered with `config`'s bindings. Bad ones are
@@ -196,7 +198,8 @@ impl Hotkeys {
     }
 
     fn hold(&mut self) -> Vec<String> {
-        let mut refused = Vec::new();
+        let mut warnings = Vec::new();
+        self.refused.clear();
         for b in &self.plan {
             let taken = if self.pretend { Ok(()) } else { self.manager.register(b.hotkey) };
             match taken {
@@ -205,10 +208,13 @@ impl Hotkeys {
                     self.commands.insert(b.hotkey.id(), b.entry.command);
                     self.menu_keys.insert(b.entry.name, b.combo.clone());
                 }
-                Err(e) => refused.push(format!("[hotkeys] could not register {} for {}: {e}", b.combo, b.entry.name)),
+                Err(e) => {
+                    self.refused.push(b.entry.name);
+                    warnings.push(format!("[hotkeys] could not register {} for {}: {e}", b.combo, b.entry.name));
+                }
             }
         }
-        refused
+        warnings
     }
 
     fn release(&mut self) {

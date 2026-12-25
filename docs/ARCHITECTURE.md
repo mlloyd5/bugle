@@ -762,7 +762,8 @@ load as a `Config` before it replaces the file (through a temp file and a
 rename, following a symlink), a missing file starts as `config.example.toml`,
 and a file Bugle creates, or puts a token in, is readable by its owner only.
 `settings_window.rs` puts a changed config into effect, whether the window
-or a text editor changed it (the 1 s tick compares the file's time and size):
+or a text editor changed it (the 1 s tick compares the file's time and size,
+and reads it once two ticks saw the same, not halfway through a save):
 it builds a new `Engine` and swaps it in, together with what the app had taken
 from the old config. The worker gets the engine with each action. While the
 old engine holds a recording, a save or a capture, or serves the Agent API, the
@@ -789,9 +790,10 @@ relaunch is missing.
 A config that does not load shows an alert with the parse error (*Open Config
 File*, *Quit*, *Use Defaults This Time*). From the bundle, `applog.rs` also
 logs to `~/Library/Logs/Bugle/bugle.log` (owner only, 1 MB, one older file
-`bugle.previous.log`), panics included; tokens and keys are not logged.
+`bugle.previous.log`), panics included; tokens and keys are not logged, and a
+mistake in the config is logged by its line number, without quoting the line.
 Starting the Agent API from the app with no `[api] token` makes a random one,
-saves it and offers *Copy Agent API Token* while the API runs (`api_token.rs`).
+saves it (taking the token out of the file gets a new one at the next start) and offers *Copy Agent API Token* while the API runs (`api_token.rs`).
 
 The settings step of `--smoke-test` (`settings_smoke.rs`) uses a config of its
 own and made-up permission states: it operates the window's controls, checks the

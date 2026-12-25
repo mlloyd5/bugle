@@ -712,7 +712,7 @@ impl App {
         self.engine.set_recording_levels(self.items.audio.levels());
         match audio_menu::persist(&self.config_path, change) {
             Ok(cfg) => self.saved_config(cfg),
-            Err(e) => self.toast_error(&format!("Audio Levels: the change applies until Bugle quits but was not saved: {e:#}")),
+            Err(e) => self.toast_error(&format!("Audio Levels: the change applies until Bugle quits but was not saved: {}", config_edit::explain(&e))),
         }
     }
 
@@ -992,6 +992,7 @@ impl App {
             api.stop();
             self.items.api.set_text(start_api_label(&self.engine.config.api.bind));
             self.api_ended();
+            self.settings.api_switched_off();
             return;
         }
         let (token, about_token) = match self.api_token() {
@@ -1099,9 +1100,9 @@ fn main() -> Result<()> {
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
     let mut config = match Config::load_from(&config_path) {
         Err(e) if !cli.smoke_test => {
-            tracing::error!("{e:#}");
+            tracing::error!("{}", config_edit::for_log(&e));
             if !settings_window::use_defaults(&e, &config_path) {
-                return Ok(());
+                std::process::exit(1);
             }
             Config::default()
         }
@@ -1124,7 +1125,7 @@ fn main() -> Result<()> {
         Err(e) if !cli.smoke_test => {
             tracing::error!("{e:#}");
             settings_window::cannot_start(&e);
-            return Ok(());
+            std::process::exit(1);
         }
         built => built?,
     };
@@ -1208,10 +1209,7 @@ fn main() -> Result<()> {
         app.toggle_api();
     }
     tracing::info!("Bugle is in the menu bar (saving to {})", engine.config.save_dir().display());
-    if let Some(first) = hotkey_warnings.first() {
-        let n = hotkey_warnings.len();
-        app.toast_error(&format!("{n} hotkey binding{} skipped: {first}", if n == 1 { "" } else { "s" }));
-    }
+    app.hotkeys_skipped(&hotkey_warnings);
 
     if !cli.smoke_test {
         app.welcome_at_launch(first_launch);

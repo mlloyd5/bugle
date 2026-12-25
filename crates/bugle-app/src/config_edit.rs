@@ -21,17 +21,12 @@ pub const EXAMPLE: &str = include_str!("../../../config.example.toml");
 pub struct Edit {
     /// The tables down to the key: `["recordings", "ducking"]`.
     pub path: Vec<String>,
-    /// The new value; `None` removes the key.
-    pub value: Option<Value>,
+    pub value: Value,
 }
 
 impl Edit {
     pub fn set(path: &[&str], value: impl Into<Value>) -> Self {
-        Self { path: path.iter().map(|s| s.to_string()).collect(), value: Some(value.into()) }
-    }
-
-    pub fn remove(path: &[&str]) -> Self {
-        Self { path: path.iter().map(|s| s.to_string()).collect(), value: None }
+        Self { path: path.iter().map(|s| s.to_string()).collect(), value: value.into() }
     }
 }
 
@@ -65,27 +60,56 @@ pub fn ensure_exists(path: &Path) -> Result<()> {
     set(path, &[], Access::Keep).map(|_| ())
 }
 
-/// An error about the config in plain words, for a toast or an alert: the
-/// TOML parser's, a drawing of the line with a caret below it, needs a
-/// fixed-width font.
-pub fn explain(error: &anyhow::Error) -> String {
-    let cause = error.root_cause().to_string();
+/// The TOML parser's error, a drawing of the line with a caret below it,
+/// taken apart: `(line number, the line, what is wrong)`. A value that may be
+/// a secret is left out of the line and of the reason.
+fn mistake(cause: &str) -> Option<(String, String, String)> {
     if !cause.starts_with("TOML parse error") {
-        return format!("{error:#}");
+        return None;
     }
-    let mut out = Vec::new();
+    let (mut number, mut line, mut why) = (String::new(), String::new(), Vec::new());
     for l in cause.lines().skip(1).map(str::trim).filter(|l| !l.is_empty()) {
         match l.split_once('|') {
             Some((n, text)) if n.trim().parse::<u32>().is_ok() => {
                 // Without the comment that explains the key.
-                let text = text.split(" #").next().unwrap_or(text).trim();
-                out.push(format!("Line {}: {text}", n.trim()));
+                line = text.split(" #").next().unwrap_or(text).trim().to_string();
+                number = n.trim().to_string();
             }
             Some(("", _)) => {}
-            _ => out.push(l.to_string()),
+            _ => why.push(l),
         }
     }
-    out.join("\n")
+    let mut why = why.join("\n");
+    let lower = line.to_lowercase();
+    if ["token", "key", "secret", "password", "auth", "cookie", "header"].iter().any(|s| lower.contains(s)) {
+        if let Some((key, _)) = line.split_once('=') {
+            line = format!("{} = …", key.trim());
+        }
+        // "invalid type: string "<the value>", expected …"
+        if let Some((_, wanted)) = why.rsplit_once(", expected ") {
+            why = format!("expected {wanted}");
+        }
+    }
+    Some((number, line, why))
+}
+
+/// An error about the config in plain words, for a toast or an alert, where
+/// the parser's drawing would need a fixed-width font.
+pub fn explain(error: &anyhow::Error) -> String {
+    match mistake(&error.root_cause().to_string()) {
+        Some((number, line, why)) => format!("Line {number}: {line}\n{why}"),
+        None => format!("{error:#}"),
+    }
+}
+
+/// The same for the log, on one line and without quoting the file: the line
+/// with the mistake may hold a key or a token, and logs get sent around.
+pub fn for_log(error: &anyhow::Error) -> String {
+    let part = |e: &dyn std::fmt::Display| {
+        let text = e.to_string();
+        mistake(&text).map_or(text, |(number, _, why)| format!("line {number}: {}", why.replace('\n', " ")))
+    };
+    error.chain().map(|e| part(&e)).collect::<Vec<_>>().join(": ")
 }
 
 /// `text` with `edits` applied, and the config that gives.
@@ -100,11 +124,8 @@ fn edited(text: &str, edits: &[Edit]) -> Result<(String, Config)> {
     Ok((out, config))
 }
 
-fn apply(table: &mut dyn TableLike, tables: &[String], key: &str, value: Option<Value>) -> Result<()> {
+fn apply(table: &mut dyn TableLike, tables: &[String], key: &str, value: Value) -> Result<()> {
     if let Some((first, rest)) = tables.split_first() {
-        if value.is_none() && table.get(first).is_none() {
-            return Ok(());
-        }
         let next = table
             .entry(first)
             .or_insert(toml_edit::table())
@@ -112,18 +133,15 @@ fn apply(table: &mut dyn TableLike, tables: &[String], key: &str, value: Option<
             .with_context(|| format!("`{first}` is not a table"))?;
         return apply(next, rest, key, value);
     }
-    match (value, table.get_mut(key).and_then(Item::as_value_mut)) {
-        (None, _) => {
-            table.remove(key);
-        }
+    match table.get_mut(key).and_then(Item::as_value_mut) {
         // Keep what surrounds the old value: the comment after it, usually.
-        (Some(new), Some(old)) => {
+        Some(old) => {
             let decor = old.decor().clone();
-            *old = new;
+            *old = value;
             *old.decor_mut() = decor;
         }
-        (Some(new), None) => {
-            table.insert(key, Item::Value(new));
+        None => {
+            table.insert(key, Item::Value(value));
         }
     }
     Ok(())
@@ -180,12 +198,28 @@ mod tests {
     }
 
     #[test]
-    fn nested_tables_and_removals_keep_the_rest() {
+    fn the_example_changes_no_setting() {
+        // It is written out whole on the first change made in the app, which
+        // must not move the save folder, say, along with it.
+        let values = |c: &Config| {
+            let mut v = serde_json::to_value(c).unwrap();
+            // Its providers are examples.
+            v.as_object_mut().unwrap().remove("ai");
+            v
+        };
+        assert_eq!(values(&toml::from_str(EXAMPLE).unwrap()), values(&Config::default()));
+    }
+
+    #[test]
+    fn nested_tables_keep_the_rest() {
         let text = "# top\n[sync]\nenabled = true  # on\nfolder = \"/a\"\n\n[sync.s3]\nbucket = \"b\"  # mine\nendpoint = \"http://h\"\n";
-        let edits = [Edit::remove(&["sync", "folder"]), Edit::set(&["sync", "s3", "region"], "auto"), Edit::remove(&["ocr", "engine"])];
+        let edits = [Edit::set(&["sync", "folder"], ""), Edit::set(&["sync", "s3", "region"], "auto")];
         let (out, cfg) = edited(text, &edits).unwrap();
-        assert_eq!(out, "# top\n[sync]\nenabled = true  # on\n\n[sync.s3]\nbucket = \"b\"  # mine\nendpoint = \"http://h\"\nregion = \"auto\"\n");
+        assert_eq!(out, "# top\n[sync]\nenabled = true  # on\nfolder = \"\"\n\n[sync.s3]\nbucket = \"b\"  # mine\nendpoint = \"http://h\"\nregion = \"auto\"\n");
         assert_eq!(cfg.sync.s3.unwrap().region, "auto");
+        // A table that is there only through the one below it.
+        let (out, cfg) = edited("[sync.s3]\nbucket = \"b\"\nendpoint = \"http://h\"\n", &[Edit::set(&["sync", "enabled"], true)]).unwrap();
+        assert!(cfg.sync.enabled && cfg.sync.s3.is_some(), "{out}");
         let e = edited("sync = 3\n", &[Edit::set(&["sync", "enabled"], true)]).unwrap_err();
         assert!(format!("{e:#}").contains("`sync` is not a table"), "{e:#}");
     }
@@ -218,6 +252,32 @@ mod tests {
         let text = explain(&Config::load_from(&path).unwrap_err());
         assert!(text.starts_with("Line 1: [screenshots\n") && !text.contains('^'), "{text}");
         assert_eq!(explain(&anyhow!("disk full").context("writing")), "writing: disk full");
+    }
+
+    #[test]
+    fn errors_never_show_or_log_a_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for text in [
+            "[api]\ntoken = \"hunter22\n",
+            "[api]\ntoken = 7220022\n",
+            "[ai.providers.x]\nkind = \"openai\"\napi_key = \"hunter22\" oops\n",
+            "[ai.providers.x]\nkind = \"openai\"\nheaders = { Authorization = \"hunter22\" oops }\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            for e in [Config::load_from(&path).unwrap_err(), set(&path, &[], Access::Keep).unwrap_err()] {
+                for said in [explain(&e), for_log(&e)] {
+                    assert!(!said.contains("hunter22") && !said.contains("7220022"), "{said}");
+                    assert!(said.to_lowercase().contains("line "), "{said}");
+                }
+            }
+        }
+        // Nor anything else from the file in the log, but where to look.
+        std::fs::write(&path, "[screenshots]\nformat = \"jpg\"\n").unwrap();
+        let log = for_log(&Config::load_from(&path).unwrap_err());
+        assert!(log.ends_with("line 2: unknown variant `jpg`, expected one of `png`, `jpeg`, `webp`, `tiff`"), "{log}");
+        assert!(log.contains("config.toml") && !log.contains('\n'), "{log}");
+        assert_eq!(for_log(&anyhow!("disk full").context("writing")), "writing: disk full");
     }
 
     #[test]

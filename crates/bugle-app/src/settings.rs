@@ -85,6 +85,8 @@ pub struct Facts {
     pub microphone: &'static str,
     /// The enabled system shortcuts (`bugle_platform::settings::system_shortcuts`).
     pub system_shortcuts: Vec<(u16, u32)>,
+    /// The menu items whose shortcut macOS would not register.
+    pub refused_shortcuts: Vec<&'static str>,
     /// ScreenCaptureKit recording (macOS 14 and later).
     pub system_audio_available: bool,
     pub macos: u32,
@@ -286,7 +288,11 @@ fn shortcut_rows(cfg: &Config, facts: &Facts, label: &dyn Fn(u16) -> Option<Stri
         let title = commands::find(name).map_or(*name, |e| e.label);
         let keys = bound.get(name).map(|c| shortcuts::display(c, label)).unwrap_or_default();
         let row = json!({ "id": format!("hotkeys.{name}"), "kind": "shortcut", "label": format!("{title}:"), "value": keys });
-        with(row, "warning", clashes.get(*name).cloned())
+        let refused = || {
+            let taken = "macOS did not accept this shortcut: another app may hold it.";
+            facts.refused_shortcuts.contains(name).then(|| taken.to_string())
+        };
+        with(row, "warning", clashes.get(*name).cloned().or_else(refused))
     }));
     rows.push(clash_buttons(cfg, facts, label));
     rows
@@ -479,7 +485,8 @@ pub fn change(id: &str, value: &str) -> Result<Vec<Edit>, String> {
         }
         "general.save_dir" if value.is_empty() => Err("Choose a folder.".into()),
         "general.save_dir" => set(short_path(value).into()),
-        "sync.folder" if value.is_empty() => Ok(vec![Edit::remove(&path)]),
+        // Clear leaves an empty one, which means none: removing the key would
+        // take the comment above it along.
         "sync.folder" => set(short_path(value).into()),
         _ => Err(format!("unknown setting {id}")),
     }
@@ -508,6 +515,7 @@ mod tests {
             accessibility: true,
             microphone: "authorized",
             system_shortcuts: vec![],
+            refused_shortcuts: vec![],
             system_audio_available: true,
             macos: 26,
             logging: true,
@@ -561,9 +569,8 @@ mod tests {
         assert_eq!(cfg.sync.mode, SyncMode::Move);
         assert_eq!(cfg.quick_access.position, PanelCorner::TopLeft);
         assert_eq!(cfg.hotkeys.capture_window.as_deref(), Some("ctrl+alt+w"));
-        // Clearing the folder leaves no key behind, not an empty one.
         config_edit::set(&path, &change("sync.folder", "").unwrap(), Access::Keep).unwrap();
-        assert_eq!(Config::load_from(&path).unwrap().sync.folder, None);
+        assert!(Config::load_from(&path).unwrap().sync.destination().unwrap().is_none(), "Clear leaves no destination");
     }
 
     #[test]
@@ -617,6 +624,8 @@ mod tests {
         assert_eq!(cfg.hotkeys.capture_area.as_deref(), Some("ctrl+alt+4"));
         assert_eq!(row(&cfg, &f, SHORTCUTS, "clash")["hidden"], true);
 
+        f.refused_shortcuts = vec!["record"];
+        assert!(row(&cfg, &f, SHORTCUTS, "hotkeys.record")["warning"].as_str().unwrap().contains("another app"));
         f.refused = Some(("hotkeys.record".into(), "no".into()));
         assert_eq!(row(&cfg, &f, SHORTCUTS, "hotkeys.record")["warning"], "no");
     }
