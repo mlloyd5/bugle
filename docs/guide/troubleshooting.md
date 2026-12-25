@@ -117,7 +117,7 @@ If **Sync Latest** is gray, Bugle has no destination it can use. Open **Settings
 
 - **The connection is refused.** The Agent API runs only after you choose **Start Agent API** in the menu, and it stops when you quit Bugle.
 - **`401 missing or invalid token`.** Choose **Copy Agent API Token** in the menu and give the token to the agent. It goes in the header `Authorization: Bearer <token>`.
-- **Bugle says "Agent API stopped".** Another program may use port 4848, for example a `bugle serve` you started earlier. Stop it, or set another address with `bind` under `[api]` in the config.
+- **Bugle says "Could not start the Agent API".** Another program may use port 4848, for example a `bugle serve` you started earlier. Stop it, or set another address with `bind` under `[api]` in the config.
 - **The agent uses `bugle mcp` and gets no pictures.** The permissions are those of the app that started the command. Allow that app under **Screen & System Audio Recording**.
 
 [Connect an agent](agents.md) has the full setup.

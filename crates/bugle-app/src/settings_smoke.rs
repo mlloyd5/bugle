@@ -272,6 +272,8 @@ fn api(proxy: &Proxy, c: &mut Checks, path: &Path) {
     c.check("the menu offers the token while it runs", copy_item(), "");
     // Its toast says where the token is; waited out below, later steps want
     // none.
+    // It comes once the server listens; let it fade in.
+    poll(SOON, || (!smoke_shots::toast_ids().is_empty()).then_some(()));
     std::thread::sleep(Duration::from_millis(300));
     let toast: Vec<u32> = smoke_shots::toast_ids().into_iter().collect();
     smoke_shots::shoot_notices("api-started", &toast);
