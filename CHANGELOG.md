@@ -48,9 +48,10 @@ The first release.
 * A GIF recording stops at 10 minutes or 1 GiB of frames. At the default settings a full screen reaches that after
   about 25 seconds. Lower `gif_frame_rate` or `gif_max_size` for longer ones, or record a video and export it as a GIF.
 * Capture Screen in the menu always takes the main display.
-* Zooming in on clicks needs a recording made with `cursor_events` or `hide_cursor`, which are off by default and set in
-  the config file.
-* Closing the video editor discards your cuts without asking. Logging out discards unsaved annotations.
+* Zooming in on clicks needs a recording made with **Save clicks for zooming later** on, in Settings > Recording. It is
+  off by default.
+* Logging out or restarting the Mac discards unsaved annotations and video edits.
+* After a crash during a recording an empty file with its name can be left in the save folder.
 * After a crash during a recording the file may still play, but it is not in the history.
 * Labels cannot show emoji.
 * Pixelate and blur are for looks. Use black out or secure blur to hide something for good.

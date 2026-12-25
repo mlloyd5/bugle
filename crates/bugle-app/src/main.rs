@@ -322,12 +322,12 @@ fn run_action(engine: &Engine, action: Action, proxy: &Proxy) -> Result<Option<N
             }
             // Nothing to say: the status item counts, and a notice would be
             // on screen (so possibly in the picture) as the recording begins.
-            // A missing voice is worth that; checked after the start, which
-            // is what asks for the microphone the first time.
+            // Sound that will be missing is worth that; checked after the
+            // start, which is what asks for the microphone the first time.
             let microphone = engine.config.recordings.microphone && format != RecordingFormat::Gif;
-            Ok(microphone.then(|| recording_view::microphone_notice(bugle_platform::microphone_access())).flatten().map(
-                |(title, subtitle)| Notice { title: title.into(), subtitle: subtitle.into(), thumb: None, open: None },
-            ))
+            let access = if microphone { bugle_platform::microphone_access() } else { "" };
+            Ok(recording_view::missing_notice(access, engine.recording_warning().as_deref())
+                .map(|(title, subtitle)| Notice { title, subtitle, thumb: None, open: None }))
         }
         Action::StopRecording => {
             let media = engine.record_stop()?;
@@ -1316,6 +1316,7 @@ fn main() -> Result<()> {
         built => built?,
     };
     engine.ui_host = Some(Arc::new(AppUiHost { proxy: proxy.clone() }));
+    engine.config_path = cli.config.as_deref().map(std::path::absolute).transpose().context("finding the config file")?;
     let engine = Arc::new(engine);
     // Clear what killed exports and edits left in the save folder (those
     // elsewhere sweep their own folder as they start).

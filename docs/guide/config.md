@@ -162,7 +162,7 @@ Section `[recordings]`.
 | `ducking_attack_ms` | `10.0` | Time to fade down, 0 to 10000 milliseconds. |
 | `ducking_release_ms` | `500.0` | Time to fade back up, 0 to 10000 milliseconds. |
 | `highlight_clicks` | `false` | Mark mouse clicks in the video. With the `stream` recorder this needs macOS 15. |
-| `cursor_events` | `false` | Also write a file with pointer movements and clicks (`.events.json`). `bugle edit --zoom` uses it. |
+| `cursor_events` | `false` | Also write a file with pointer movements and clicks (`.events.json`), for zooming in on clicks later. In Settings: **Save clicks for zooming later**. |
 | `hide_cursor` | `false` | Leave the pointer out of the video. Also writes the `.events.json` file. For videos this needs macOS 14 or later. |
 | `retina` | `true` | Record at full Retina resolution. Only with the `stream` recorder. |
 | `backend` | `"auto"` | Which recorder to use: `"auto"`, `"stream"` or `"system"`. |
@@ -234,7 +234,7 @@ Section `[hotkeys]`. Hotkeys work in every app while the menu-bar app runs.
 | `ocr_latest` | `"cmd+shift+2"` | **OCR Latest** |
 | `pin_latest` | not set | **Pin Latest** |
 | `sync_latest` | not set | **Sync Latest** |
-| `open_folder` | not set | **Open History Folder** |
+| `open_folder` | not set | **Open Save Folder** |
 | `toggle_api` | not set | **Start Agent API** or **Stop Agent API** |
 | `preferences` | not set | **Settings…** |
 | `quit` | not set | **Quit Bugle** |

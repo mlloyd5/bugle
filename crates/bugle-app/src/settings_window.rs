@@ -520,6 +520,7 @@ impl App {
         match Engine::new(self.settings.saved.clone(), false) {
             Ok(mut engine) => {
                 engine.ui_host = Some(Arc::new(AppUiHost { proxy: self.proxy.clone() }));
+                engine.config_path = self.engine.config_path.clone();
                 self.adopt(Arc::new(engine));
                 tracing::info!("settings: in effect");
             }

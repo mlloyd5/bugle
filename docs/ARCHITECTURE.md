@@ -206,7 +206,10 @@ The `openai` kind talks to many servers. Only OpenAI's own host
 (`*.api.openai.com`) gets `max_completion_tokens` and the whisper-only check
 for transcription; every other server gets `max_tokens` and whatever model
 name is configured. A reply that ran out of tokens is an error naming the key
-to raise when it holds no text, and a warning when it was only cut short.
+to raise when it holds no text; one that was only cut short is returned with
+`truncated = true` and logged. The providers of a config file add to the five
+built-in ones, and one of the same name replaces the built-in one as a whole.
+`system_prompt` goes with images only.
 
 Adding a provider kind means implementing one of the three traits
 (`VisionModel`, `TextModel`, `Transcriber`) in `providers.rs`.
@@ -218,8 +221,12 @@ recorder state machine, and exposes one method per user-facing action:
 * `capture` — delay → `grab` (per target) → optional Retina downscale → encode →
   history → clipboard. Images are encoded beside the target and renamed into
   place, as PNG when the size is too large for WebP or JPEG; a capture that
-  cannot be saved goes to the clipboard instead. `Engine::output_path` makes
-  every recorded path absolute.
+  cannot be saved goes to the clipboard instead. `Engine::output_name` makes
+  every recorded path absolute, and `OutputName::reserve` takes a generated name
+  with an empty file created in one step, so two captures in the same second
+  never share one. The file is freed, if it is still that one, when nothing gets
+  written; a recording holds its name from the start, so a crash can leave the
+  empty file behind. A path the caller gives replaces what is there.
 * `scroll_capture` — grab, post scroll, settle, grab, measure shift (Vision
   registration; row-profile correlation fallback for sticky headers), append the
   new strip, repeat until the frame stops changing.
@@ -404,7 +411,9 @@ recorder state machine, and exposes one method per user-facing action:
   right after the item is written to history (which the step then updates), on
   the caller's thread. The destination and mode are resolved
   per kind, falling back to the default. A folder destination copies or moves
-  the file (unique name on collision; a move updates the item's path). An S3
+  the file (unique name on collision; a move updates the item's path), by way of
+  a hidden `.bugle-sync-*` file beside it and a rename, so a failed copy leaves
+  nothing under the real name. An S3
   destination takes the credentials from the named environment variables, or
   from `access_key` / `secret_key` in its table when those are not both set,
   hand-rolls an AWS SigV4 `Authorization` header with `ring` (HMAC-SHA256,
@@ -627,7 +636,13 @@ says it in a toast and goes on once it is saved (`App::quit_once_saved`). A
 logout, restart or quit from outside, which reaches only `LoopDestroyed`,
 stops and saves a running recording there and waits up to a minute for that
 and for a save under way (`App::finish_recordings`). Quit is refused while a
-markup editor has unsaved annotations or a video export runs. An API
+markup editor has unsaved annotations, a video editor has changes that were not
+exported, or a video export runs. A *Record* chosen while the app's own Stop is
+still saving is held (`App::record_next`) and sent once that is done and any
+waiting settings are in effect; Quit drops it. A recording that lacks something
+it was to have (system audio, a refused microphone) says so in
+`Engine::recording_warning` and `MediaItem::warning`, and the app shows it
+(`recording_view::missing_notice`). An API
 `record_start` meanwhile fails at once with `BugleError::Busy`
 (HTTP 409) rather than waiting or capturing alongside the save. The menu's
 own Record items instead wait for the save before opening the picker
@@ -819,9 +834,12 @@ from the old config. The worker gets the engine with each action. While the
 old engine holds a recording, a save or a capture, or serves the Agent API, the
 swap waits and the window says what for; hotkeys never wait. *Relaunch Bugle*
 starts a shell that waits for this process to end and opens the app again
-(`relaunch.rs`); it is refused, with the reason, during a recording, save,
-capture or export, while an editor has unsaved changes and while the video
-editor is open.
+(`relaunch.rs`), by its bundle identifier when it was moved meanwhile; it is
+refused, with the reason, during a recording, save, capture or export and while
+an editor or video editor has unsaved changes. `--relaunched` makes the new
+process show the welcome view once more after a relaunch from there. Unknown
+keys and a `[sync]` that cannot work are told in a toast at launch and after an
+outside edit (`settings_window::config_problems`).
 
 A shortcut field takes the next key press itself: Bugle's own hotkeys are let
 go meanwhile (`shortcuts.rs`). Clashes are marked with two bindings on the same
@@ -844,6 +862,8 @@ logs to `~/Library/Logs/Bugle/bugle.log` (owner only, 1 MB, one older file
 mistake in the config is logged by its line number, without quoting the line.
 Starting the Agent API from the app with no `[api] token` makes a random one,
 saves it (taking the token out of the file gets a new one at the next start) and offers *Copy Agent API Token* while the API runs (`api_token.rs`).
+The *Agent API running* toast follows `AppEvent::ApiStarted`, sent once the port
+is bound, and is left out when a launch warning is on show.
 
 The settings step of `--smoke-test` (`settings_smoke.rs`) uses a config of its
 own and made-up permission states: it operates the window's controls, checks the
@@ -1139,7 +1159,9 @@ press of a double-click can be chosen too.
 Export checks the request with `EditSource::check`, then runs
 `Engine::edit` on a thread with the window's controls disabled; success
 closes the window and shows the quick-access panel for the new file, and a
-failure re-enables it. The panel's **Edit** button (videos and GIFs) and
+failure re-enables it. Closing the window with changes that were not exported
+(`VideoEditor::has_unsaved`, also `documentEdited`) asks first, in a sheet;
+`bugle_video_editor_close` never asks. The panel's **Edit** button (videos and GIFs) and
 *Edit Latest Recording* (`edit_latest`) open it; `--smoke-test` writes a synthetic
 recording with an event track and two tone bursts as its audio, reads the
 timeline's levels back (`video_editor_waveform`) to check their shape, scale

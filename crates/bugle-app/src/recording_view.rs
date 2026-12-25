@@ -209,6 +209,27 @@ pub fn microphone_notice(access: &str) -> Option<(&'static str, &'static str)> {
     ))
 }
 
+/// The notice for a recording that began without something it was to have:
+/// `access` as for [`microphone_notice`] (empty when no microphone was
+/// wanted), `warning` from `Engine::recording_warning`. A refused microphone
+/// can be in both; it is told once, with the way to allow it.
+pub fn missing_notice(access: &str, warning: Option<&str>) -> Option<(String, String)> {
+    const NO_SYSTEM_AUDIO: &str = "recording without system audio: ";
+    let system_audio = warning.and_then(|w| w.strip_prefix(NO_SYSTEM_AUDIO));
+    match (microphone_notice(access), system_audio, warning) {
+        (Some((_, allow)), Some(why), _) => Some(("Recording without sound".into(), format!("Microphone: {allow}\nSystem audio: {why}"))),
+        (Some((title, allow)), None, _) => Some((title.into(), allow.into())),
+        (None, Some(why), _) => Some(("Recording without system audio".into(), capitalized(why))),
+        (None, None, Some(w)) => Some(("Recording, with something missing".into(), capitalized(w))),
+        (None, None, None) => None,
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// What the user is told about a recording once it is saved: one this app
 /// stopped (*Stop Recording*), or one that stopped by itself and that the app
 /// finalised (`Engine::record_reap`).
@@ -435,6 +456,22 @@ mod tests {
         for access in ["authorized", "not_determined"] {
             assert_eq!(microphone_notice(access), None);
         }
+    }
+
+    #[test]
+    fn what_a_recording_lacks_is_told_once() {
+        let title = |access, warning| missing_notice(access, warning).map(|n| n.0);
+        let system = "recording without system audio: it needs macOS 14 or later";
+        assert_eq!(title("", None), None);
+        assert_eq!(title("authorized", None), None);
+        assert_eq!(missing_notice("", Some(system)), Some(("Recording without system audio".into(), "It needs macOS 14 or later".into())));
+        let refused = "microphone access not granted; recording without microphone";
+        assert_eq!(missing_notice("denied", Some(refused)), missing_notice("denied", None), "the way to allow it, once");
+        let (both, text) = missing_notice("denied", Some(system)).unwrap();
+        assert_eq!(both, "Recording without sound");
+        assert!(text.contains("Microphone") && text.contains("macOS 14"), "{text}");
+        let (_, text) = missing_notice("authorized", Some("no microphone found; recording without microphone")).unwrap();
+        assert!(text.starts_with("No microphone found"), "{text}");
     }
 
     #[test]
