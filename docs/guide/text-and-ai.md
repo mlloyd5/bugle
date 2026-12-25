@@ -251,6 +251,6 @@ With a provider on your Mac, all of this stays on your Mac. An online provider r
 | `unknown provider` | The name after `--provider`, or in `[ai]`, is neither built in nor a section in the file. |
 | `does not support transcriber` or `cannot transcribe with model` | This provider cannot turn speech into text. Use [whisper.cpp](#whispercpp). |
 | `the reply hit max_tokens before any text was written` | Raise `max_tokens` of that provider. |
-| `the reply hit max_tokens and is cut off` | The end of the answer is missing. Raise `max_tokens` of that provider. |
+| `the reply hit max_tokens and is cut off` | The end of the answer is missing. Raise `max_tokens` of that provider. For Ollama, raise `num_predict` or `num_ctx` of the model instead. |
 | `has no audio track` | The recording has no sound. |
 | `timed out` | A local model can be slow the first time. Raise `timeout_seconds` of that provider. |

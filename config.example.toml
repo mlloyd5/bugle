@@ -207,8 +207,9 @@ sidecars = true
 # login does not see variables your shell exports, so use api_key there, and
 # keep this file private (chmod 600).
 # ---------------------------------------------------------------------------
-# Every provider below is built in: a file without it still has it, and one with
-# it replaces the built-in one as a whole. Add your own under other names.
+# llama, ollama, whisper, openai and anthropic are built in: a file without one
+# still has it, and a file with one replaces the built-in one as a whole. Add your
+# own under other names.
 [ai]
 default_vision = "llama"
 default_text = "llama"
@@ -222,7 +223,7 @@ model = "default"
 system_prompt = "You describe screenshots precisely. Name the application, the key UI elements, and any visible text. Be concise."
 timeout_seconds = 180
 max_tokens = 1024
-# headers = { "X-Title" = "Bugle" }        # extra HTTP headers, any provider
+# headers = { "X-Title" = "Bugle" }        # extra HTTP headers, for any server
 
 [ai.providers.ollama]
 kind = "ollama"
