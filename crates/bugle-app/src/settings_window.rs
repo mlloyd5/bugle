@@ -232,9 +232,10 @@ impl App {
     }
 
     /// At launch, once the menu is up: the welcome view on a first launch
-    /// and while Screen Recording is missing. Nothing is asked of macOS here;
-    /// its buttons do that.
-    pub(crate) fn welcome_at_launch(&mut self, first: bool) {
+    /// and while Screen Recording is missing, and once more after a relaunch
+    /// from it (`relaunched`), where it says that Bugle is ready. Nothing is
+    /// asked of macOS here; its buttons do that.
+    pub(crate) fn welcome_at_launch(&mut self, first: bool, relaunched: bool) {
         if first {
             // Not a failure worth a word: the view then shows once more.
             let marker = welcome_marker(&self.engine.config);
@@ -242,6 +243,8 @@ impl App {
             self.show_welcome(Welcome::First);
         } else if !bugle_platform::screen_access_preflight() {
             tracing::warn!("Screen Recording permission not granted");
+            self.show_welcome(Welcome::ScreenRecording);
+        } else if relaunched {
             self.show_welcome(Welcome::ScreenRecording);
         }
     }
@@ -619,7 +622,8 @@ impl App {
             return;
         }
         let launch = self.settings.launch.clone();
-        match relaunch::spawn(launch.config.as_deref(), launch.serve || self.api.is_some()) {
+        let from_welcome = self.settings.section == settings::WELCOME;
+        match relaunch::spawn(launch.config.as_deref(), launch.serve || self.api.is_some(), from_welcome) {
             Ok(()) => {
                 tracing::info!("relaunching");
                 self.quit(control_flow);

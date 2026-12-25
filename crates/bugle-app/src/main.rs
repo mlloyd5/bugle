@@ -82,6 +82,10 @@ struct Cli {
     /// path.
     #[arg(long, hide = true, value_name = "SOURCE")]
     edit_video: Option<String>,
+    /// Bugle's own *Relaunch Bugle* in the welcome view opened it: show that
+    /// it worked.
+    #[arg(long, hide = true)]
+    relaunched: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,7 +1341,7 @@ fn main() -> Result<()> {
     app.config_ignored(&config_warnings);
 
     if !cli.smoke_test {
-        app.welcome_at_launch(first_launch);
+        app.welcome_at_launch(first_launch, cli.relaunched);
     }
 
     if let Some(source) = cli.annotate.clone() {

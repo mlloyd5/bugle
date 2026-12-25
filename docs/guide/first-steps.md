@@ -10,7 +10,7 @@ The first time you open Bugle, a window with the heading **Welcome to Bugle** ap
 2. In System Settings, turn on **Bugle** in the list **Screen & System Audio Recording**. Older versions of macOS call the list **Screen Recording**.
 3. Go back to the welcome window and click **Relaunch Bugle**. macOS applies the change only after Bugle restarts.
 
-The welcome window does not come back after that. Bugle is ready and waits in the menu bar. If the window does come back, the permission is still missing: repeat the steps.
+Bugle opens again with the window **Bugle is ready**, which shows where to find it and the main shortcuts. Close it when you have read it; it does not come back. If the window still asks for **Screen Recording**, the permission is missing: repeat the steps.
 
 The other permissions can wait:
 
