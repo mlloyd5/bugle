@@ -56,7 +56,7 @@ A provider in this list does nothing until you use it. The first three work only
 
 `bugle providers` prints the list. `bugle providers --json` also says for each one whether its settings are complete (`ready`) and, if not, what is missing (`reason`). It does not contact the provider.
 
-> The `[ai]` section is all or nothing. If you write a config file by hand and it has any `[ai]` table, Bugle uses only the providers in the file. Start from a complete file, as **Edit Config File…** creates it. See [AI providers](config.md#ai-providers).
+These five are there even if your config file does not list them. A provider in the file with one of these names replaces the built-in one completely, so it needs all its keys. See [AI providers](config.md#ai-providers).
 
 ## Use a model on your Mac
 
@@ -80,7 +80,7 @@ With a local model, nothing leaves your Mac and there is no charge. You install 
    default_transcriber = "whisper"
    ```
 
-   These lines are already in the file. Change the names, do not add a second `[ai]` section.
+   A file that Bugle created already has these lines. Change the names there, do not add a second `[ai]` section.
 
 4. Try it:
 
@@ -129,7 +129,7 @@ You need an account with the company and an API key. The company charges you for
    api_key = "your key"
    ```
 
-   For Anthropic, the section is `[ai.providers.anthropic]`. Leave the other lines as they are.
+   For Anthropic, the section is `[ai.providers.anthropic]`. Leave the other lines as they are. If your file has no such section, copy the values of `kind`, `base_url`, `model` and `max_tokens` from the [table](config.md#providers-that-are-already-there) as well.
 
 4. To use this provider without naming it each time, change the defaults in `[ai]`:
 
@@ -183,7 +183,7 @@ For a recording or a GIF, Bugle sends up to four frames, spread over its length.
 bugle ask "Write a friendly reply that says the report comes on Friday"
 ```
 
-`bugle ask` sends your text and the provider's `system_prompt`, never a picture. The `llama` provider has a `system_prompt` about describing screenshots. If it gets in the way, give another one with `--system "…"`. Each question stands alone: the model does not remember the one before.
+`bugle ask` sends your text, never a picture. To tell the model how to answer, add standing instructions with `--system "…"`. The provider's `system_prompt` is only for pictures and is not sent. Each question stands alone: the model does not remember the one before.
 
 ## Transcribe and subtitle a recording
 
@@ -248,7 +248,7 @@ With a provider on your Mac, all of this stays on your Mac. An online provider r
 |---|---|
 | `request failed (is the server running?)` | Start the program on your Mac, or check `base_url`. |
 | `is not ready: missing an API key` | Add `api_key` to the provider in the config file. |
-| `unknown provider` | The name after `--provider`, or in `[ai]`, does not match a section in the file. |
+| `unknown provider` | The name after `--provider`, or in `[ai]`, is neither built in nor a section in the file. |
 | `does not support transcriber` or `cannot transcribe with model` | This provider cannot turn speech into text. Use [whisper.cpp](#whispercpp). |
 | `the reply hit max_tokens before any text was written` | Raise `max_tokens` of that provider. |
 | `has no audio track` | The recording has no sound. |

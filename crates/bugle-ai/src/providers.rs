@@ -183,10 +183,6 @@ impl Provider {
         Ok(rb)
     }
 
-    fn system_prompt<'a>(&'a self, explicit: Option<&'a str>) -> Option<&'a str> {
-        explicit.or(self.cfg.system_prompt.as_deref())
-    }
-
     // ---- OpenAI-compatible -------------------------------------------------
 
     async fn openai_chat(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<String> {
@@ -196,7 +192,7 @@ impl Provider {
             content.push(json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{b64}", img.mime)}}));
         }
         let mut messages = vec![];
-        if let Some(s) = self.system_prompt(system) {
+        if let Some(s) = system {
             messages.push(json!({"role": "system", "content": s}));
         }
         messages.push(json!({"role": "user", "content": content}));
@@ -280,7 +276,7 @@ impl Provider {
             "max_tokens": self.cfg.max_tokens,
             "messages": [{"role": "user", "content": content}],
         });
-        if let Some(s) = self.system_prompt(system) {
+        if let Some(s) = system {
             body["system"] = json!(s);
         }
         let key = self
@@ -315,7 +311,7 @@ impl Provider {
 
     async fn ollama_chat(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<String> {
         let mut messages = vec![];
-        if let Some(s) = self.system_prompt(system) {
+        if let Some(s) = system {
             messages.push(json!({"role": "system", "content": s}));
         }
         let imgs: Vec<String> = images.iter().map(|i| base64::engine::general_purpose::STANDARD.encode(&i.bytes)).collect();
@@ -398,6 +394,7 @@ impl Provider {
 #[async_trait]
 impl VisionModel for Provider {
     async fn describe(&self, images: &[ImageInput], prompt: &str, system: Option<&str>) -> Result<String> {
+        let system = system.or(self.cfg.system_prompt.as_deref());
         match self.kind_or_err()? {
             Kind::OpenAi => self.openai_chat(images, prompt, system).await,
             Kind::Anthropic => self.anthropic_messages(images, prompt, system).await,
@@ -677,7 +674,7 @@ mod tests {
         assert!(!c.supports(Role::Text));
         assert!(provider(ProviderConfig { kind: "bogus".into(), ..Default::default() }).not_ready_reason().is_some());
 
-        let mut cfg = bugle_core::config::AiConfig::default();
+        let mut cfg = bugle_core::config::AiConfig { providers: Default::default(), ..Default::default() };
         cfg.providers.insert("o".into(), ProviderConfig { kind: "ollama".into(), ..Default::default() });
         cfg.providers.insert("w".into(), ProviderConfig { kind: "whisper".into(), base_url: Some("http://x".into()), ..Default::default() });
         cfg.default_vision = Some("o".into());
@@ -797,6 +794,48 @@ mod tests {
         assert!(p.complete("refuse", None).await.unwrap_err().to_string().contains("refused"));
         let e = p.complete("boom", None).await.unwrap_err().to_string();
         assert!(e.contains("HTTP 400") && e.ends_with('…'), "{e}");
+    }
+
+    /// The configured system prompt is about pictures (the built-in one of
+    /// `llama` says "You describe screenshots"): a text question goes without.
+    #[tokio::test]
+    async fn the_configured_system_prompt_is_for_images() {
+        // Answers with the system prompt it was sent.
+        let app = axum::Router::new()
+            .route(
+                "/chat/completions",
+                post(|axum::Json(b): axum::Json<Value>| async move {
+                    let system = b["messages"][0]["role"].as_str().filter(|r| *r == "system").and(b["messages"][0]["content"].as_str());
+                    axum::Json(json!({"choices":[{"message":{"content": system.unwrap_or("none")}}]}))
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(|axum::Json(b): axum::Json<Value>| async move { axum::Json(json!({"content":[{"type":"text","text": b["system"].as_str().unwrap_or("none")}]})) }),
+            )
+            .route(
+                "/api/chat",
+                post(|axum::Json(b): axum::Json<Value>| async move {
+                    let system = b["messages"][0]["role"].as_str().filter(|r| *r == "system").and(b["messages"][0]["content"].as_str());
+                    axum::Json(json!({"message":{"content": system.unwrap_or("none")}}))
+                }),
+            );
+        let base = serve(app).await;
+        for kind in ["openai", "anthropic", "ollama"] {
+            let p = provider(ProviderConfig {
+                kind: kind.into(),
+                base_url: Some(base.clone()),
+                model: Some("m".into()),
+                api_key: Some("k".into()),
+                system_prompt: Some("pictures".into()),
+                ..Default::default()
+            });
+            assert_eq!(p.complete("hi", None).await.unwrap(), "none", "{kind}");
+            assert_eq!(p.complete("hi", Some("mine")).await.unwrap(), "mine", "{kind}");
+            let img = [ImageInput::png(vec![0])];
+            assert_eq!(p.describe(&img, "hi", None).await.unwrap(), "pictures", "{kind}");
+            assert_eq!(p.describe(&img, "hi", Some("mine")).await.unwrap(), "mine", "{kind}");
+        }
     }
 
     #[test]

@@ -125,7 +125,7 @@ pub enum Cmd {
         /// AI provider to use, by its name in `bugle providers` [default: `default_text` in the config].
         #[arg(long, value_name = "NAME")]
         provider: Option<String>,
-        /// System prompt, instead of the provider's own.
+        /// System prompt: standing instructions for the model. The provider's own is only for images.
         #[arg(long, value_name = "TEXT")]
         system: Option<String>,
     },
@@ -1378,6 +1378,7 @@ mod tests {
         for name in ["llama", "ollama", "whisper", "openai", "anthropic"] {
             let (e, b) = (&example.ai.providers[name], &built_in.ai.providers[name]);
             assert_eq!((&e.kind, &e.base_url, &e.model, &e.api_key_env, e.max_tokens), (&b.kind, &b.base_url, &b.model, &b.api_key_env, b.max_tokens), "{name}");
+            assert_eq!(e.system_prompt, b.system_prompt, "{name}");
         }
     }
 
