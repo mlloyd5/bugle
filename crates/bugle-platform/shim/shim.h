@@ -107,6 +107,9 @@ int32_t bugle_is_main_thread(void);
 #ifdef __OBJC__
 #import <AppKit/AppKit.h>
 void bugle_draw_overlay_hint(NSRect bounds, NSString *text);
+// A new, not yet shown overlay window of class `cls` (selection overlay or
+// window picker) covering `frame`, in global Cocoa coordinates.
+NSWindow *bugle_overlay_window(Class cls, NSRect frame);
 // The newest open markup editor's window, and the video editor's, or nil.
 NSWindow *bugle_markup_editor_front_window(void);
 NSWindow *bugle_video_editor_window(void);
@@ -127,10 +130,13 @@ int32_t bugle_select_rect_active(void);
 void bugle_select_rect_cancel(void);
 void bugle_pin_image_blocking(const uint8_t *png, size_t len, double x, double y, double w, double h, double opacity);
 int32_t bugle_pin_image_show(const uint8_t *png, size_t len, double x, double y, double w, double h, double opacity);
+void bugle_pin_default_size(double px_w, double px_h, double scale, double max_w, double max_h, double *w, double *h);
 /// Close every pin window this process shows; returns how many. Main thread.
 int32_t bugle_pin_close_all(void);
 void bugle_toast_show(const uint8_t *png, size_t len, const char *title, const char *subtitle, const char *open_path,
                       double seconds);
+// Take the toast (one still fading out too) off screen at once. Main thread.
+void bugle_toast_hide(void);
 void bugle_toast_set_capturable(int32_t on);
 // Note a toast's or quick-access panel's window number; the window numbers
 // of all of them so far (up to `cap` into `out`; returns how many there are).
@@ -184,6 +190,10 @@ AVAssetWriter *bugle_recording_writer(NSURL *url, NSError **error);
 // peak, RMS and duration in seconds in `out[3]`; -1 when it cannot be measured.
 int32_t bugle_fixture_audio_level(int32_t format, int32_t channels, int32_t interleaved, const float *samples,
                                   int32_t frames, double rate, double *out);
+// The frame (x, y, w, h, global Cocoa coordinates) a selection or picker
+// overlay for a screen with this frame gets; the window is never shown. Main
+// thread only.
+void bugle_fixture_overlay_frame(double x, double y, double w, double h, double *out);
 // A ScreenCaptureKit recorder handle (as bugle_sck_record_start returns)
 // with no stream and no writer, so tests can drive its delegate without
 // screen recording access. Stopping it fails with "no frames were captured".

@@ -3,9 +3,20 @@
 // object from the CLI and app binaries.
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include "shim.h"
+
+void bugle_fixture_overlay_frame(double x, double y, double w, double h, double *out) {
+    @autoreleasepool {
+        NSRect f = bugle_overlay_window([NSWindow class], NSMakeRect(x, y, w, h)).frame;
+        out[0] = f.origin.x;
+        out[1] = f.origin.y;
+        out[2] = f.size.width;
+        out[3] = f.size.height;
+    }
+}
 
 static char *fixture_error(NSString *fmt, ...) {
     va_list ap;

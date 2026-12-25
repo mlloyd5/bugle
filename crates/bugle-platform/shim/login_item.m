@@ -6,6 +6,7 @@
 // no availability checks are needed (and `@available` would not link; see
 // the note in shim.m).
 
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <string.h>
@@ -14,6 +15,26 @@
 int bugle_running_in_app_bundle(void) {
     NSBundle *b = NSBundle.mainBundle;
     return (b.bundleIdentifier != nil && [b.bundlePath.pathExtension isEqualToString:@"app"]) ? 1 : 0;
+}
+
+/// 1 when another process of this login session runs a copy of this app: the
+/// same bundle identifier and executable name (the `bugle` command inside the
+/// bundle shares the identifier), from any location, launched before this one.
+int bugle_other_copy_running(void) {
+    @autoreleasepool {
+        NSString *ident = NSBundle.mainBundle.bundleIdentifier;
+        if (!ident) return 0;
+        NSRunningApplication *me = NSRunningApplication.currentApplication;
+        NSString *name = NSBundle.mainBundle.executableURL.lastPathComponent;
+        for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:ident]) {
+            if (app.processIdentifier == me.processIdentifier || app.terminated) continue;
+            if (![app.executableURL.lastPathComponent isEqualToString:name]) continue;
+            // Two copies started together must not both give way.
+            if (app.launchDate && me.launchDate && [app.launchDate compare:me.launchDate] == NSOrderedDescending) continue;
+            return 1;
+        }
+        return 0;
+    }
 }
 
 /// SMAppServiceStatus of the main app: 0 not registered, 1 enabled,

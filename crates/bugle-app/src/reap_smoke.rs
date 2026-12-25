@@ -34,7 +34,7 @@
 
 use crate::quick_access::QuickEvent;
 use crate::recording_view::{self, STOPPED_EARLY_TITLE};
-use crate::{meter_smoke, smoke_shots, Action, AppEvent, Notice, Proxy};
+use crate::{meter_smoke, smoke_shots, Action, AppEvent, Proxy};
 use bugle_core::{CaptureTarget, MediaKind, RecordRequest, RecordingFormat, RecordingState, Rect};
 use bugle_engine::Engine;
 use std::collections::HashSet;
@@ -43,9 +43,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Case 1's `max_seconds`: long enough for the *Recording video* toast the
-/// start shows (3 s) to be gone before the notice comes.
-const SAVED_AFTER_S: f64 = 3.5;
+/// Case 1's `max_seconds`.
+const SAVED_AFTER_S: f64 = 1.5;
 /// Case 2's `max_seconds`, in case the capture failure never comes.
 const FAIL_BY_S: f64 = 15.0;
 /// How long case 2 records before its capture fails.
@@ -375,23 +374,12 @@ fn saved_case(engine: &Engine, proxy: &Proxy, quick: bool, out: &Path) -> Result
     let status = engine.record_start(&request(RecordingFormat::Mp4, SAVED_AFTER_S, out)?).map_err(|e| format!("could not start the recording: {e:#}"))?;
     let t0 = Instant::now();
     // What the worker sends once *Record Video* started a recording: the app
-    // takes it as its own, then shows the *Recording video* toast.
+    // takes it as its own, and shows no notice.
     let Some(own) = recording_view::OwnRecording::of(&status) else {
         return Err(format!("the start returned no recording ({status:?})"));
     };
-    let toasts = smoke_shots::toast_ids();
     proxy.send(AppEvent::RecordStarted(own));
-    proxy.send(AppEvent::Done(
-        Action::RecordVideo,
-        Ok(Some(Notice {
-            title: "Recording video".into(),
-            subtitle: status.output.as_deref().map(|p| crate::file_name(Path::new(p))).unwrap_or_default(),
-            thumb: None,
-            open: None,
-        })),
-    ));
-    // Its toast is not the notice looked for.
-    wait_for(Duration::from_secs(2), || !smoke_shots::toast_ids().is_subset(&toasts));
+    proxy.send(AppEvent::Done(Action::RecordVideo, Ok(None)));
     let before = smoke_shots::toast_ids();
     let Some(told) = next_told(seen, Duration::from_secs_f64(SAVED_AFTER_S) + SHOW_TIMEOUT) else {
         return Err(format!("no notice within {:.1}s of the start (record state {:?})", t0.elapsed().as_secs_f64(), engine.record_status().state));

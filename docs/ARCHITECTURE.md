@@ -68,18 +68,18 @@ A C ABI over an Objective-C shim (`shim/shim.m`, compiled by `build.rs` with the
 | Function | Framework call |
 |---|---|
 | `capture_display/area/window` | `SCShareableContent` + `SCScreenshotManager`, fallback `CGDisplayCreateImage` / `CGWindowListCreateImage` |
-| `windows`, `displays` | `CGWindowListCopyWindowInfo`, `CGGetActiveDisplayList` |
+| `windows`, `displays` | `CGWindowListCopyWindowInfo`, `CGGetActiveDisplayList`; a display's scale is its mode's pixel width over its point width (`CGDisplayModeGetPixelWidth`, `CGDisplayModeGetWidth`) |
 | `ocr` | `VNRecognizeTextRequest` (accurate, `usesLanguageCorrection`, `recognitionLanguages`, auto-detect) |
 | `register_translation` | `VNTranslationalImageRegistrationRequest` via `VNSequenceRequestHandler` |
 | `post_scroll`, `cursor_position` | `CGEventCreateScrollWheelEvent`, `CGEventPost` |
 | `mouse_buttons` | `CGEventSourceButtonState` (session state; no permission, nothing posted) |
 | `host_time_now`, `SckRecorder::session_start`, `window_frame`, `child_exited` | `CMClockGetHostTimeClock`; the stream recorder's writer session start; `CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow)`; `waitid(WEXITED \| WNOHANG \| WNOWAIT)` (does not reap) |
 | `SequentialFrameReader`, `mux_audio` | `AVAssetReader` over a time range (BGRA, presentation order); `AVMutableComposition` (rendered video + source audio range) → passthrough `AVAssetExportSession` |
-| `select_rect_blocking`, `select_rect_begin`/`_cancel` | borderless `NSWindow` per screen, dim fill, crosshair, size label; blocking (`[NSApp run]`) or callback-based for a host with its own run loop |
+| `select_rect_blocking`, `select_rect_begin`/`_cancel` | borderless `NSWindow` per screen, dim fill, crosshair, size label; blocking (`[NSApp run]`) or callback-based for a host with its own run loop. `bugle_overlay_window` makes these windows and the picker's from the screen's global frame (`tests/overlay_frames.rs` checks the frames without a second display) |
 | `window_pick_begin`/`_highlight`/`_cancel`/`_switch` (`shim/picker.m`) | see-through `NSWindow` per screen with an always-active `NSTrackingArea`; reports pointer moves and the final click/Esc/Space/timeout through a C callback and draws whatever rect the host hands back |
 | `select_rect_begin_ex`, `select_rect_switch` | the selection overlay with an optional timeout and a Space "switch" result (not while dragging); a switch from either overlay leaves Bugle active so the other can open at once |
-| `pin_image_blocking`, `pin_image_show`, `pin_close_all` | floating borderless window, drag/resize/close; blocking or fire-and-forget; close every open pin |
-| `toast_show` | non-activating `NSPanel` with `NSVisualEffectView`, thumbnail + two lines, fades out |
+| `pin_image_blocking`, `pin_image_show`, `pin_close_all` | floating borderless window, drag/resize/close; blocking or fire-and-forget; close every open pin. Without a given size: the image's pixels over the screen's scale, made smaller to fit the screen |
+| `toast_show`, `toast_hide` | non-activating `NSPanel` with `NSVisualEffectView`, thumbnail + two lines, fades out; taken down at once before a capture or recording |
 | `editor_open` (`shim/editor.m`) | markup editor windows, several at once, each named by the `EditorId` `editor_open` returns: toolbar with pull-down menus, canvas in an `NSScrollView` (fit, zoom stops, pinch, ⌘+/⌘−/⌘1/⌘0), multi-line label text field, unsaved-changes sheet; reports input in edited-image pixels through a callback and draws the image (told where the edited image's origin lies in it), overlay primitives and menus it is handed |
 | `video_editor_open` (`shim/video_editor.m`) | video editor window: `NSImageView` preview, a timeline view (audio waveform, kept range, in/out handles, struck-out cuts and the cut being marked, playhead, click markers; drags move locally until Rust answers, a click (not a drag) snaps the playhead onto a marker), control bar (play, Set In/Out, Cut/Restore, zoom, click-zoom and preset pop-ups, smoothing check box, Export); reports input as times in seconds through a callback and shows the frame, control state, markers and waveform it is handed (the waveform and the track's place can be read back, for the smoke test) |
 | `panel_show` (`shim/panel.m`) | quick-access panels: non-activating, never-key `NSPanel`s, thumbnail, title, a subtitle on one line or wrapped onto two (a long file name keeps its extension; a line break in it sets a message apart from a detail: the message is never cut in the middle, only at its end when two lines are not enough, and the detail is cut or left out first), buttons, close, each named by an id the caller picks; several stack in the corner (newest nearest it) and close up when one goes; `panel_hide_all` / `panel_show_all` take them off screen during a capture; reports clicks through a callback |
@@ -456,7 +456,10 @@ record start`) use; off the main thread it refuses with `NoUiHost`.
 The menu-bar app. `tao` owns the main thread and the AppKit run loop (activation
 policy *accessory*, so no Dock icon); `tray-icon`/`muda` build the `NSStatusItem`
 and its `NSMenu`; `global-hotkey` registers Carbon `RegisterEventHotKey` bindings
-from `[hotkeys]`. One table (`commands::MENU`) lists every menu row; the menu is
+from `[hotkeys]`. A second copy of the bundle, from wherever it runs, says that
+Bugle is already running and ends (`instance.rs`; the smoke test and unbundled
+binaries skip this); opening the running copy again shows where its icon is
+(`Event::Reopen`). One table (`commands::MENU`) lists every menu row; the menu is
 built by walking it and `[hotkeys]` keys are resolved against its names, so every
 item is bindable and the two cannot drift. Unknown keys, unparsable or duplicate
 combinations and bindings the OS refuses are logged, summarised in one toast and
@@ -505,7 +508,8 @@ Engine actions run on one worker thread so the menu never blocks; when an action
 needs the crosshair overlay or a pin window, the engine's `UiHost` (implemented
 here) sends a request to the main thread and blocks the worker on a channel until
 the overlay calls back. The agent API can be started from the menu on a tokio
-runtime thread (`http::serve_with_shutdown`) and shares the same `Engine`, so API
+runtime thread (`http::serve_with_shutdown`; each start is numbered, so an old
+server that ends late does not take a new one down) and shares the same `Engine`, so API
 callers get the in-app overlay too. Feedback is a transient toast (`toast_show`)
 plus the shutter sound; the status item title shows `● m:ss` while recording,
 in the system font with monospaced digits (`status_item_mono_digits`, which
@@ -616,16 +620,22 @@ the app finalises it on a short-lived thread with `Engine::record_reap`,
 which announces it like a stop, and the next `record_stop` still returns
 its media record, or its finalisation error unchanged (typed, so the API
 maps it as for a failed stop), until another recording starts, for up to
-10 minutes. Quitting while a reap is still writing the file waits for it.
-(`Engine::recording_finishing` is true for any recording that has left the
-recorder but is not saved, added to history and synced yet, however it was
-stopped.) An API `record_start` meanwhile fails at once with `BugleError::Busy`
+10 minutes. `Engine::recording_finishing` is true for any recording that has
+left the recorder but is not saved, added to history and synced yet, however
+it was stopped. Quitting while that (or a reap's `recording_saving`) is so
+says it in a toast and goes on once it is saved (`App::quit_once_saved`). A
+logout, restart or quit from outside, which reaches only `LoopDestroyed`,
+stops and saves a running recording there and waits up to a minute for that
+and for a save under way (`App::finish_recordings`). Quit is refused while a
+markup editor has unsaved annotations or a video export runs. An API
+`record_start` meanwhile fails at once with `BugleError::Busy`
 (HTTP 409) rather than waiting or capturing alongside the save. The menu's
 own Record items instead wait for the save before opening the picker
 (`Engine::wait_for_recording_save`) and start with
 `Engine::record_start_after_save`, so a selection is never discarded.
-While the engine saves (`Engine::recording_saving`; its status reads idle
-meanwhile) `recording_view::view` shows *Saving…* as the status item's title
+While the engine saves a recording, stopped by the user or by itself
+(`Engine::recording_finishing`, `Engine::recording_saving`; its status reads
+idle meanwhile) `recording_view::view` shows *Saving…* as the status item's title
 and *Saving the previous recording…* in the disabled Stop entry; once a
 Record waits for that save (the app's `record_running`, set when it hands a
 Record to the worker and cleared on its `Done`, whether it started, failed or
@@ -681,7 +691,7 @@ The "reap notices" step after it (`reap_smoke.rs`) makes the three notices
 show, each checked against what `App::on_reaped` notes it showed (how, title
 and subtitle) and found on screen (a window of the panel or toast that was
 not on screen before the case; a hidden panel is not), then closed or waited
-out: *Recording saved (Ns)* for the app's own recording (a 3.5 s
+out: *Recording saved (Ns)* for the app's own recording (a 1.5 s
 `max_seconds` recording that the step then reports as started by the worker,
 with the `RecordStarted` and `Done` the worker sends after *Record Video*; the app's own
 recordings stop by themselves only at a GIF's cap, which takes ten minutes);
@@ -707,12 +717,24 @@ until no toast or panel of the app is on screen, failing the run if one is
 still there after 7 s, rather than leaving them up for their timeout. The
 reap-notice step takes its own notices down (each panel closed, each toast
 waited out, the last one too), so the pictures of the *Open at Login* step
-after it show none.
+after it show none. The run ends by quitting while a recording's save is held
+(`saving_smoke::quit_while_saving`): the app must still be there 1.5 s later,
+quit by itself once the save is let go, and leave a readable movie
+(`saving_smoke::on_exit`, which removes it).
+A Record that started shows no notice (the status item counts, and the notice
+could be in the picture), unless `[recordings] microphone` is on and macOS
+refuses the microphone (`recording_view::microphone_notice`). A command dropped
+because the worker is busy gets a toast (`recording_view::busy_note`), except
+right after the first press, during a scrolling capture and while a recording
+starts.
 When the process runs from `Bugle.app`, an *Open at Login* check item
 (`login.rs`) registers the bundle with `SMAppService`. Its check mark is
 re-read on the periodic tick (every 5 s) and set only for an enabled item; a
 pending approval is shown in the title, and clicking it then opens System
-Settings → Login Items. The smoke test's last step (`login_smoke.rs`) registers and
+Settings → Login Items. From a disk image or a translocated path
+(`login_item::in_temporary_location`) a click only asks to move the app
+first, since the login item would point there. The smoke test's last step
+before it quits (`login_smoke.rs`) registers and
 unregisters it, only with `BUGLE_SMOKE_LOGIN_ITEM=1` (set by the `smoke-vm`
 guest script), only in a virtual machine (`login_item::virtual_machine`,
 `sysctl kern.hv_vmm_present`; never on a physical Mac, even with the variable

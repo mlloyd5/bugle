@@ -151,6 +151,18 @@ int32_t bugle_microphone_access(void) {
 // Displays & windows
 // ---------------------------------------------------------------------------
 
+/// Pixels per point of a display's current mode. Not CGDisplayPixelsWide over
+/// the bounds: that reads the width in points in a HiDPI mode, so 1.0 on
+/// Retina. Both numbers come from the mode, which a rotated display's bounds
+/// (width and height swapped) need not match.
+static double display_scale(CGDirectDisplayID display) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (!mode) return 1.0;
+    size_t points = CGDisplayModeGetWidth(mode), pixels = CGDisplayModeGetPixelWidth(mode);
+    CGDisplayModeRelease(mode);
+    return points > 0 && pixels > 0 ? (double)pixels / (double)points : 1.0;
+}
+
 int32_t bugle_list_displays(bugle_display_t *out, int32_t max) {
     CGDirectDisplayID ids[32];
     uint32_t n = 0;
@@ -158,11 +170,10 @@ int32_t bugle_list_displays(bugle_display_t *out, int32_t max) {
     int32_t count = 0;
     for (uint32_t i = 0; i < n && count < max; i++) {
         CGRect b = CGDisplayBounds(ids[i]);
-        size_t px = CGDisplayPixelsWide(ids[i]);
         bugle_display_t d;
         d.id = ids[i];
         d.x = b.origin.x; d.y = b.origin.y; d.w = b.size.width; d.h = b.size.height;
-        d.scale = b.size.width > 0 ? (double)px / b.size.width : 1.0;
+        d.scale = display_scale(ids[i]);
         d.is_main = CGDisplayIsMain(ids[i]) ? 1 : 0;
         out[count++] = d;
     }
@@ -745,6 +756,25 @@ static BugleSelectSession *g_select_session = nil;
 - (BOOL)canBecomeMainWindow { return YES; }
 @end
 
+NSWindow *bugle_overlay_window(Class cls, NSRect frame) {
+    // `frame` is global, as -[NSScreen frame] is. The initializer with a
+    // `screen:` argument would take it relative to that screen and add the
+    // screen's origin again: off every display but the primary.
+    NSWindow *win = [[cls alloc] initWithContentRect:frame
+                                           styleMask:NSWindowStyleMaskBorderless
+                                             backing:NSBackingStoreBuffered
+                                               defer:NO];
+    win.releasedWhenClosed = NO;
+    win.level = NSScreenSaverWindowLevel;
+    win.backgroundColor = [NSColor clearColor];
+    win.opaque = NO;
+    win.hasShadow = NO;
+    win.ignoresMouseEvents = NO;
+    win.acceptsMouseMovedEvents = YES;
+    win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    return win;
+}
+
 @implementation BugleSelectSession
 /// Cancel after `seconds`, but never in the middle of a drag: a drag in
 /// progress pushes the timeout back a few seconds at a time.
@@ -797,19 +827,7 @@ static BOOL select_begin(BugleSelectCompletion completion, BOOL allowSwitch, dou
     session.completion = completion;
     session.allowSwitch = allowSwitch;
     for (NSScreen *screen in [NSScreen screens]) {
-        BugleOverlayWindow *win = [[BugleOverlayWindow alloc] initWithContentRect:screen.frame
-                                                                        styleMask:NSWindowStyleMaskBorderless
-                                                                          backing:NSBackingStoreBuffered
-                                                                            defer:NO
-                                                                           screen:screen];
-        win.releasedWhenClosed = NO;
-        win.level = NSScreenSaverWindowLevel;
-        win.backgroundColor = [NSColor clearColor];
-        win.opaque = NO;
-        win.hasShadow = NO;
-        win.ignoresMouseEvents = NO;
-        win.acceptsMouseMovedEvents = YES;
-        win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        NSWindow *win = bugle_overlay_window([BugleOverlayWindow class], screen.frame);
         BugleSelectView *v = [[BugleSelectView alloc] initWithFrame:win.contentView.bounds];
         v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         v.session = session;
@@ -990,6 +1008,22 @@ static NSMutableArray<NSWindow *> *g_pins = nil;
 }
 @end
 
+/// The gap a pin placed by default keeps to the edges of the screen.
+static const CGFloat kPinMargin = 24;
+
+// The size in points a `px_w`×`px_h` image is pinned at when the caller gives
+// none: its size on a screen of `scale` pixels per point, made smaller in
+// proportion when that is more than `max_w`×`max_h`.
+void bugle_pin_default_size(double px_w, double px_h, double scale, double max_w, double max_h, double *w, double *h) {
+    if (!(scale > 0)) scale = 1;
+    *w = px_w / scale;
+    *h = px_h / scale;
+    if (!(*w > 0 && *h > 0 && max_w > 0 && max_h > 0)) return;
+    double fit = MIN(1.0, MIN(max_w / *w, max_h / *h));
+    *w *= fit;
+    *h *= fit;
+}
+
 static BuglePinView *pin_show(const uint8_t *png, size_t len, double x, double y, double w, double h, double opacity) {
     NSApplication *app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -997,15 +1031,19 @@ static BuglePinView *pin_show(const uint8_t *png, size_t len, double x, double y
     if (!img) return nil;
     if (!g_pins) g_pins = [NSMutableArray array];
     CGFloat primaryH = [NSScreen screens].firstObject.frame.size.height;
+    NSScreen *screen = [NSScreen mainScreen];
+    NSRect vf = screen.visibleFrame;
     if (w <= 0 || h <= 0) {
-        NSSize s = img.size;
-        w = s.width;
-        h = s.height;
+        // Captures are saved in pixels, without a resolution, so the image's
+        // own size is twice what was on a Retina screen.
+        NSImageRep *rep = img.representations.firstObject;
+        NSSize s = rep.pixelsWide > 0 && rep.pixelsHigh > 0 ? NSMakeSize(rep.pixelsWide, rep.pixelsHigh) : img.size;
+        bugle_pin_default_size(s.width, s.height, screen.backingScaleFactor, vf.size.width - 2 * kPinMargin,
+                               vf.size.height - 2 * kPinMargin, &w, &h);
     }
     if (x < 0 || y < 0) {
-        NSRect vf = [NSScreen mainScreen].visibleFrame;
-        x = NSMaxX(vf) - w - 24;
-        y = primaryH - NSMaxY(vf) + 24;
+        x = NSMaxX(vf) - w - kPinMargin;
+        y = primaryH - NSMaxY(vf) + kPinMargin;
     }
     NSRect frame = NSMakeRect(x, primaryH - y - h, w, h);
     BugleOverlayWindow *win = [[BugleOverlayWindow alloc] initWithContentRect:frame
@@ -1073,6 +1111,8 @@ int32_t bugle_pin_close_all(void) {
 
 static NSPanel *g_toast = nil;
 static NSTimer *g_toast_timer = nil;
+/// The last toast that timed out, while it fades.
+static NSPanel *g_toast_fading = nil;
 
 @interface BugleToastView : NSVisualEffectView
 @property(nonatomic, copy) NSString *openPath;
@@ -1095,12 +1135,23 @@ static void toast_dismiss(void) {
     g_toast = nil;
     g_toast_timer = nil;
     if (!p) return;
+    g_toast_fading = p;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
         ctx.duration = 0.25;
         [p.animator setAlphaValue:0.0];
     } completionHandler:^{
         [p orderOut:nil];
+        if (g_toast_fading == p) g_toast_fading = nil;
     }];
+}
+
+void bugle_toast_hide(void) {
+    [g_toast_timer invalidate];
+    g_toast_timer = nil;
+    [g_toast orderOut:nil];
+    g_toast = nil;
+    [g_toast_fading orderOut:nil];
+    g_toast_fading = nil;
 }
 
 // Toasts and quick-access panels (panel.m) stay out of screen captures

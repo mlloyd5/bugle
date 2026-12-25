@@ -16,6 +16,7 @@ pub const MENU_ID: &str = "login_item";
 pub const TITLE: &str = "Open at Login";
 pub const TITLE_NEEDS_APPROVAL: &str = "Open at Login (needs approval)";
 const APPROVAL_HINT: &str = "Allow Bugle in System Settings → General → Login Items";
+const MOVE_HINT: &str = "Open at Login: move Bugle to your Applications folder first, then open it from there";
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
 pub struct LoginMenu {
@@ -45,11 +46,17 @@ impl LoginMenu {
 
     /// Acts on a click: unregister when enabled, send the user to System
     /// Settings when approval is pending, register otherwise. Returns a hint
-    /// to show when the user still has to approve the item.
+    /// to show when the user still has to approve the item, or to move the
+    /// app before it can be registered.
     pub fn toggle(&mut self) -> Result<Option<String>> {
         let result = match login_item::status() {
             LoginItemStatus::Enabled => login_item::set_enabled(false).map(|_| None),
             LoginItemStatus::RequiresApproval => Ok(Some(())),
+            // The login item would point there after the disk image is gone.
+            _ if login_item::in_temporary_location() => {
+                self.sync();
+                return Ok(Some(MOVE_HINT.to_string()));
+            }
             _ => match login_item::set_enabled(true) {
                 Ok(LoginItemStatus::RequiresApproval) => Ok(Some(())),
                 Ok(_) => Ok(None),

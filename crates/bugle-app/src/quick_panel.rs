@@ -70,6 +70,8 @@ impl App {
         }
         self.quick.hide(Instant::now());
         bugle_platform::panel_hide_all();
+        // An earlier notice too; it does not come back.
+        bugle_platform::toast_hide();
     }
 
     /// An action finished: bring back the panels hidden for it, unless a
