@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::media_item::MediaKind;
 use crate::spec::ImageFormat;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub general: GeneralConfig,
@@ -198,23 +198,6 @@ impl Default for ProviderConfig {
             command: vec![],
             system_prompt: None,
             max_tokens: 1024,
-        }
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            screenshots: ScreenshotConfig::default(),
-            recordings: RecordingConfig::default(),
-            ocr: OcrConfig::default(),
-            markup: MarkupConfig::default(),
-            api: ApiConfig::default(),
-            ai: AiConfig::default(),
-            hotkeys: HotkeyConfig::default(),
-            sync: SyncConfig::default(),
-            quick_access: QuickAccessConfig::default(),
         }
     }
 }

@@ -899,9 +899,9 @@ impl Engine {
                     if let Some(s) = req.max_seconds {
                         cmd.arg("-V").arg(format!("{}", s.max(1.0) as u64));
                     }
-                    if reserved.is_some() {
-                        // It writes a file of its own; the stream recorder
-                        // clears the name itself.
+                    if reserved.is_some() && !wants_mp4 {
+                        // It creates this file itself. (An MP4 is exported
+                        // over the reserved name when the recording stops.)
                         let _ = std::fs::remove_file(&output);
                     }
                     cmd.arg(&tmp_mov);
