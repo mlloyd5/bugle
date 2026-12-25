@@ -758,7 +758,8 @@ NSWindow *bugle_settings_window(void) { return g_settings.window; }
 /// Whether any window of the app shows unsaved changes (the dot in its
 /// close button). Main thread only.
 int32_t bugle_unsaved_window(void) {
-    for (NSWindow *w in NSApp.windows) if (w.isVisible && w.isDocumentEdited) return 1;
+    // A window in the Dock does not count as visible.
+    for (NSWindow *w in NSApp.windows) if ((w.isVisible || w.isMiniaturized) && w.isDocumentEdited) return 1;
     return 0;
 }
 
