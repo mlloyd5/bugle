@@ -177,6 +177,9 @@ pub struct OcrResult {
     pub text: String,
     pub lines: Vec<OcrLine>,
     pub engine: String,
+    /// An AI provider's answer hit its token limit: the end is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Scrolling capture request.
@@ -379,6 +382,9 @@ pub struct DescribeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DescribeResult {
     pub description: String,
+    /// The answer hit the provider's token limit: its end is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     pub provider: String,
     pub model: String,
     #[serde(default)]

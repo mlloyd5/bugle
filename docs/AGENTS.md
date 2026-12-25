@@ -243,8 +243,8 @@ curl -s -H "$H" $U/media/latest/file -o annotated.png
 | `capture` | `target` (default: the main display), `delay` (seconds), `format` (png/jpeg/webp/tiff), `quality` (1-100, JPEG only), `copy`, `output`, `label`, `shadow`, `hide_cursor` (default true), `inline_image` (default true), `max_edge` | `media`, `rect`, `window` (or null) + image |
 | `list_displays` | – | list of displays |
 | `list_windows` | `all` (also off-screen and system windows) | list of windows, front-most first |
-| `ocr` | `source`, `languages` (list of codes such as `en-US`), `fast`, `region` (rect in pixels), `engine` (`vision` or a provider name) | `media_id`, `text`, `lines` (`[{text, bbox, confidence}]`; empty with an AI provider), `engine` |
-| `describe` | `source`, `prompt`, `provider`, `with_ocr` (images only) | `description`, `provider`, `model`, `ocr` (or null) |
+| `ocr` | `source`, `languages` (list of codes such as `en-US`), `fast`, `region` (rect in pixels), `engine` (`vision` or a provider name) | `media_id`, `text`, `lines` (`[{text, bbox, confidence}]`; empty with an AI provider), `engine`, `truncated`? |
+| `describe` | `source`, `prompt`, `provider`, `with_ocr` (images only) | `description`, `provider`, `model`, `ocr` (or null), `truncated`? |
 | `annotate` | `annotation` (required), `source`, `output`, `copy`, `inline_image` (default true), `max_edge` | `media` + image |
 | `annotate_schema` | – | example document |
 | `scroll_capture` | `rect` (required, screen points), `max_frames` (default 40, clamped to 2..500), `step_lines` (default -8, negative = down, at most 100 either way, not 0), `settle_ms` (default 350, clamped to 50..5000), `horizontal`, `format`, `quality`, `copy`, `label`, `output`, `inline_image` (default false), `max_edge` | `media`, `stats` (`frames`, `stitched_pixels`, `stopped_reason`) |
@@ -254,7 +254,7 @@ curl -s -H "$H" $U/media/latest/file -o annotated.png
 | `transcribe` | `source`, `provider`, `language` (such as `en`) | `media_id`, `transcript` (`language`, `text`, `segments` `[{start, end, text}]`, `provider`), `srt` |
 | `subtitles` | `source`, `format` (srt/vtt, default srt), `provider`, `language`, `output` | `media_id`, `path`, `segments` (a count), `text` |
 | `edit_video` | see [Editing video](#editing-video) | `media` |
-| `complete` | `prompt` (required), `provider`, `system` | `text` |
+| `complete` | `prompt` (required), `provider`, `system` | `text`, `truncated`? |
 | `history` | `limit` (default 20) | list of media, newest first; items whose file was deleted are hidden, not removed |
 | `history_prune` | `dry_run` | `pruned` (media removed, or that would be), `dry_run`; files are never touched |
 | `get_media` | `source`, `inline_image` (default true), `max_edge` | the media record + image for images |
@@ -650,8 +650,10 @@ These come as a 500 although the caller can do something about them, so look at 
 
 `DELETE /v1/media/{id}` with an unknown id is a 200 with `"deleted": false`.
 
-A text answer that a provider cut off at `max_tokens` is returned as a success. Only the
-server's log says so.
+A text answer that a provider cut off at its `max_tokens` is a success, with
+`"truncated": true` beside the text (`complete`, `describe`, and `ocr` with a provider).
+The field is missing for a complete answer. An answer that was cut off before any text is
+an error.
 
 ## Security
 

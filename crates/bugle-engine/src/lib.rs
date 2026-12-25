@@ -15,7 +15,7 @@ pub mod stitch;
 pub mod sync;
 
 use anyhow::{anyhow, bail, Context, Result};
-use bugle_ai::{ImageInput, Registry, Role, TextModel, Transcriber, VisionModel};
+use bugle_ai::{ImageInput, Registry, Reply, Role, TextModel, Transcriber, VisionModel};
 use bugle_markup::{Annotation, Renderer, Style};
 use bugle_core::naming;
 use bugle_core::{
@@ -337,7 +337,7 @@ impl Engine {
             l.bbox.y += offset.1;
         }
         let text = join_lines(&lines);
-        Ok(OcrResult { text, lines, engine: "vision".into() })
+        Ok(OcrResult { text, lines, engine: "vision".into(), truncated: false })
     }
 
     /// Blocking OCR of `source` with the selected engine, for callers outside
@@ -366,14 +366,14 @@ impl Engine {
         let (img, _) = crop_region(img, opts.region)?;
         let p = self.ai.resolve(Some(provider), Role::Vision)?;
         let png = encode_png_bounded(&img, 2000)?;
-        let text = p
+        let r = p
             .describe(
                 &[ImageInput::png(png)],
                 "Transcribe every piece of visible text in this image exactly, preserving line breaks and reading order. Output only the text.",
                 Some("You are an OCR engine."),
             )
             .await?;
-        Ok(OcrResult { text, lines: vec![], engine: provider.to_string() })
+        Ok(OcrResult { text: r.text, lines: vec![], engine: provider.to_string(), truncated: r.truncated })
     }
 
     // -----------------------------------------------------------------------
@@ -460,11 +460,11 @@ impl Engine {
             }
             _ => vec![ImageInput::png(encode_png_bounded(&img, 1600)?)],
         };
-        let description = provider.describe(&images, &prompt, None).await?;
-        Ok(DescribeResult { description, provider: provider.name().to_string(), model: provider.model(), ocr })
+        let r = provider.describe(&images, &prompt, None).await?;
+        Ok(DescribeResult { description: r.text, truncated: r.truncated, provider: provider.name().to_string(), model: provider.model(), ocr })
     }
 
-    pub async fn complete_text(&self, prompt: &str, provider: Option<&str>, system: Option<&str>) -> Result<String> {
+    pub async fn complete_text(&self, prompt: &str, provider: Option<&str>, system: Option<&str>) -> Result<Reply> {
         let p = self.ai.resolve(provider, Role::Text)?;
         p.complete(prompt, system).await
     }

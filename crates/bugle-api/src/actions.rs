@@ -101,7 +101,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "describe",
-            description: "Describe a screenshot (or sampled frames of a recording) with a vision model.",
+            description: "Describe a screenshot (or sampled frames of a recording) with a vision model. truncated: true in the result means the answer hit the provider's max_tokens and its end is missing.",
             input_schema: json!({
                 "type":"object",
                 "properties":{
@@ -246,7 +246,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "complete",
-            description: "Plain text completion with the configured text provider (e.g. summarise OCR output).",
+            description: "Plain text completion with the configured text provider (e.g. summarise OCR output). truncated: true in the result means the answer hit the provider's max_tokens and its end is missing.",
             input_schema: json!({"type":"object","properties":{"prompt":{"type":"string"},"provider":{"type":"string"},"system":{"type":"string"}},"required":["prompt"]}),
         },
         ToolSpec {
@@ -354,7 +354,9 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             let source = source_of(&args);
             let opts: OcrOptions = serde_json::from_value(args.clone())?;
             let (media, r) = e.run_ocr(&source, &opts).await?;
-            Ok(ActionOutput::json(json!({"media_id": media.id, "text": r.text, "lines": r.lines, "engine": r.engine})))
+            let mut out = json!(r);
+            out["media_id"] = media.id.into();
+            Ok(ActionOutput::json(out))
         }
         "describe" => {
             // Optional in the schema, a required field of the request type.
@@ -433,8 +435,7 @@ pub async fn run(engine: &Arc<Engine>, name: &str, args: Value) -> Result<Action
             let prompt = required_str(&args, "prompt")?;
             let provider = args.get("provider").and_then(|v| v.as_str());
             let system = args.get("system").and_then(|v| v.as_str());
-            let text = e.complete_text(&prompt, provider, system).await?;
-            Ok(ActionOutput::json(json!({"text": text})))
+            Ok(ActionOutput::json(json!(e.complete_text(&prompt, provider, system).await?)))
         }
         "history" => {
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
@@ -649,6 +650,38 @@ pub(crate) mod tests {
         run(&engine, "annotate", json!({"source": png, "annotation": {"canvas": {"padding": 2}}})).await.unwrap();
         let out = run(&engine, "describe", json!({})).await.unwrap();
         assert_eq!(out.json["description"], "seen");
+    }
+
+    /// An answer that hit the provider's max_tokens looked complete.
+    #[tokio::test]
+    async fn a_cut_off_answer_says_so() {
+        use axum::routing::post;
+        let answer = |why: &'static str| post(move || async move { axum::Json(json!({"choices":[{"finish_reason":why,"message":{"content":"half an"}}]})) });
+        let app = axum::Router::new().route("/cut/chat/completions", answer("length")).route("/whole/chat/completions", answer("stop"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = bugle_core::Config::default();
+        cfg.general.save_dir = tmp.path().join("save").display().to_string();
+        cfg.general.history_path = Some(tmp.path().join("history.jsonl").display().to_string());
+        for name in ["cut", "whole"] {
+            let p = bugle_core::config::ProviderConfig { base_url: Some(format!("http://{addr}/{name}")), model: Some("m".into()), ..Default::default() };
+            cfg.ai.providers.insert(name.into(), p);
+        }
+        let engine = Arc::new(Engine::new(cfg, false).unwrap());
+        let png = tmp.path().join("in.png");
+        image::RgbaImage::from_pixel(8, 6, image::Rgba([1, 2, 3, 255])).save(&png).unwrap();
+        for (action, args, text) in
+            [("complete", json!({"prompt": "hi"}), "text"), ("describe", json!({"source": png}), "description"), ("ocr", json!({"source": png}), "text")]
+        {
+            for (name, truncated) in [("cut", json!(true)), ("whole", Value::Null)] {
+                let mut args = args.clone();
+                args[if action == "ocr" { "engine" } else { "provider" }] = name.into();
+                let out = run(&engine, action, args).await.unwrap().json;
+                assert_eq!((&out[text], &out["truncated"]), (&json!("half an"), &truncated), "{action} {name}: {out}");
+            }
+        }
     }
 
     #[test]

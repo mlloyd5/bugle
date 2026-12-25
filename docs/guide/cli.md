@@ -392,7 +392,7 @@ The new capture is in `media`, with its `id` and `path`. This script captures th
 bugle capture screen --json | python3 -c 'import sys, json; print(json.load(sys.stdin)["media"]["path"])'
 ```
 
-`ask`, `copy`, `open`, `pin` and `config` ignore `--json`. `permissions` always prints JSON.
+`copy`, `open`, `pin` and `config` ignore `--json`. An answer of an AI provider that was cut off has `"truncated": true`. `permissions` always prints JSON.
 
 Results go to standard output. Warnings and progress go to standard error. `-v` adds details there.
 

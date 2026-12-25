@@ -943,7 +943,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 bugle_platform::clipboard_write_text(&r.text)?;
             }
             if json {
-                println!("{}", json!({"media_id": media.id, "text": r.text, "lines": r.lines, "engine": r.engine}));
+                let mut out = json!(r);
+                out["media_id"] = media.id.into();
+                println!("{out}");
             } else {
                 println!("{}", r.text);
             }
@@ -1188,7 +1190,13 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Ask { prompt, provider, system } => {
-            println!("{}", engine.complete_text(&prompt, provider.as_deref(), system.as_deref()).await?);
+            // The log on stderr says when the answer was cut off.
+            let r = engine.complete_text(&prompt, provider.as_deref(), system.as_deref()).await?;
+            if json {
+                println!("{}", json!(r));
+            } else {
+                println!("{}", r.text);
+            }
         }
         Cmd::Providers => {
             let v = engine.ai.describe_all();
