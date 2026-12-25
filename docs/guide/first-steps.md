@@ -6,6 +6,8 @@ This page takes you from the first launch to a screenshot that is annotated and 
 
 The first time you open Bugle, a window with the heading **Welcome to Bugle** appears. macOS does not let any app see the screen without your permission, so this comes first. Bugle needs it for screenshots as well as for recordings.
 
+![The welcome window with a row each for Screen Recording, Accessibility, shortcuts and startup](../../site/img/welcome.png)
+
 1. Next to **Screen Recording**, click **Allow…**. macOS shows its own question and System Settings opens.
 2. In System Settings, turn on **Bugle** in the list **Screen & System Audio Recording**. Older versions of macOS call the list **Screen Recording**.
 3. Go back to the welcome window and click **Relaunch Bugle**. macOS applies the change only after Bugle restarts.
@@ -20,6 +22,8 @@ The other permissions can wait:
 ## Find Bugle in the menu bar
 
 Bugle has no icon in the Dock. It lives in the menu bar, at the top right of the screen. Click its icon to see everything it can do. Choose **Open at Login** there if you want Bugle to start every time you log in.
+
+![The Bugle menu with its commands for capturing, recording and editing, and two recent captures](../../site/img/menu.png)
 
 > A full menu bar can hide the icon. Open Bugle again from the Applications folder: it says that it is running and opens Settings. The keyboard shortcuts work without the icon.
 
@@ -38,6 +42,8 @@ If only one shortcut clashes, the button names that key, for example **Use ⌃�
 2. Drag over the part you want. The size shows next to the area.
 3. Let go. Bugle saves the screenshot.
 
+![An area being selected: the rest of the screen is darker, and a label below the area says 600 × 430](../../site/img/selection.png)
+
 To capture a whole window, press Space before you drag and click the window. Press Esc to cancel.
 
 [Take screenshots](capture.md) describes the other ways to capture.
@@ -45,6 +51,8 @@ To capture a whole window, press Space before you drag and click the window. Pre
 ## Use the panel in the corner
 
 After each capture a small panel appears in the bottom right corner of the screen.
+
+![The panel with a small picture of the screenshot, its file name and the buttons Copy, Annotate, Pin and Reveal](../../site/img/panel.png)
 
 | Button | What it does |
 |---|---|

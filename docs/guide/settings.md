@@ -8,6 +8,8 @@ Click the Bugle icon in the menu bar and choose **Settings…**. While the menu 
 
 The window has six sections along the top: **General**, **Captures**, **Recording**, **Shortcuts**, **Sync** and **Permissions**.
 
+![The Settings window with the section Captures open](../../site/img/settings.png)
+
 ## When a change takes effect
 
 There is no Save button. Bugle writes each change to its [config file](config.md) at once.
@@ -55,6 +57,8 @@ These rows apply to screenshots.
 
 ## Recording
 
+![The section Recording with rows for sound, video and pointer](../../site/img/settings-recording.png)
+
 | Row | What it does | At first |
 |---|---|---|
 | **Record the microphone** | Records your voice with a video. The first time, macOS asks for permission. | off |
@@ -78,6 +82,8 @@ To make your voice or the Mac's sound louder or quieter, use **Audio Levels** in
 ## Shortcuts
 
 These shortcuts work in every app.
+
+![The section Shortcuts as it is at first, with a warning below each shortcut that macOS uses too](../../site/img/shortcuts.png)
 
 | Row | At first |
 |---|---|

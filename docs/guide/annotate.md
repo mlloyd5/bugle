@@ -8,6 +8,8 @@ Click **Annotate** in the panel that appears after a capture. For the newest scr
 
 The tools are in a row at the top. Rest the pointer on a button to see its name and key. You can have several editors open at once.
 
+![The editor with an arrow, a label, a frame, two numbered steps and a blacked-out address on a screenshot with a peach background](../../site/img/editor.png)
+
 ## The tools
 
 Click a tool, then drag on the picture. You can also press its key.

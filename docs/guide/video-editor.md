@@ -10,6 +10,8 @@ Only one recording can be open at a time. If the editor is already open, Bugle b
 
 The top of the window shows the picture. Below it is the timeline, and the buttons are at the bottom. If the recording has sound, the timeline shows how loud it is, so you can find pauses.
 
+![The video editor with a trimmed recording: the kept part is blue, a cut in the middle is struck out, and small marks show the clicks](../../site/img/video.png)
+
 Click the play button or press Space to play. The preview has no sound. The sound is still in the exported video.
 
 ## Trim the start and the end
