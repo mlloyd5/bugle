@@ -152,6 +152,14 @@ pub fn first_launch(cfg: &Config, config_path: &Path) -> bool {
     !config_path.exists() && !cfg.history_path().exists() && !welcome_marker(cfg).exists()
 }
 
+/// What to tell the user about the config file just read: a `[sync]` nothing
+/// can sync with, then the sections and keys Bugle does not know (`unknown`),
+/// which otherwise just seem not to work.
+pub fn config_problems(cfg: &Config, unknown: Vec<String>) -> Vec<String> {
+    let sync = cfg.sync.validate().err().map(|e| format!("{e:#}. Nothing syncs there until this is corrected"));
+    sync.into_iter().chain(unknown).collect()
+}
+
 /// The permission `action` cannot do without and macOS has not given.
 fn missing_permission(action: Action, screen: bool, accessibility: bool) -> Option<Welcome> {
     match action {
@@ -430,8 +438,8 @@ impl App {
         }
     }
 
-    /// Tell the user about sections and keys Bugle does not know: a misspelled
-    /// one otherwise just seems not to work.
+    /// Tell the user about what in the config file does not work
+    /// ([`config_problems`]).
     pub(crate) fn config_ignored(&self, warnings: &[String]) {
         for w in warnings {
             tracing::warn!("{}: {w}", self.config_path.display());
@@ -574,8 +582,9 @@ impl App {
         match Config::load_with_warnings(&self.config_path) {
             Ok((cfg, warnings)) => {
                 tracing::info!("the config file changed");
+                let problems = config_problems(&cfg, warnings);
                 self.config_changed(cfg);
-                self.config_ignored(&warnings);
+                self.config_ignored(&problems);
             }
             Err(e) => self.config_error("The config file has a mistake; Bugle keeps the settings it has.", &e),
         }
@@ -828,6 +837,16 @@ mod tests {
         // Deleted for good: the defaults apply.
         assert!(!w.settled(None));
         assert!(w.settled(None));
+    }
+
+    #[test]
+    fn a_sync_that_cannot_work_is_a_problem_of_the_file() {
+        let unknown = vec!["unknown key".to_string()];
+        assert_eq!(config_problems(&Config::default(), unknown.clone()), unknown);
+        let both = "[sync]\nfolder = \"/tmp/x\"\n[sync.s3]\nbucket = \"b\"\nendpoint = \"https://s3.example.com\"\n";
+        let problems = config_problems(&toml::from_str(both).unwrap(), unknown);
+        assert_eq!(problems.len(), 2);
+        assert!(problems[0].starts_with("[sync] sets both `folder` and `s3`"), "the toast shows the first: {problems:?}");
     }
 
     #[test]

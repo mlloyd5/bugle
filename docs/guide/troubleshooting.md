@@ -111,7 +111,7 @@ The notice says **(sync failed)** after the file name. The capture is safe: the 
 2. Click **Sync** in the panel, or choose **Sync Latest** in the menu, to try again.
 3. If it fails again, Bugle shows the reason. It is also in the [log file](#look-in-the-log-file).
 
-If **Sync Latest** is gray, Bugle has no destination it can use. Open **Settings… → Sync** and choose a folder. If you see a warning there that the file sets both `folder` and `s3`, the config file has two destinations: remove one. [Sync your captures](sync.md) explains both.
+If **Sync Latest** is gray, Bugle has no destination it can use. Open **Settings… → Sync** and choose a folder. If you see a warning there that the file sets both `folder` and `s3`, which Bugle also says when it starts, the config file has two destinations: remove one. [Sync your captures](sync.md) explains both.
 
 ## An agent cannot connect
 

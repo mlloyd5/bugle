@@ -1369,7 +1369,7 @@ fn main() -> Result<()> {
     }
     tracing::info!("Bugle is in the menu bar (saving to {})", engine.config.save_dir().display());
     app.hotkeys_skipped(&hotkey_warnings);
-    app.config_ignored(&config_warnings);
+    app.config_ignored(&settings_window::config_problems(&engine.config, config_warnings));
 
     if !cli.smoke_test {
         app.welcome_at_launch(first_launch, cli.relaunched);

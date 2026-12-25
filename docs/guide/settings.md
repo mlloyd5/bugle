@@ -22,6 +22,8 @@ If Bugle cannot write a change, the row says **Not saved** and gives the reason.
 
 If the config file has a mistake, Bugle keeps the settings it has and shows a notice with the line. The window cannot save a change until you correct the file. See [Mistakes in the file](config.md#mistakes-in-the-file).
 
+If the sync part of the file cannot work, for example because it names both a folder and a bucket, Bugle shows a notice when it starts or reads the file again. The section **Sync** shows the reason too.
+
 ## General
 
 | Row | What it does | At first |
