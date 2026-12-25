@@ -16,7 +16,7 @@ pub const MENU_ID: &str = "login_item";
 pub const TITLE: &str = "Open at Login";
 pub const TITLE_NEEDS_APPROVAL: &str = "Open at Login (needs approval)";
 const APPROVAL_HINT: &str = "Allow Bugle in System Settings → General → Login Items";
-const TEMPORARY_HINT: &str = "Open at Login: move Bugle to your Applications folder and open it from there first";
+const TEMPORARY_HINT: &str = "Open at Login: quit Bugle, move it to your Applications folder and open it from there first";
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
 pub struct LoginMenu {

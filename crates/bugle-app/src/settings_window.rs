@@ -492,7 +492,7 @@ impl App {
     fn holding_config(&self) -> Option<Holding> {
         if self.engine.record_status().state != RecordingState::Idle {
             Some(Holding::Recording)
-        } else if self.engine.recording_saving() || self.reaping.load(std::sync::atomic::Ordering::SeqCst) {
+        } else if self.saving_recording() || self.reaping.load(std::sync::atomic::Ordering::SeqCst) {
             Some(Holding::Saving)
         } else if self.busy || bugle_platform::select_rect_active() || bugle_platform::window_pick_active() {
             Some(Holding::Capture)

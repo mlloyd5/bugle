@@ -37,7 +37,7 @@ If the config file has a mistake, Bugle keeps the settings it has and shows a no
 
 **Open Bugle when you log in** can show a message:
 
-- **Move Bugle to your Applications folder first.** Bugle runs from the disk image or from a temporary place. Quit it, drag it to Applications and open it there.
+- **Quit Bugle, move it to your Applications folder and open it from there.** Bugle runs from the disk image or from a temporary place, so macOS could not find it at the next login.
 - **Allow Bugle in System Settings → General → Login Items.** macOS has the entry switched off. Switch it on there.
 
 ## Captures

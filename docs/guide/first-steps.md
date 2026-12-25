@@ -74,7 +74,7 @@ Click the small picture to open the file. The panel closes when you click a butt
 
 Bugle saves everything in the folder **Bugle** inside your Pictures folder. A file is named after the date and time, for example `Bugle 2026-01-31 at 14.05.09.png`.
 
-- **Open History Folder** in the menu opens the save folder.
+- **Open Save Folder** in the menu opens the save folder.
 - **Recent Captures** in the menu lists the last five. Click one to open it.
 - To use another folder, open **Settings… → General** and click **Choose…** next to **Save to:**.
 

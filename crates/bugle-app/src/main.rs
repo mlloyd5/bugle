@@ -736,7 +736,6 @@ impl App {
         }
     }
 
-    /// *Open at Login* was clicked (not a [`Command`]: it has no hotkey).
     /// The answer to an *Audio Levels* prompt (`None`: cancelled).
     fn on_audio_prompt(&mut self, field: audio_menu::Field, text: Option<String>) {
         tracing::info!("audio prompt for {field:?} answered: {}", if text.is_some() { "OK" } else { "cancelled" });
@@ -756,6 +755,7 @@ impl App {
         }
     }
 
+    /// *Open at Login* was clicked (not a [`Command`]: it has no hotkey).
     fn toggle_login(&mut self) {
         match self.items.login.as_mut().map(login::LoginMenu::toggle) {
             Some(Ok(Some(msg))) => self.toast_error(&msg),

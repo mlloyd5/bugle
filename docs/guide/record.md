@@ -135,7 +135,7 @@ What is left depends on how the recording was made:
 | Video with the macOS recorder, the default | Do not count on it |
 | GIF | Lost, because it was only in memory |
 
-A rescued video is not listed under **Recent Captures**. Choose **Open History Folder** to find it. For long or important recordings, use `backend = "stream"` as shown above. This is how Bugle is built to work. It has not been tested with a real crash.
+A rescued video is not listed under **Recent Captures**. Choose **Open Save Folder** to find it. For long or important recordings, use `backend = "stream"` as shown above. This is how Bugle is built to work. It has not been tested with a real crash.
 
 ## If a recording stops by itself
 

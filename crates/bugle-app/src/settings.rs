@@ -175,7 +175,7 @@ pub fn model(cfg: &Config, facts: &Facts, label: &dyn Fn(u16) -> Option<String>)
 fn login_row(facts: &Facts, label: &str) -> Value {
     let (on, usable, detail, warning) = match facts.login {
         Login::Unbundled => (false, false, Some("Available when Bugle runs from Bugle.app."), None),
-        Login::Temporary => (false, false, None, Some("Move Bugle to your Applications folder first.")),
+        Login::Temporary => (false, false, None, Some("Quit Bugle, move it to your Applications folder and open it from there.")),
         Login::Status(LoginItemStatus::RequiresApproval) => {
             (false, true, None, Some("Allow Bugle in System Settings → General → Login Items."))
         }
