@@ -447,7 +447,7 @@ fn sync_to_folder(dir: &Path, mode: SyncMode, item: &mut MediaItem, naming: &Nam
     }
     let action = match mode {
         SyncMode::Copy => {
-            std::fs::copy(&item.path, &dest).with_context(|| format!("copying to {}", dest.display()))?;
+            copy_file(&item.path, &dest).with_context(|| format!("copying to {}", dest.display()))?;
             "copied"
         }
         SyncMode::Move => {
@@ -474,6 +474,15 @@ fn unique_in_dir(dir: &Path, name: &str) -> Result<Reserved> {
     reserve_path(dir, stem, ext).with_context(|| format!("copying to {}", dir.join(name).display()))
 }
 
+/// Copy under a hidden name beside `to`, then rename into place: a copy that
+/// fails leaves no part of a file there, and on one APFS volume the copy is a
+/// clone (instant, no extra space), which macOS makes only at a free name.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = tempfile::TempPath::try_from_path(to.with_file_name(format!(".bugle-sync-{}", bugle_core::media_item::short_id())))?;
+    std::fs::copy(from, &tmp)?;
+    tmp.persist(to).map_err(|e| e.error)
+}
+
 /// Rename, falling back to copy + delete across volumes.
 ///
 /// A source that is gone once the copy finished counts as moved: the copy
@@ -486,7 +495,7 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
     if !move_hooks::force_copy() && std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    std::fs::copy(from, to).with_context(|| format!("copying to {}", to.display()))?;
+    copy_file(from, to).with_context(|| format!("copying to {}", to.display()))?;
     move_hooks::after_copy();
     match std::fs::remove_file(from) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1225,6 +1234,7 @@ mod tests {
 
     const ACCESS: &str = "AKIAIOSFODNN7EXAMPLE";
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+
     /// Two files of the same name synced at once each get their own there.
     #[test]
     fn a_shared_folder_name_is_never_used_twice() {
@@ -1250,10 +1260,10 @@ mod tests {
         for (text, name) in synced {
             assert_eq!(std::fs::read_to_string(shared.join(&name)).unwrap(), text, "{name}");
         }
-        // A copy that fails leaves no empty file.
+        // A copy that fails leaves nothing.
         let mut gone = MediaItem::new(MediaKind::Screenshot, tmp.path().join("gone.png"));
         assert!(sync_to_folder(&shared, SyncMode::Copy, &mut gone, &Naming::Local).is_err());
-        assert!(!shared.join("gone.png").exists());
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 8);
     }
 
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
