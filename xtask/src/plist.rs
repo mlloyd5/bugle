@@ -39,7 +39,7 @@ pub fn info_plist(info: &BundleInfo) -> String {
         // Menu-bar app: no Dock icon, no main menu.
         ("LSUIElement", Value::Bool(true)),
         ("NSHighResolutionCapable", Value::Bool(true)),
-        ("NSHumanReadableCopyright", Value::Str("MIT License")),
+        ("NSHumanReadableCopyright", Value::Str("Copyright © 2026 Max Lloyd. MIT License.")),
         ("NSPrincipalClass", Value::Str("NSApplication")),
         ("NSSupportsAutomaticGraphicsSwitching", Value::Bool(true)),
     ];

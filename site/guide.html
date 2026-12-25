@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}} · Bugle guide</title>
+<meta name="description" content="{{summary}}">
+<link rel="icon" href="../img/favicon.png">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<div class="guide-top"><header class="top wrap">
+  <a class="home" href="../index.html"><img src="../img/icon.png" alt="" width="34" height="34">Bugle</a>
+  <a href="install.html">Guide</a>
+  <a href="https://github.com/mlloyd5/bugle">GitHub</a>
+  <a href="https://github.com/mlloyd5/bugle/releases/latest">Download</a>
+</header></div>
+<div class="guide wrap">
+  <aside><nav aria-label="Guide"><details open><summary>All pages</summary><ul>{{nav}}</ul></details></nav></aside>
+  <main class="doc" id="content">
+{{body}}
+    <nav class="steps" aria-label="Previous and next page">{{steps}}</nav>
+    <p class="edit"><a href="https://github.com/mlloyd5/bugle/edit/main/docs/guide/{{slug}}.md">Suggest a change to this page</a></p>
+  </main>
+  <aside class="onpage"><nav aria-label="On this page"><ul><li><span>On this page</span><ul>{{sections}}</ul></li></ul></nav></aside>
+</div>
+<script src="../guide.js" defer></script>
+</body>
+</html>
